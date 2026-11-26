@@ -23,12 +23,20 @@ try {
     $modelCatalog = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.manifest.json'
     $modelPacks = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.packs.json'
     $artInput = 'tools/blender-models/CharacterFaces/face-designs.json'
+    $faceShader = 'tools/blender-models/CharacterFaces/FaceAgeColor.shader'
+    $faceBundle = 'SolastaUnfinishedBusiness/BlenderModels/FaceAge/face_age.materials.bundle'
+    $groomShader = 'tools/blender-models/CharacterHair/SourceGroomProgram.cginc'
+    $groomBundle = 'SolastaUnfinishedBusiness/BlenderModels/Groom/source_groom_native_hair_clean.materials.bundle'
     foreach ($scenario in @(
         @{name='authoring tool refactor';files=@('tools/blender-models/CharacterFaces/build_models.py');allowed=$true},
         @{name='release configuration';files=@('tools/blender-models/CharacterFaces/resource-package.json');allowed=$true},
         @{name='unpublished appearance';files=@($artInput);allowed=$false},
         @{name='catalog without packs';files=@($artInput,$modelCatalog);allowed=$false},
         @{name='packs without catalog';files=@($modelPacks);allowed=$false},
+        @{name='shader without a bundled runtime build';files=@($faceShader,$groomBundle);allowed=$false},
+        @{name='face shader in the mod package';files=@($faceShader,$faceBundle);allowed=$true},
+        @{name='groom shader in the mod package';files=@($groomShader,$groomBundle);allowed=$true},
+        @{name='local shader bundle does not cover external art';files=@($groomShader,$groomBundle,$artInput);allowed=$false},
         @{name='coordinated distribution';files=@($artInput,$modelCatalog,$modelPacks);allowed=$true}
     )) {
         $allowed = $true

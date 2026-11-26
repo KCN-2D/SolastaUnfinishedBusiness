@@ -246,7 +246,24 @@ function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$Publ
     $packs = "$distribution/CharacterModels.packs.json"
     $catalogChanged = $catalog -in $ChangedPaths
     $packsChanged = $packs -in $ChangedPaths
-    $appearanceChanged = $ChangedPaths -match '^tools/blender-models/Character[^/]+/(?!resource-package\.json$).+\.(?:json|blend|fbx|shader|cginc)$'
+    $localBundles = @{
+        'SolastaUnfinishedBusiness/BlenderModels/FaceAge/face_age.materials.bundle' = @(
+            'tools/blender-models/CharacterFaces/FaceAge.materials.json'
+            'tools/blender-models/CharacterFaces/FaceAgeColor.shader'
+        )
+        'SolastaUnfinishedBusiness/BlenderModels/Groom/source_groom_native_hair_clean.materials.bundle' = @(
+            'tools/blender-models/CharacterHair/materials.json'
+            'tools/blender-models/CharacterHair/NativeHairSourceGroom.shader'
+            'tools/blender-models/CharacterHair/SourceGroomProgram.cginc'
+        )
+    }
+    $locallyPackaged = @(foreach ($bundle in $localBundles.Keys) {
+        if ($bundle -in $ChangedPaths) { $localBundles[$bundle] }
+    })
+    $appearanceChanged = $ChangedPaths | Where-Object {
+        $_ -match '^tools/blender-models/Character[^/]+/(?!resource-package\.json$).+\.(?:json|blend|fbx|shader|cginc)$' -and
+        $_ -notin $locallyPackaged
+    }
 
     if (($catalogChanged -or $packsChanged -or $appearanceChanged) -and -not ($catalogChanged -and $packsChanged)) {
         throw 'Include both CharacterModels.manifest.json and CharacterModels.packs.json from the same game-verified model release.'
