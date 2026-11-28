@@ -2195,6 +2195,48 @@ class FaceProductionContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'other inputs'):
                     build.create_resource_packs(catalog, root / 'packs', PACKAGE_TEST_VERSION, previous_manifest=older)
 
+    def test_upgrade_compares_meshes_to_preceding_release_after_catalog_promotion(self):
+        import character_resources as resources
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            previous, current = root / 'previous', root / 'current'
+            previous.mkdir()
+            current.mkdir()
+            name = 'groom.bundle'
+            entry = dict(type='GameObject', asset='Human_Male_HairShape_M.prefab', bundles=[dict(file=name)])
+            manifest = build.RESOURCE_FILES['manifest']
+            index = build.RESOURCE_FILES['packs']
+            template = dict(schemaVersion=3, resources=[entry], meshes=[], materials=[], textureRemaps=[])
+            for directory, value in ((previous, b'old material'), (current, b'new material')):
+                bundle = directory / name
+                bundle.write_bytes(value)
+                row = dict(file=name, sha256=build.sha(bundle))
+                build.write(directory / manifest, dict(template, bundles=[row]))
+                build.write(directory / index, dict(files=[row]))
+
+            with mock.patch.object(build, 'checked_catalog_path',
+                                   side_effect=lambda path, name=None: Path(path) / name if name else Path(path)):
+                with mock.patch.object(build, 'PUBLIC', previous):
+                    build.create_resource_packs(previous / manifest, root / 'base', '2026.11.26.1')
+
+                options = dict(previous_manifest=previous / manifest, previous_packs=root / 'base' / index)
+                prior_mesh = b'original groom mesh'
+                with (mock.patch.object(build, 'PUBLIC', current),
+                      mock.patch.object(resources, 'groom_mesh_identifiers', return_value={1}),
+                      mock.patch.object(resources, 'serialized_object_bytes', side_effect=lambda obj: obj),
+                      mock.patch.object(resources, 'load_serialized_bundle') as load):
+                    load.return_value = (None, SimpleNamespace(objects={1: prior_mesh}))
+                    build.create_resource_packs(current / manifest, root / 'material', '2026.11.27.1', **options)
+
+                    def load_mesh(path, *, in_memory):
+                        mesh = prior_mesh if Path(path).parent == previous else b'changed groom mesh'
+                        return None, SimpleNamespace(objects={1: mesh})
+
+                    load.side_effect = load_mesh
+                    with self.assertRaisesRegex(ValueError, 'Blender export and Unity mesh readback'):
+                        build.create_resource_packs(current / manifest, root / 'geometry', '2026.11.27.1', **options)
+
     def test_resource_release_consumes_only_verified_packs_and_resumes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

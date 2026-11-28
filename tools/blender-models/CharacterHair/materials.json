@@ -8,7 +8,7 @@
     },
     {
       "path": "NativeHairSourceGroom.shader",
-      "sha256": "a79dcd64fe06e0e97ca6fde4d07f822ff056a50b1e2235b0cfe87c6ba9a7b54d"
+      "sha256": "4aeca123ec8cb7e9e0d52d44082e4c5813518c980671ab97410c4299b9c6f14e"
     },
     {
       "path": "SourceGroom.cginc",
@@ -16,7 +16,7 @@
     },
     {
       "path": "SourceGroomProgram.cginc",
-      "sha256": "d8072d845c8cb359c5c79732dcac343a1cd3994b22a4b72d24ce6193f1681e8f"
+      "sha256": "3d4b34101094ee754b5a5ecfe95b631c535abea3291492c01fb8d1a7a86152e7"
     }
   ],
   "materials": [
@@ -163,6 +163,31 @@
           "name": "_NativeGrooveStrength",
           "kind": "float",
           "value": 0.32
+        },
+        {
+          "name": "_UBGroomWardrobeDrape",
+          "kind": "float",
+          "value": 0
+        },
+        {
+          "name": "_UBGroomWardrobeNapeTuck",
+          "kind": "float",
+          "value": 0
+        },
+        {
+          "name": "_UBGroomWardrobeShoulderLift",
+          "kind": "float",
+          "value": 0
+        },
+        {
+          "name": "_UBGroomWardrobeNapeInset",
+          "kind": "float",
+          "value": 0
+        },
+        {
+          "name": "_UBGroomWardrobeBeard",
+          "kind": "float",
+          "value": 0
         }
       ]
     }

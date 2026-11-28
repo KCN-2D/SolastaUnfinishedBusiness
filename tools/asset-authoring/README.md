@@ -408,6 +408,8 @@ RGBAの各チャンネルに材質データを保存するPNGは、共通関数`
 
 開発共有の設定後は `--report <ResourceLifecycle.json> --offload-retired <旧catalogの作業先> --output <証跡フォルダー>` で制作候補を選べます。`--apply`を指定すると、同一内容をSHA256ごとに一度保存し、開発共有からの復元を確認してからローカルのbundleを整理します。公開済みcatalogと、再生成の入力として個別に登録したbundleはローカルに保持します。旧catalogの作業先に復元用の `CatalogArchive.json` が残ります。
 
+旧作業を退避する際は、`resource_storage.py --replay-inputs-only --output <証跡フォルダー>`で採用版と保持中の制作工程が利用するローカル入力を確認できます。
+
 ```powershell
 & .\tools\asset-authoring\Invoke-UnityAssetBuild.ps1 -Cleanup `
   -GuiProjectPath '<Projectのパス>' -ReferencePath '<参照JSON>' `

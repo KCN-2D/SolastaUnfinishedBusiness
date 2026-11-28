@@ -24,7 +24,7 @@ function Read-Git([string[]]$Arguments, [switch]$AllowMissing, [switch]$Preserve
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previousPreference }
     $missing = $AllowMissing -and (($Arguments[0] -eq 'grep' -and $code -eq 1) -or
-        ($Arguments[0] -eq 'show' -and $code -eq 128) -or ($Arguments[0] -eq 'rev-parse' -and $code -eq 1))
+        ($Arguments[0] -eq 'cat-file' -and $code -eq 128) -or ($Arguments[0] -eq 'rev-parse' -and $code -eq 1))
     if ($code -ne 0 -and -not $missing) { throw "Git の読み取りに失敗しました: $($Arguments[0])" }
     $text = $output -join "`n"
     if ($PreserveFinalNewline -and $output.Count -gt 0) { $text += "`n" }
@@ -44,7 +44,7 @@ function Read-TranslationMap([string]$Content, [string]$Path) {
 }
 
 function Get-CurrentContent([string]$Path) {
-    if ($Staged) { return Read-Git @('show',(':' + $Path)) -AllowMissing -PreserveFinalNewline }
+    if ($Staged) { return Read-Git @('cat-file','blob',(':' + $Path)) -AllowMissing -PreserveFinalNewline }
     $fullPath = Join-Path $root $Path
     if ([IO.File]::Exists($fullPath)) { return [IO.File]::ReadAllText($fullPath) }
     return ''
@@ -225,7 +225,7 @@ try {
     $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $removedEnglish = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($path in @($changed | Where-Object { $_ -like '*.txt' } | Sort-Object -Unique)) {
-        $before = if ($baseline) { Read-Git @('show',($baseline + ':' + $path)) -AllowMissing } else { '' }
+        $before = if ($baseline) { Read-Git @('cat-file','blob',($baseline + ':' + $path)) -AllowMissing } else { '' }
         $old = Read-TranslationMap $before $path
         $content = Get-CurrentContent $path
         Assert-TranslationFileLayout $content $path

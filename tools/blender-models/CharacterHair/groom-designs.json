@@ -1,5 +1,28 @@
 {
   "schemaVersion": 1,
+  "equipmentProfiles": {
+    "common_hairshape_m_shared.bundle": {
+      "drape": 0.72,
+      "napeTuck": 1.0
+    },
+    "common_female_hairshape_d_shared.bundle": {
+      "drape": 0.72,
+      "napeTuck": 1.0
+    },
+    "Dwarf_Male_HairShape_M/Prefabs/Dwarf_Male_HairShape_M.prefab": {
+      "drape": 0.52,
+      "napeTuck": 1.0
+    },
+    "Elf_Male_HairShape_M/Prefabs/Elf_Male_HairShape_M.prefab": {
+      "drape": 0.72,
+      "napeTuck": 1.0,
+      "napeInset": 1.0
+    },
+    "Human_Male_HairShape_B/Prefabs/Human_Male_HairShape_B.prefab": {
+      "drape": 0.72,
+      "shoulderLift": 1.0
+    }
+  },
   "silhouettes": {
     "finish": {
       "shared": {"_CoreSmoothnessScale": 0.32, "_CoreReliefStrength": 0.68, "_FineReliefStrength": 0.64, "_FiberColorStrength": 0.49, "_NativeGrooveStrength": 0.2, "_FineAlphaCutoff": 0.64},

@@ -35,6 +35,8 @@ shader/includeを変更したら、`materials.json`の`assets[].sha256`を更新
 
 schema 3の資源では、`CharacterFaces/build_models.py`の`refine-groom-frames --shader-only`で、共有shaderだけを更新します。`--source`に採用元の資源ディレクトリ、`--output`に比較用の出力先、`--shader-report`と`--shader-validation`に生成・検査結果を指定します。CAB名とobject IDを保ち、既存の髪型、材質、画像の参照を引き継ぎます。
 
+`refine-groom-frames --equipment-profile groom-designs.json`で、髪型ごとの装備への沿わせ方を材質に反映します。`equipmentProfiles`には共有メッシュのbundle名か個別のprefabアドレスを指定し、同じ部品には個別設定を優先します。`drape`は肩にかかる毛束の曲がり、`shoulderLift`は肩当てに乗る毛束の高さを調整します。`napeTuck`と`napeInset`は後ろ髪を高い襟に収める範囲と深さを調整します。
+
 geometryと法線だけを仕上げる場合は、shaderの引数を省略します。採用元のshader bundleのSHA256と、対象rendererの材質slotにあるCAB・object IDを照合し、既存のshaderを引き継ぎます。
 
 同条件の旧版と画像・性能を比較してから採用版へ反映します。旧形式の材質profileには`adopt_material.py`を使います。

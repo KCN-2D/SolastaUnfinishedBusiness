@@ -1,3 +1,13 @@
+function Get-PackageFileSha256([string]$Path) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        $file = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($algorithm.ComputeHash($file)).Replace('-', '') }
+        finally { $file.Dispose() }
+    }
+    finally { $algorithm.Dispose() }
+}
+
 function Get-PackagedBlenderModelPath([string]$ProjectDirectory) {
     $document = [xml](Get-Content -LiteralPath (Join-Path $ProjectDirectory 'BlenderModels.Packaging.props') -Raw)
     $indexPath = Join-Path $ProjectDirectory 'BlenderModels/CharacterModels/CharacterModels.packs.json'
@@ -20,7 +30,7 @@ function Get-PackagedBlenderModelPath([string]$ProjectDirectory) {
             throw "Character model payload belongs in its resource release: $path"
         }
         if ($path -like '*.bundle' -and ($distributedNames.Contains([IO.Path]::GetFileName($path)) -or
-                $distributedHashes.Contains((Get-FileHash -LiteralPath (Join-Path $ProjectDirectory $path) -Algorithm SHA256).Hash))) {
+                $distributedHashes.Contains((Get-PackageFileSha256 (Join-Path $ProjectDirectory $path))))) {
             throw "A distributed character model bundle cannot also be declared for the main package: $path"
         }
         $path

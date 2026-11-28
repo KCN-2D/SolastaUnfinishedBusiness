@@ -87,7 +87,7 @@ public static class ExampleProbe
 ```
 
 - `-Sync`: [半自動確認](#成果物の同期と起動確認)を介して成果物をゲームへ反映します。修正版UBは終了後も残します。配置前の版へ戻す検証には`game-test`を使います。
-- `-SkipBuild`: 直前の指定 wrapper ビルドを再利用するときだけ指定します。使用したビルドログを同じ証跡フォルダへ保存してください。
+- `-SkipBuild` は既存のビルド成果物を使う場合に指定します。使用したビルドログを同じ証跡フォルダへ保存してください。導入済み版を比較に使う場合は、`-InstalledBaseline -SkipBuild -ExpectedUbSha256 '<導入済みDLLのSHA-256>'`を指定します。
 - `-ValidateOnly`: 既存のビルド成果物を参照してプローブをコンパイルし、入口の型とシグネチャを検証します。ゲームの実行と並行できます。ビルド/同期/ゲーム起動/設定変更は行わず、結果は `incomplete`、`compilationSucceeded=true` です。
 - `-ProbeSource` と `-ProbeType`: 配列で複数指定できます。型は指定順に実行します。
 - `-ReferencePath`: プローブ固有の追加参照 DLL を明示します。Unity、ゲーム、UMM、UB と基礎 .NET Framework 参照は既定で含みます。
@@ -160,7 +160,7 @@ User/Platform設定と、読込に必要な `UserContent/`・`TempSessionData/` 
 
 `-ShowGameWindow` は[Windows VM内での画面操作の受入確認](../game-test/README.md#画面操作の受入確認)に使います。
 
-入力不要のプローブは `-RunInBackground` を指定すると、一時harnessがメインスレッドで `Application.runInBackground` を有効にし、完了・破棄時に元へ戻します。harnessを配置しない `-StartupOnly` とは併用できません。
+入力不要のプローブは `-RunInBackground` を指定すると、一時harnessがメインスレッドで `Application.runInBackground` を有効にし、完了・破棄時に元へ戻します。この実行では、隔離したユーザー設定のマスター音量を0にします。harnessを配置しない `-StartupOnly` とは併用できません。
 
 通常回帰は `tools/game-test/Invoke-GameTest.ps1` を使います。直接このrunnerを使う入力不要のプローブでは、`-RunInBackground -RequireOtherAppForeground` を指定します。実行ごとに非入力のWindowsデスクトップを作り、その中でGPU描画するゲームウィンドウを起動します。ホストのデスクトップは切り替えず、`-batchmode` と `-nographics` は指定しません。`-ShowGameWindow` と `-StartupOnly` とは併用できません。
 

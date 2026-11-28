@@ -1009,8 +1009,9 @@ function Get-GtToolRun([string]$Path,$Result) {
         if($null -eq $Result -or 'kind' -notin $Result.PSObject.Properties.Name -or $Result.kind -cnotin @('tool-contracts','tool-storage')){return $null}
         $storageReport=$Result.kind -ceq 'tool-storage'
         $expectedName=if($storageReport){'ToolStorage'}else{'Contracts'}
+        $completedStatuses=if($storageReport){@('PASS','INCOMPLETE')}else{@('PASS')}
         $owner=Read-GtObject (Join-Path $Path 'Directory.json')
-        if($Result.schemaVersion -ne 1 -or $Result.status -cne 'PASS' -or
+        if($Result.schemaVersion -ne 1 -or $Result.status -cnotin $completedStatuses -or
             (-not $storageReport -and $Result.fixtureScope -cne 'isolated') -or (Get-GtPath $Result.evidenceDirectory) -ne (Get-GtPath $Path) -or
             $owner.schemaVersion -ne 1 -or $owner.layout -cne 'GameTest' -or $owner.requestedName -cne $expectedName -or
             (Get-GtPath $owner.directory) -ne (Get-GtPath $Path)) {throw 'Tool contract ownership is incomplete.'}
@@ -1079,7 +1080,8 @@ function Get-GtNativeUserDataCompanions([string]$Run) {
 function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$OwnerSources,
     [string[]]$WorkDirectories, [string]$RegisteredWork) {
     if (-not $Cached -or $Cached.status -ne 'PASS' -or -not $Cached.PSObject.Properties['cleanupSources'] -or
-        -not $Cached.PSObject.Properties['workDirectories'] -or -not $Cached.PSObject.Properties['cleanupCompletedUtc']) {
+        -not $Cached.PSObject.Properties['workDirectories'] -or
+        -not $Cached.PSObject.Properties['cleanupCompletedUtc'] -or -not $Cached.cleanupCompletedUtc) {
         return $false
     }
     $cachedOwners = @($Cached.cleanupSources | Where-Object { $_.path -ine $WrapperPath })
@@ -1096,6 +1098,22 @@ function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$
     if (-not [IO.File]::Exists($RegisteredWork)) { return $false }
     Assert-GtPlainPath $RegisteredWork
     return [IO.File]::GetLastWriteTimeUtc($RegisteredWork) -le (ConvertTo-GtUtcDate $Cached.cleanupCompletedUtc)
+}
+
+function Get-GtStorageCleanupCompletedUtc($Cleanup) {
+    if (-not $Cleanup.applied -or -not $Cleanup.completedUtc) { return }
+    if ($Cleanup.status -ceq 'PASS') { return $Cleanup.completedUtc }
+    if ($Cleanup.status -cne 'INCOMPLETE' -or $Cleanup.resourceLifecycle.status -cne 'references-closed-payloads-planned' -or
+        -not $Cleanup.PSObject.Properties['assemblyReceiptLifecycle'] -or $Cleanup.assemblyReceiptLifecycle.status -cne 'planned') {
+        return
+    }
+
+    # A finished pass can still report protected data above budget and old receipts
+    # to review. A deferred or failed pass still needs to be run.
+    $operations = @($Cleanup.resourceCleanup) + @($Cleanup.testCleanup, $Cleanup.metadataCleanup)
+    if (-not ($operations | Where-Object { -not $_ -or -not $_.completed -or -not $_.applied })) {
+        return $Cleanup.completedUtc
+    }
 }
 
 function Read-GtStorageReferences([string[]]$ReferencePath) {

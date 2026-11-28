@@ -12,13 +12,13 @@ import tempfile
 
 
 from resource_storage import (
-    ARTIFACTS, ROOT, WORKSPACE, RESOURCE_FILES, _stored_size, catalog_payloads, checked_catalog_path,
+    ARTIFACTS, CATALOG_ARCHIVE_RECEIPT, ROOT, WORKSPACE, RESOURCE_FILES, _stored_size, catalog_payloads, checked_catalog_path,
     checked_source_path, distribution_catalog, payload_hash_operation, producer_processes,
     read, resource_operation, sha, write,
 )
 
 
-ARCHIVE_NAME = 'CatalogArchive.json'
+ARCHIVE_NAME = CATALOG_ARCHIVE_RECEIPT
 ARCHIVE_KIND = 'SolastaUBRetiredCharacterCatalog'
 BLOBS = WORKSPACE / 'CatalogArchive'
 EXTERNAL_LOCATION = 'ExternalStore.json'

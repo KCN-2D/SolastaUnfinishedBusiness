@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using UnityEngine;
 using static GraphicsCharacterDefinitions;
 
@@ -9,13 +10,20 @@ namespace SolastaUnfinishedBusiness.Models;
 
 internal static partial class RacesContext
 {
-    private static int[] SurfaceTriangles(Mesh mesh, SkinnedMeshRenderer renderer, bool skin)
+    private static int[] SurfaceTriangles(Mesh mesh, SkinnedMeshRenderer renderer, bool skin) =>
+        ReadSurfaceTriangles(mesh, SurfaceSubMeshes(mesh, renderer, skin));
+
+    private static int[] SurfaceSubMeshes(Mesh mesh, SkinnedMeshRenderer renderer, bool skin)
     {
         var materials = renderer.sharedMaterials;
-        var selected = Enumerable.Range(0, Math.Min(mesh.subMeshCount, materials.Length))
+        return Enumerable.Range(0, Math.Min(mesh.subMeshCount, materials.Length))
             .Where(slot => IsJointSkinMaterial(materials[slot]) == skin && materials[slot] &&
                            materials[slot].renderQueue < (int)UnityEngine.Rendering.RenderQueue.Transparent)
             .ToArray();
+    }
+
+    private static int[] ReadSurfaceTriangles(Mesh mesh, int[] selected)
+    {
         if (selected.Length == 0) return [];
         if (selected.Length == mesh.subMeshCount) return ReadBodyShapeRest(mesh).Triangles;
         return ReadNativeRestMesh(mesh, readable => selected
@@ -45,7 +53,8 @@ internal static partial class RacesContext
         private readonly Dictionary<Vector3Int, List<int>> _cells = [];
         private readonly List<Triangle> _triangles = [];
 
-        private readonly struct Triangle(Vector3 origin, Vector3 first, Vector3 second, Vector3 normal)
+        private readonly struct Triangle(Vector3 origin, Vector3 first, Vector3 second, Vector3 normal,
+            Vector3Int vertices)
         {
             internal readonly Vector3 Origin = origin;
             internal readonly Vector3 First = first;
@@ -54,6 +63,7 @@ internal static partial class RacesContext
             internal readonly float FirstSquared = first.sqrMagnitude;
             internal readonly float SecondSquared = second.sqrMagnitude;
             internal readonly float Product = Vector3.Dot(first, second);
+            internal readonly Vector3Int Vertices = vertices;
         }
 
         internal ContactSurface(Vector3[] points, int[] indices, float reach, Bounds? region = null)
@@ -79,7 +89,8 @@ internal static partial class RacesContext
                 var low = Cell(minimum);
                 var high = Cell(maximum);
                 var ordinal = _triangles.Count;
-                _triangles.Add(new Triangle(a, b - a, c - a, cross / area));
+                _triangles.Add(new Triangle(a, b - a, c - a, cross / area,
+                    new Vector3Int(indices[index], indices[index + 1], indices[index + 2])));
                 for (var x = low.x; x <= high.x; x++)
                 for (var y = low.y; y <= high.y; y++)
                 for (var z = low.z; z <= high.z; z++)
@@ -97,16 +108,22 @@ internal static partial class RacesContext
         internal bool IsEmpty => _cells.Count == 0;
 
         internal bool Project(Vector3 point, Vector3 direction, out float depth, out Vector3 normal) =>
-            ProjectSurface(point, direction, 0f, out depth, out normal);
+            ProjectSurface(point, direction, 0f, false, out depth, out normal, out _);
 
         internal bool ProjectOutermost(Vector3 point, Vector3 direction, float reach, out float depth) =>
-            ProjectSurface(point, direction, reach, out depth, out _);
+            ProjectSurface(point, direction, reach, false, out depth, out _, out _);
 
-        private bool ProjectSurface(Vector3 point, Vector3 direction, float outermostReach, out float depth, out Vector3 normal)
+        internal bool ProjectAnchor(Vector3 point, Vector3 direction, out float depth,
+            out (Vector3Int Vertices, Vector3 Barycentric) anchor) =>
+            ProjectSurface(point, direction, 0f, true, out depth, out _, out anchor);
+
+        private bool ProjectSurface(Vector3 point, Vector3 direction, float outermostReach, bool includeAnchor, out float depth,
+            out Vector3 normal, out (Vector3Int Vertices, Vector3 Barycentric) anchor)
         {
             var outermost = outermostReach > 0f;
             depth = outermost ? Mathf.Min(outermostReach, _reach) : _reach;
             normal = Vector3.zero;
+            anchor = default;
             if (!_cells.TryGetValue(Cell(point), out var candidates)) return false;
             var useDirection = direction.sqrMagnitude > 0f;
             foreach (var index in candidates)
@@ -130,6 +147,10 @@ internal static partial class RacesContext
                 if (u < -error || v < -error || u + v > determinant + error) continue;
                 depth = distance;
                 normal = triangle.Normal;
+                if (!includeAnchor) continue;
+                var first = Mathf.Clamp01(u / determinant);
+                var second = Mathf.Clamp(v / determinant, 0f, 1f - first);
+                anchor = (triangle.Vertices, new Vector3(1f - first - second, first, second));
             }
             return normal != Vector3.zero;
         }
@@ -561,12 +582,11 @@ internal static partial class RacesContext
             : default;
     }
 
-    private static Vector2[] SeatUpperLipTexture(Mesh source, int[] triangles, Vector3[] points, int[] groups,
+    private static Vector2[] SeatUpperLipTexture(Vector2[] uv, int[] triangles, Vector3[] points, int[] groups,
         float[] distance, Matrix4x4 anatomy, Vector4 landmarks, GroomCutout cutout)
     {
         const int subdivisions = 12;
         const float maximumUvShift = .07f;
-        var uv = ReadNativeRestMesh(source, mesh => mesh.uv);
         if (uv.Length != points.Length) return null;
         var targets = (Vector2[])uv.Clone();
         var influence = new float[uv.Length];
@@ -665,36 +685,47 @@ internal static partial class RacesContext
     private sealed class GroomWardrobe : IDisposable
     {
         private const int Angles = 96, Heights = 64;
+        private const float FullCircle = 2f * Mathf.PI;
         private const float Bottom = -.16f, Top = .24f;
         private const float BackHalfWidth = .26f;
+        private const int LowerFrontRows = 43;
         private const float BackColumnWidth = 2f * BackHalfWidth / Angles;
         private const float CollarFloor = -.015f;
         private const float MaxCollarDepth = .08f;
         private static readonly int Enabled = Shader.PropertyToID("_UBGroomWardrobe");
+        private static readonly int BeardMode = Shader.PropertyToID("_UBGroomWardrobeBeard");
         private static readonly int Profile = Shader.PropertyToID("_UBGroomWardrobeProfile");
         private static readonly int ProfileGrid = Shader.PropertyToID("_UBGroomWardrobeProfile_TexelSize");
+        private static readonly int FrontProfile = Shader.PropertyToID("_UBGroomWardrobeFront");
+        private static readonly int FrontProfileGrid = Shader.PropertyToID("_UBGroomWardrobeFront_TexelSize");
+        private static readonly int FrontProfileBottom = Shader.PropertyToID("_UBGroomWardrobeFrontBottom");
         private static readonly int FromWorld = Shader.PropertyToID("_UBGroomWardrobeFromWorld");
         private static readonly int ToWorld = Shader.PropertyToID("_UBGroomWardrobeToWorld");
         private static readonly int HeadFromWorld = Shader.PropertyToID("_UBGroomWardrobeHeadFromWorld");
         private static readonly int Range = Shader.PropertyToID("_UBGroomWardrobeRange");
+        private static readonly ConditionalWeakTable<Mesh, Dictionary<(int Head, int Neck, Matrix4x4 Anatomy), float>>
+            HangingLengths = new();
         private const float RowHeight = (Top - Bottom) / (Heights - 1);
+        private const int FrontHeights = Heights + LowerFrontRows;
+        private const float FrontBottom = Bottom - LowerFrontRows * RowHeight;
         private static readonly int FirstCollarRow = Mathf.CeilToInt((CollarFloor - MaxCollarDepth - Bottom) / RowHeight);
         private static readonly Vector2[] Rays = Enumerable.Range(0, Angles).Select(index =>
         {
-            var angle = 2f * Mathf.PI * ((index + .5f) / Angles - .5f);
+            var angle = FullCircle * ((index + .5f) / Angles - .5f);
             return new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
         }).ToArray();
 
         private readonly MaterialPropertyBlock _properties = new();
         private readonly List<Material> _materials = [];
+        private readonly HashSet<string> _profileKeys = new(StringComparer.Ordinal);
         private Texture2D _profile;
+        private Texture2D _frontProfile;
         private (SkinnedMeshRenderer Renderer, Mesh Mesh, int Level)[] _wardrobe = [];
-        private (SkinnedMeshRenderer Renderer, Mesh Mesh)[] _hair = [];
+        private (SkinnedMeshRenderer Renderer, Mesh Mesh, bool Beard)[] _groom = [];
         private Transform _chest;
         private Transform _head;
         private Matrix4x4 _chestToField;
         private Matrix4x4 _headToAnatomy;
-        private Vector4 _profileRange;
         private float _hangingLength;
 
         internal void Refresh(GraphicsCharacter graphics, LOD[] levels, Matrix4x4 headToAnatomy)
@@ -708,28 +739,32 @@ internal static partial class RacesContext
                 Dispose();
                 return;
             }
-            var hair = CharacterPartRenderers(graphics.ShapeSkinnedMeshRenderersPerBodySlot, BodyPart.Hair)
-                .Where(renderer => renderer && renderer.sharedMesh && SupportsClearance(renderer))
-                .Select(renderer => (Renderer: renderer, Mesh: renderer.sharedMesh)).ToArray();
+            var groom = GroomRenderers(graphics.ShapeSkinnedMeshRenderersPerBodySlot)
+                .Where(part => SupportsClearance(part.Renderer, part.Beard))
+                .Select(part => (part.Renderer, part.Renderer.sharedMesh, part.Beard)).ToArray();
             var wardrobe = CharacterPartRenderers(graphics.ArmorSkinnedMeshRenderersPerBodySlot, BodyPart.Body)
                 .Where(renderer => renderer && renderer.sharedMesh)
                 .Select(renderer => (Renderer: renderer, Mesh: renderer.sharedMesh, Level: Detail(renderer))).ToArray();
-            if (hair.Length == 0 || wardrobe.Length == 0)
+            if (wardrobe.Length == 0)
             {
                 Dispose();
                 return;
             }
             var sameWardrobe = _wardrobe.SequenceEqual(wardrobe);
-            var sameHair = _hair.SequenceEqual(hair) && _headToAnatomy == headToAnatomy;
-            if (sameWardrobe && sameHair) return;
-            ClearHair();
-            _hair = hair;
+            if (groom.Length == 0)
+            {
+                DetachGroom();
+                if (!sameWardrobe) ReleaseProfile();
+                return;
+            }
+            var sameGroom = _groom.SequenceEqual(groom) && _headToAnatomy == headToAnatomy;
+            if (sameWardrobe && sameGroom) return;
+            DetachGroom();
+            _groom = groom;
             _headToAnatomy = headToAnatomy;
-            var primary = hair.OrderBy(row => Detail(row.Renderer)).First();
-            var bones = primary.Renderer.bones;
-            var head = Array.FindIndex(bones, bone => bone && bone.name == "Bip001 Head");
-            _head = head >= 0 ? bones[head] : null;
-            if (!sameHair) _hangingLength = MeasureHangingLength(primary.Mesh, head);
+            MeasureGroom();
+            if (!_head && graphics.Animator && graphics.Animator.isHuman)
+                _head = graphics.Animator.GetBoneTransform(HumanBodyBones.Head);
             if (!sameWardrobe)
             {
                 ReleaseProfile();
@@ -741,12 +776,36 @@ internal static partial class RacesContext
             int Detail(Renderer renderer) => Array.FindIndex(levels, level => level.renderers.Contains(renderer));
         }
 
-        private float MeasureHangingLength(Mesh mesh, int head)
+        private void MeasureGroom()
         {
-            if (head < 0) return 0f;
+            _hangingLength = 0f;
+            foreach (var (renderer, mesh, beard) in _groom)
+            {
+                if (!renderer || !mesh) continue;
+                var bones = renderer.bones;
+                var head = Array.FindIndex(bones, bone => bone && bone.name == "Bip001 Head");
+                if (head < 0) continue;
+
+                if (!_head) _head = bones[head];
+                if (beard) continue;
+
+                var neck = Array.FindIndex(bones, bone => bone && bone.name == "Bip001 Neck");
+                // A lower detail can omit the hanging locks present in the same hairstyle.
+                _hangingLength = Mathf.Max(_hangingLength, MeasureHangingLength(mesh, head, neck));
+            }
+        }
+
+        private float MeasureHangingLength(Mesh mesh, int head, int neck)
+        {
             var rest = ReadBodyShapeRest(mesh);
-            if (head >= rest.BindPoses.Length) return 0f;
+            if (head < 0 || head >= rest.BindPoses.Length) return 0f;
+            var lengths = HangingLengths.GetOrCreateValue(mesh);
+            var key = (head, neck, _headToAnatomy);
+            if (lengths.TryGetValue(key, out var length)) return length;
             var frame = _headToAnatomy * rest.BindPoses[head];
+            var neckHeight = neck >= 0 && neck < rest.BindPoses.Length
+                ? frame.MultiplyPoint3x4(rest.BindPoses[neck].inverse.GetColumn(3)).y
+                : -6.7f;
             var points = rest.Vertices.Select(frame.MultiplyPoint3x4).ToArray();
             var triangles = rest.Triangles;
             var back = 0f;
@@ -760,9 +819,11 @@ internal static partial class RacesContext
                 if (center.z >= -2.8f) continue;
                 var area = Vector3.Cross(b - a, c - a).magnitude;
                 back += area;
-                if (center.y < -6.7f) belowNeck += area;
+                belowNeck += area * ContactFade(neckHeight + .35f, neckHeight - .65f, center.y);
             }
-            return back > 0f ? ContactFade(.112f, .18f, belowNeck / back) : 0f;
+            length = back > 0f ? ContactFade(.112f, .18f, belowNeck / back) : 0f;
+            lengths.Add(key, length);
+            return length;
         }
 
         private void BuildWardrobeProfile(GraphicsCharacter graphics)
@@ -787,8 +848,36 @@ internal static partial class RacesContext
             // The simplified equipment can lose the collar's side faces. All hair detail
             // levels use the same outline to keep the contact and silhouette continuous.
             var detail = wardrobe.Where(row => row.Level >= 0).Select(row => row.Level).DefaultIfEmpty(-1).Min();
-            var sections = wardrobe.Where(row => row.Level == detail || row.Level < 0).ToArray();
-            _profile = BuildProfile(sections, out _profileRange);
+            var sections = new List<(Mesh Mesh, Matrix4x4 ToField, int[] Slots)>();
+            var sectionKeys = new List<string>();
+            foreach (var (renderer, mesh, level) in wardrobe)
+            {
+                if (level >= 0 && level != detail) continue;
+                var index = Array.IndexOf(renderer.bones, _chest);
+                var rest = ReadBodyShapeRest(mesh);
+                if (index < 0 || index >= rest.BindPoses.Length) continue;
+                var slots = SurfaceSubMeshes(mesh, renderer, false);
+                if (slots.Length == 0) continue;
+                var field = _chestToField * rest.BindPoses[index];
+                var coordinates = new int[16];
+                // World-to-local roundoff can differ when the preview turns. Project each
+                // cached outline from the same field, at a precision of ten micrometres.
+                for (var element = 0; element < coordinates.Length; element++)
+                {
+                    coordinates[element] = Mathf.RoundToInt(field[element] * 100000f);
+                    field[element] = coordinates[element] * .00001f;
+                }
+                sections.Add((mesh, field, slots));
+                sectionKeys.Add($"{CharacterModelFingerprint(mesh)}:{string.Join(",", slots)}:{string.Join(",", coordinates)}");
+            }
+            if (sections.Count == 0) return;
+            var key = "groom-wardrobe:" + string.Join("|", sectionKeys);
+            var data = CharacterModelPresentation.RetainSourceData(_profileKeys, key, () => BuildProfile(sections), null);
+            if (data[0] is Texture2D outline)
+            {
+                _profile = outline;
+                _frontProfile = (Texture2D)data[1];
+            }
 
             static Vector3 BindNeckFromSkeleton(Transform chestBone, Matrix4x4 chestBind)
             {
@@ -799,32 +888,29 @@ internal static partial class RacesContext
             }
         }
 
-        private bool SupportsClearance(SkinnedMeshRenderer renderer)
+        private bool SupportsClearance(SkinnedMeshRenderer renderer, bool beard)
         {
             renderer.GetSharedMaterials(_materials);
-            return _materials.Any(material => material && material.HasProperty(Enabled));
+            var property = beard ? BeardMode : Enabled;
+            return _materials.Any(material => material && material.HasProperty(property));
         }
 
-        private Texture2D BuildProfile((SkinnedMeshRenderer Renderer, Mesh Mesh, int Level)[] sections, out Vector4 range)
+        private static UnityEngine.Object[] BuildProfile(List<(Mesh Mesh, Matrix4x4 ToField, int[] Slots)> sections)
         {
-            range = default;
             var radii = new float[Angles * Heights];
             var back = new float[radii.Length];
-            foreach (var (renderer, mesh, _) in sections)
+            var front = new float[Angles * FrontHeights];
+            foreach (var (mesh, toField, slots) in sections)
             {
-                var bones = renderer.bones;
                 var rest = ReadBodyShapeRest(mesh);
-                var chest = Array.IndexOf(bones, _chest);
-                if (chest < 0 || chest >= rest.BindPoses.Length) continue;
-                var toField = _chestToField * rest.BindPoses[chest];
                 var vertices = rest.Vertices.Select(toField.MultiplyPoint3x4).ToArray();
-                var indices = SurfaceTriangles(mesh, renderer, false);
+                var indices = ReadSurfaceTriangles(mesh, slots);
                 for (var index = 0; index < indices.Length; index += 3)
                 {
                     var a = vertices[indices[index]];
                     var b = vertices[indices[index + 1]];
                     var c = vertices[indices[index + 2]];
-                    var first = Mathf.Max(0, Mathf.CeilToInt((Mathf.Min(a.y, b.y, c.y) - Bottom) / RowHeight));
+                    var first = Mathf.Max(-LowerFrontRows, Mathf.CeilToInt((Mathf.Min(a.y, b.y, c.y) - Bottom) / RowHeight));
                     var last = Mathf.Min(Heights - 1, Mathf.FloorToInt((Mathf.Max(a.y, b.y, c.y) - Bottom) / RowHeight));
                     for (var y = first; y <= last; y++)
                     {
@@ -844,14 +930,18 @@ internal static partial class RacesContext
                             for (var column = left; column <= right; column++)
                             {
                                 var at = (column + .5f) * BackColumnWidth - BackHalfWidth;
-                                var depth = -Mathf.LerpUnclamped(start.y, end.y, (at - start.x) / edge.x);
-                                var pixel = y * Angles + column;
-                                if (depth > back[pixel]) back[pixel] = depth;
+                                var depth = Mathf.LerpUnclamped(start.y, end.y, (at - start.x) / edge.x);
+                                var frontPixel = (y + LowerFrontRows) * Angles + column;
+                                if (depth > front[frontPixel]) front[frontPixel] = depth;
+                                if (y >= 0 && -depth > back[y * Angles + column]) back[y * Angles + column] = -depth;
                             }
                         }
+                        if (y < 0) continue;
                         var cross = Cross(start, edge);
-                        for (var angle = 0; angle < Angles; angle++)
+                        var (firstRay, lastRay) = SectionRays(start, end, cross);
+                        for (var ray = firstRay; ray <= lastRay; ray++)
                         {
+                            var angle = (ray + Angles) % Angles;
                             var direction = Rays[angle];
                             var determinant = Cross(direction, edge);
                             if (Mathf.Abs(determinant) < 1e-6f) continue;
@@ -864,25 +954,18 @@ internal static partial class RacesContext
                     }
                 }
             }
-            if (!radii.Any(radius => radius > .02f)) return null;
-            range = new Vector4(Bottom, Top, BackHalfWidth, 0f);
-            var result = new Texture2D(Angles, 2 * Heights + 1, TextureFormat.RFloat, false, true)
-            {
-                name = "Groom equipment contour",
-                filterMode = FilterMode.Bilinear,
-                wrapModeU = TextureWrapMode.Repeat,
-                wrapModeV = TextureWrapMode.Clamp
-            };
+            if (!radii.Any(radius => radius > .02f)) return [new TextAsset(string.Empty)];
+            var values = new float[Angles * (2 * Heights + 1)];
+            SmoothCollarContour(radii).CopyTo(values, 0);
+            WriteContour(radii, values, 1, true);
+            WriteContour(back, values, Heights + 1, false);
+            var frontValues = new float[front.Length];
+            WriteContour(front, frontValues, 0, false);
+            var result = CreateContourTexture(values, 2 * Heights + 1, "Groom equipment contour", TextureWrapMode.Repeat);
             try
             {
-                // The atlas stores the collar outline, radial slices, and the posterior profile.
-                var values = new float[Angles * (2 * Heights + 1)];
-                SmoothCollarContour(radii).CopyTo(values, 0);
-                WriteContour(radii, values, 1, true);
-                WriteContour(back, values, Heights + 1, false);
-                result.SetPixelData(values, 0);
-                result.Apply(false);
-                return result;
+                var frontProfile = CreateContourTexture(frontValues, FrontHeights, "Groom front equipment contour", TextureWrapMode.Clamp);
+                return [result, frontProfile];
             }
             catch
             {
@@ -894,6 +977,20 @@ internal static partial class RacesContext
 
             static float Cross(Vector2 first, Vector2 second) => first.x * second.y - first.y * second.x;
 
+            static (int First, int Last) SectionRays(Vector2 start, Vector2 end, float cross)
+            {
+                if (start.sqrMagnitude < 1e-10f || end.sqrMagnitude < 1e-10f ||
+                    Mathf.Abs(cross) < 1e-8f && Vector2.Dot(start, end) <= 0f)
+                    return (0, Angles - 1);
+                var first = (Mathf.Atan2(start.y, start.x) / FullCircle + .5f) * Angles - .5f;
+                var last = (Mathf.Atan2(end.y, end.x) / FullCircle + .5f) * Angles - .5f;
+                if (last - first > Angles * .5f) first += Angles;
+                else if (first - last > Angles * .5f) last += Angles;
+                // A segment can only meet a forward ray between its endpoint headings.
+                // Keep the neighbouring rays and let the intersection test resolve the boundary.
+                return (Mathf.FloorToInt(Mathf.Min(first, last)) - 1, Mathf.CeilToInt(Mathf.Max(first, last)) + 1);
+            }
+
             static void Intersect(Vector3 a, Vector3 b, float height, ref Vector2 first, ref Vector2 last, ref int count)
             {
                 if ((a.y > height) == (b.y > height)) return;
@@ -904,14 +1001,37 @@ internal static partial class RacesContext
             }
         }
 
+        private static Texture2D CreateContourTexture(float[] values, int height, string name, TextureWrapMode wrap)
+        {
+            var texture = new Texture2D(Angles, height, TextureFormat.RFloat, false, true)
+            {
+                name = name,
+                filterMode = FilterMode.Bilinear,
+                wrapModeU = wrap,
+                wrapModeV = TextureWrapMode.Clamp
+            };
+            try
+            {
+                texture.SetPixelData(values, 0);
+                texture.Apply(false);
+                return texture;
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(texture);
+                throw;
+            }
+        }
+
         private static void WriteContour(float[] contour, float[] target, int startRow, bool circular)
         {
             var expanded = new float[contour.Length];
-            for (var row = 0; row < Heights; row++)
+            var height = contour.Length / Angles;
+            for (var row = 0; row < height; row++)
             for (var angle = 0; angle < Angles; angle++)
             {
                 var furthest = 0f;
-                for (var y = Mathf.Max(0, row - 2); y <= Mathf.Min(Heights - 1, row + 2); y++)
+                for (var y = Mathf.Max(0, row - 2); y <= Mathf.Min(height - 1, row + 2); y++)
                 for (var offset = -2; offset <= 2; offset++)
                 {
                     var column = Index(angle + offset);
@@ -921,7 +1041,7 @@ internal static partial class RacesContext
                 }
                 expanded[row * Angles + angle] = furthest;
             }
-            for (var row = 0; row < Heights; row++)
+            for (var row = 0; row < height; row++)
             for (var angle = 0; angle < Angles; angle++)
             {
                 var start = row * Angles;
@@ -960,18 +1080,34 @@ internal static partial class RacesContext
 
         internal void Apply(bool initializing = false)
         {
-            if (!_chest || !_head || !_profile) return;
+            if (!_chest || !_profile) return;
+
+            // Cloth can replace the rendered mesh after the wardrobe is attached.
+            var meshChanged = false;
+            for (var index = 0; index < _groom.Length; index++)
+            {
+                var (renderer, previous, beard) = _groom[index];
+                if (!renderer) continue;
+
+                var mesh = renderer.sharedMesh;
+                if (mesh == previous) continue;
+                _groom[index] = (renderer, mesh, beard);
+                meshChanged = true;
+            }
+            if (meshChanged) MeasureGroom();
+            if (!_head) return;
+
             var fromWorld = _chestToField * _chest.worldToLocalMatrix;
             var toWorld = fromWorld.inverse;
             var anatomy = _headToAnatomy * _head.worldToLocalMatrix;
-            foreach (var (renderer, _) in _hair)
+            foreach (var (renderer, _, beard) in _groom)
             {
                 if (!renderer || !renderer.enabled || !initializing && !renderer.isVisible) continue;
-                Write(renderer, _profile, fromWorld, toWorld, anatomy);
+                Write(renderer, _profile, beard, fromWorld, toWorld, anatomy);
             }
         }
 
-        private void Write(SkinnedMeshRenderer renderer, Texture2D profile, Matrix4x4 fromWorld = default,
+        private void Write(SkinnedMeshRenderer renderer, Texture2D profile, bool beard = false, Matrix4x4 fromWorld = default,
             Matrix4x4 toWorld = default, Matrix4x4 anatomy = default)
         {
             renderer.GetPropertyBlock(_properties);
@@ -990,39 +1126,46 @@ internal static partial class RacesContext
 
             void WriteProperties()
             {
-                _properties.SetFloat(Enabled, profile ? 1f : 0f);
+                _properties.SetFloat(Enabled, profile && (!beard || _frontProfile) ? 1f : 0f);
+                _properties.SetFloat(BeardMode, beard ? 1f : 0f);
                 _properties.SetTexture(Profile, profile ? profile : Texture2D.blackTexture);
+                _properties.SetTexture(FrontProfile, profile && _frontProfile ? _frontProfile : Texture2D.blackTexture);
                 if (!profile) return;
                 _properties.SetVector(ProfileGrid, new Vector4(1f / profile.width, 1f / profile.height, profile.width, profile.height));
+                if (_frontProfile)
+                {
+                    _properties.SetVector(FrontProfileGrid, new Vector4(1f / _frontProfile.width, 1f / _frontProfile.height,
+                        _frontProfile.width, _frontProfile.height));
+                    _properties.SetFloat(FrontProfileBottom, FrontBottom);
+                }
                 _properties.SetMatrix(FromWorld, fromWorld);
                 _properties.SetMatrix(ToWorld, toWorld);
                 _properties.SetMatrix(HeadFromWorld, anatomy);
-                var range = _profileRange;
-                range.w = _hangingLength;
-                _properties.SetVector(Range, range);
+                _properties.SetVector(Range, new Vector4(Bottom, Top, BackHalfWidth, _hangingLength));
             }
         }
 
-        private void ClearHair()
+        internal void DetachGroom()
         {
             if (_profile)
-                foreach (var (renderer, _) in _hair)
+                foreach (var (renderer, _, _) in _groom)
                     if (renderer) Write(renderer, null);
-            _hair = [];
+            _groom = [];
             _head = null;
         }
 
         private void ReleaseProfile()
         {
-            if (_profile) UnityEngine.Object.Destroy(_profile);
+            CharacterModelPresentation.ReleaseSourceData(_profileKeys);
             _profile = null;
+            _frontProfile = null;
             _wardrobe = [];
             _chest = null;
         }
 
         public void Dispose()
         {
-            ClearHair();
+            DetachGroom();
             ReleaseProfile();
             _materials.Clear();
             _properties.Clear();
@@ -1046,11 +1189,72 @@ internal static partial class RacesContext
         ContactFade(landmarks.w * 1.6f, landmarks.w * .9f, Mathf.Abs(point.x)) *
         ContactFade(.10f, .48f, point.z);
 
-    private static Mesh FitGroomContact(Mesh source, (int Channel, float Weight, bool Bake)[] weights,
-        Matrix4x4 toSkin, ContactSurface surface,
-        Matrix4x4 anatomy, Vector4 landmarks, bool beard, HashSet<int> clothRoots, GroomCutout cutout)
+    private sealed class GroomContactGeometry(Vector3[] vertices, Vector3[] contact, Vector3[] normals,
+        Vector4[] tangents, int[] triangles, bool bakeFit, Vector2[] uv, int uvDimension)
     {
-        if (surface.IsEmpty || !source.isReadable && !CanCopyBlendShapeFrames(source)) return null;
+        internal Vector3[] Vertices = vertices;
+        internal BoneWeight[] Weights;
+        internal readonly Vector3[] Contact = contact;
+        internal readonly Vector3[] Normals = normals;
+        internal readonly Vector4[] Tangents = tangents;
+        internal readonly int[] Triangles = triangles;
+        internal readonly bool BakeFit = bakeFit;
+        internal Vector2[] Uv = uv;
+        internal readonly int UvDimension = uvDimension;
+    }
+
+    private sealed class BeardContactRig(BoneWeight[] beard, BoneWeight[] skin, int[] palette)
+    {
+        internal readonly BoneWeight[] Beard = beard;
+        internal readonly BoneWeight[] Skin = skin;
+        internal readonly int[] Palette = palette;
+    }
+
+    private static int[] BeardContactPalette(Matrix4x4[] beardPoses, Transform[] beardBones,
+        Matrix4x4[] skinPoses, Transform[] skinBones, Matrix4x4 toSkin)
+    {
+        if (skinPoses.Length != skinBones.Length || beardPoses.Length != beardBones.Length) return null;
+
+        var compatible = new Dictionary<Transform, int>();
+        for (var bone = 0; bone < skinBones.Length; bone++)
+        {
+            var transform = skinBones[bone];
+            if (!transform) continue;
+            var index = Array.IndexOf(beardBones, transform);
+            if (index < 0) continue;
+            var mapped = skinPoses[bone] * toSkin;
+            var target = beardPoses[index];
+            if ((mapped.GetColumn(3) - target.GetColumn(3)).sqrMagnitude > .002f * .002f) continue;
+            if (Enumerable.Range(0, 3).Any(column =>
+                    (mapped.GetColumn(column) - target.GetColumn(column)).sqrMagnitude > .02f * .02f)) continue;
+            compatible[transform] = index;
+        }
+        if (compatible.Count == 0) return null;
+        var palette = new int[skinBones.Length];
+        for (var index = 0; index < skinBones.Length; index++)
+        {
+            // A beard may bind a lip bone differently from the skin. Use the nearest
+            // compatible ancestor in its palette to follow the face without that offset.
+            var bone = skinBones[index];
+            while (bone && !compatible.ContainsKey(bone)) bone = bone.parent;
+            palette[index] = bone ? compatible[bone] : -1;
+        }
+        return palette;
+    }
+
+    private static BeardContactRig CaptureBeardContactRig(Mesh beard, BodyShapeRest skin, int[] palette)
+    {
+        if (palette == null || !beard.isReadable) return null;
+        foreach (var count in beard.GetBonesPerVertex())
+            if (count is < 1 or > 4) return null;
+        var weights = beard.boneWeights;
+        return weights.Length == beard.vertexCount ? new BeardContactRig(weights, skin.Weights, palette) : null;
+    }
+
+    private static GroomContactGeometry CaptureGroomContactGeometry(Mesh source,
+        (int Channel, float Weight, bool Bake)[] weights, bool hasCutout)
+    {
+        if (!source.isReadable && !CanCopyBlendShapeFrames(source)) return null;
         var (vertices, normals, tangents, triangles) = ReadNativeRestMesh(source,
             mesh => (mesh.vertices, mesh.normals, mesh.tangents, mesh.triangles));
         if (triangles.Length == 0 || vertices.Length != normals.Length) return null;
@@ -1087,6 +1291,24 @@ internal static partial class RacesContext
                 }
             }
         }
+        var uvDimension = hasCutout && source.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord0)
+            ? source.GetVertexAttributeDimension(UnityEngine.Rendering.VertexAttribute.TexCoord0)
+            : 0;
+        var uv = uvDimension is >= 2 and <= 4 ? ReadNativeRestMesh(source, mesh => mesh.uv) : null;
+        return new GroomContactGeometry(vertices, contact, normals, tangents, triangles, bakeFit, uv, uvDimension);
+    }
+
+    private static GroomContactGeometry FitGroomContact(GroomContactGeometry geometry, Matrix4x4 toSkin,
+        ContactSurface surface, Matrix4x4 anatomy, Vector4 landmarks, bool beard, HashSet<int> clothRoots,
+        GroomCutout cutout, BeardContactRig contactRig, CancellationToken cancellation)
+    {
+        if (surface.IsEmpty) return null;
+        cancellation.ThrowIfCancellationRequested();
+        var vertices = geometry.Vertices;
+        var contact = geometry.Contact;
+        var normals = geometry.Normals;
+        var tangents = geometry.Tangents;
+        var triangles = geometry.Triangles;
         var points = contact.Select(toSkin.MultiplyPoint3x4).ToArray();
         // Keep duplicated vertices at texture seams together, including at nonzero morph weights.
         var groups = WeldContactVertices(contact, out var primary);
@@ -1113,13 +1335,14 @@ internal static partial class RacesContext
         var reach = beard ? .023f : .018f;
         foreach (var vertex in primary.Values)
         {
+            if ((vertex & 255) == 0) cancellation.ThrowIfCancellationRequested();
             if (movable != null && !movable[vertex]) continue;
             var anatomyPoint = anatomy.MultiplyPoint3x4(points[vertex]);
             // At the mouth, a perpendicular ray can reach a nostril or the back of a lip.
             // Use the forward skin surface for nearby upper-lip cards, including closed bands.
             var lip = beard ? UpperLipContact(anatomyPoint, landmarks) : 0f;
             if (lip > 0f && surface.Project(points[vertex], forward, out var frontGap, out var frontNormal) &&
-                Mathf.Abs(frontGap) < .012f)
+                frontGap is > -.012f and < .018f)
             {
                 upperLip[vertex] = lip;
                 directions[vertex] = forward;
@@ -1206,57 +1429,46 @@ internal static partial class RacesContext
                 // the visible strands and for the mouth to move behind the rim.
                 var frontMinimum = beardRim[index] ? -.0012f : Mathf.Lerp(-.0004f, .0014f, outside);
                 var frontMaximum = beardRim[index] ? .00015f : Mathf.Lerp(.0006f, .0022f, outside);
-                var adjustment = Mathf.Clamp(Mathf.Clamp(gap, frontMinimum, frontMaximum) - gap, -.007f, .008f);
+                var adjustment = Mathf.Clamp(Mathf.Clamp(gap, frontMinimum, frontMaximum) - gap, -.013f, .008f);
                 amount = Mathf.Lerp(amount, adjustment, lip);
             }
             var offset = directions[index] * amount;
             if (chin > 0f) offset -= forward * Mathf.Max(0f, chin + Vector3.Dot(offset, forward));
             offsets[index] = inverse.MultiplyVector(offset);
         }
+        cancellation.ThrowIfCancellationRequested();
         LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin);
         var repairedCards = beard
             ? LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, forward,
-                point => UpperLipCardClearance(point, surface, anatomy, landmarks, forward))
+                point => UpperLipCardClearance(point, surface, anatomy, landmarks, forward), cancellation)
             : LiftHairCards();
         if (repairedCards)
             LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin);
-        var uvDimension = cutout.Mask != null && source.HasVertexAttribute(UnityEngine.Rendering.VertexAttribute.TexCoord0)
-            ? source.GetVertexAttributeDimension(UnityEngine.Rendering.VertexAttribute.TexCoord0)
-            : 0;
-        var rootUv = uvDimension is >= 2 and <= 4
-            ? SeatUpperLipTexture(source, triangles, points, groups, distance, anatomy, landmarks, cutout)
+        cancellation.ThrowIfCancellationRequested();
+        var rootUv = geometry.Uv != null
+            ? SeatUpperLipTexture(geometry.Uv, triangles, points, groups, distance, anatomy, landmarks, cutout)
             : null;
-        if (!bakeFit && rootUv == null && !offsets.Any(offset => offset.sqrMagnitude > 1e-10f)) return null;
-        var target = CopyReadableSkin(source);
-        try
+        if (contactRig != null)
+            geometry.Weights = FitBeardContactWeights(contactRig, surface, points, groups, primary.Values, offsets,
+                directions, distance, toSkin, cancellation);
+        if (!geometry.BakeFit && rootUv == null && geometry.Weights == null &&
+            !offsets.Any(offset => offset.sqrMagnitude > 1e-10f)) return null;
+        var moved = vertices.Select((point, index) => point + offsets[groups[index]]).ToArray();
+        var before = BodyShapeNormals(vertices, triangles);
+        var after = BodyShapeNormals(moved, triangles);
+        for (var index = 0; index < normals.Length; index++)
         {
-            var moved = vertices.Select((point, index) => point + offsets[groups[index]]).ToArray();
-            var before = BodyShapeNormals(vertices, triangles);
-            var after = BodyShapeNormals(moved, triangles);
-            for (var index = 0; index < normals.Length; index++)
-            {
-                if (movable != null && !movable[groups[index]]) continue;
-                if (before[index] == Vector3.zero || after[index] == Vector3.zero) continue;
-                var turn = Quaternion.FromToRotation(before[index], after[index]);
-                normals[index] = turn * normals[index];
-                if (tangents.Length != vertices.Length) continue;
-                var tangent = turn * (Vector3)tangents[index];
-                tangents[index] = new Vector4(tangent.x, tangent.y, tangent.z, tangents[index].w);
-            }
-            target.vertices = moved;
-            target.normals = normals;
-            if (tangents.Length == vertices.Length) target.tangents = tangents;
-            if (rootUv != null) SetGroomRootUv(target, rootUv, uvDimension);
-            var bounds = source.bounds;
-            foreach (var point in moved) bounds.Encapsulate(point);
-            target.bounds = bounds;
-            return target;
+            if (movable != null && !movable[groups[index]]) continue;
+            if (before[index] == Vector3.zero || after[index] == Vector3.zero) continue;
+            var turn = Quaternion.FromToRotation(before[index], after[index]);
+            normals[index] = turn * normals[index];
+            if (tangents.Length != vertices.Length) continue;
+            var tangent = turn * (Vector3)tangents[index];
+            tangents[index] = new Vector4(tangent.x, tangent.y, tangent.z, tangents[index].w);
         }
-        catch
-        {
-            UnityEngine.Object.Destroy(target);
-            throw;
-        }
+        geometry.Vertices = moved;
+        geometry.Uv = rootUv;
+        return geometry;
 
         bool IsAttachment(int index) => directions[index] != Vector3.zero &&
             gaps[index] >= -.010f && gaps[index] <= (beard ? .018f : .014f);
@@ -1265,10 +1477,19 @@ internal static partial class RacesContext
         {
             var gap = gaps[index];
             var alignment = Vector3.Dot(skinNormals[index], forward);
-            if (chinRegion[index] <= 0f || gap >= .009f || alignment < .42f) return;
+            if (chinRegion[index] <= 0f || alignment < .42f) return;
             // The visible ends of the open chin seam need some overlap with the moving jaw.
             var overlap = Mathf.Lerp(.0012f, .0057f, exterior[index]);
-            chinInset[index] = Mathf.Clamp((gap + overlap) / alignment, 0f, .010f) * chinRegion[index];
+            var inset = (gap + overlap) / alignment;
+            if (gap >= .009f)
+            {
+                // An open edge can sit on the end of a free strand. Only close a wider
+                // seam where the root still projects directly onto the jaw.
+                if (!surface.Project(points[index], forward, out var frontGap, out _) ||
+                    frontGap is < 0f or > .017f) return;
+                inset = frontGap + overlap;
+            }
+            chinInset[index] = Mathf.Clamp(inset, 0f, gap < .009f ? .010f : .018f) * chinRegion[index];
         }
 
         void SpreadChinInset(int from, int to, float length)
@@ -1284,7 +1505,7 @@ internal static partial class RacesContext
             return LiftSide(across) | LiftSide(-across) |
                    LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, up,
                        point => ScalpCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), up,
-                           movable != null));
+                           movable != null), cancellation);
 
             bool LiftSide(Vector3 outward) => LiftGroomCards(points, triangles, groups, offsets, movable,
                 toSkin, outward, point =>
@@ -1292,7 +1513,85 @@ internal static partial class RacesContext
                     var local = anatomy.MultiplyPoint3x4(point);
                     return Mathf.Max(SideburnCardClearance(point, surface, local, outward),
                         ScalpCardClearance(point, surface, local, outward, movable != null));
-                });
+                }, cancellation);
+        }
+    }
+
+    private static BoneWeight[] FitBeardContactWeights(BeardContactRig rig, ContactSurface surface,
+        Vector3[] points, int[] groups, IEnumerable<int> roots, Vector3[] offsets, Vector3[] directions,
+        float[] distance, Matrix4x4 toSkin, CancellationToken cancellation)
+    {
+        var fitted = new Dictionary<int, BoneWeight>();
+        var influences = new Dictionary<int, float>();
+        foreach (var root in roots)
+        {
+            if ((root & 255) == 0) cancellation.ThrowIfCancellationRequested();
+            var attachment = ContactFade(.014f, .003f, distance[root]);
+            if (attachment == 0f) continue;
+            var point = points[root] + toSkin.MultiplyVector(offsets[root]);
+            if (!surface.ProjectAnchor(point, directions[root], out var depth, out var anchor)) continue;
+            var follow = attachment * ContactFade(.010f, .003f, Mathf.Abs(depth));
+            if (follow < .05f) continue;
+
+            influences.Clear();
+            Add(rig.Skin[anchor.Vertices.x], anchor.Barycentric.x * follow, rig.Palette);
+            Add(rig.Skin[anchor.Vertices.y], anchor.Barycentric.y * follow, rig.Palette);
+            Add(rig.Skin[anchor.Vertices.z], anchor.Barycentric.z * follow, rig.Palette);
+            if (influences.Values.Sum() < follow * .98f) continue;
+            var native = rig.Beard[root];
+            Add(native, 1f - follow, null);
+            var best = influences.OrderByDescending(entry => entry.Value).ThenBy(entry => entry.Key).Take(4).ToArray();
+            var total = best.Sum(entry => entry.Value);
+            var result = new BoneWeight
+            {
+                boneIndex0 = best[0].Key, weight0 = best[0].Value / total,
+                boneIndex1 = best.Length > 1 ? best[1].Key : 0, weight1 = best.Length > 1 ? best[1].Value / total : 0f,
+                boneIndex2 = best.Length > 2 ? best[2].Key : 0, weight2 = best.Length > 2 ? best[2].Value / total : 0f,
+                boneIndex3 = best.Length > 3 ? best[3].Key : 0, weight3 = best.Length > 3 ? best[3].Value / total : 0f
+            };
+            if (!result.Equals(native)) fitted.Add(root, result);
+        }
+        if (fitted.Count == 0) return null;
+        var weights = rig.Beard.ToArray();
+        for (var index = 0; index < weights.Length; index++)
+            if (fitted.TryGetValue(groups[index], out var weight)) weights[index] = weight;
+        return weights;
+
+        void Add(BoneWeight weights, float contribution, int[] palette)
+        {
+            for (var slot = 0; slot < 4; slot++)
+            {
+                var weight = BodyShapeWeight(weights, slot) * contribution;
+                if (weight <= 0f) continue;
+                var index = BodyShapeWeightIndex(weights, slot);
+                if (palette != null) index = palette[index];
+                if (index < 0) continue;
+                influences.TryGetValue(index, out var previous);
+                influences[index] = previous + weight;
+            }
+        }
+    }
+
+    private static Mesh ApplyGroomContact(Mesh source, GroomContactGeometry geometry)
+    {
+        if (geometry == null) return null;
+        var target = CopyReadableSkin(source);
+        try
+        {
+            target.vertices = geometry.Vertices;
+            if (geometry.Weights != null) target.boneWeights = geometry.Weights;
+            target.normals = geometry.Normals;
+            if (geometry.Tangents.Length == geometry.Vertices.Length) target.tangents = geometry.Tangents;
+            if (geometry.Uv != null) SetGroomRootUv(target, geometry.Uv, geometry.UvDimension);
+            var bounds = source.bounds;
+            foreach (var point in geometry.Vertices) bounds.Encapsulate(point);
+            target.bounds = bounds;
+            return target;
+        }
+        catch
+        {
+            UnityEngine.Object.Destroy(target);
+            throw;
         }
     }
 
@@ -1329,12 +1628,13 @@ internal static partial class RacesContext
     }
 
     private static bool LiftGroomCards(Vector3[] points, int[] triangles, int[] groups, Vector3[] offsets, bool[] movable,
-        Matrix4x4 toSkin, Vector3 outward, Func<Vector3, float> clearance)
+        Matrix4x4 toSkin, Vector3 outward, Func<Vector3, float> clearance, CancellationToken cancellation)
     {
         var fitted = points.Select((point, index) => point + toSkin.MultiplyVector(offsets[groups[index]])).ToArray();
         var correction = new float[points.Length];
         for (var index = 0; index < triangles.Length; index += 3)
         {
+            if (index % 768 == 0) cancellation.ThrowIfCancellationRequested();
             var a = triangles[index];
             var b = triangles[index + 1];
             var c = triangles[index + 2];

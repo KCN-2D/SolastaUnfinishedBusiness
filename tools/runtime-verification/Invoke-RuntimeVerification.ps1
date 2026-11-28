@@ -16,6 +16,7 @@ param(
     [switch] $RequireNonInputDesktop,
     [switch] $RequireNativeActionProof,
     [ValidatePattern('^[a-fA-F0-9]{64}$')] [string] $ExpectedUbSha256,
+    [Parameter(ParameterSetName = 'Probe')] [switch] $InstalledBaseline,
     [ValidateRange(15, 1800)] [int] $TimeoutSeconds = 120,
     [switch] $SkipBuild,
     [switch] $Sync,
@@ -34,6 +35,9 @@ if ($RunInBackground -and $StartupOnly) { throw 'RunInBackground requires the te
 if ($RequireOtherAppForeground -and $StartupOnly) { throw 'RequireOtherAppForeground requires the temporary probe harness and cannot be combined with StartupOnly.' }
 if ($RequireOtherAppForeground -and $ShowGameWindow) { throw 'RequireOtherAppForeground cannot be combined with ShowGameWindow.' }
 if ($RequireNativeActionProof -and (-not $requirePrivateDesktop -or $StartupOnly)) { throw 'Native action proof requires the background probe harness.' }
+if ($InstalledBaseline -and (!$SkipBuild -or $Sync -or !$ExpectedUbSha256)) {
+    throw 'An installed baseline requires SkipBuild and its expected SHA256.'
+}
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $probeId = 'UBRuntimeVerification'
 
@@ -181,7 +185,8 @@ function Get-VerificationModLoadPlan([object[]] $ModInfos, [string] $Verificatio
 
 function New-VerificationNativeUserData {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Low')]
-    param([string] $SourceDirectory, [string] $Destination, [string] $PreferencesDirectory, [string] $Owner)
+    param([string] $SourceDirectory, [string] $Destination, [string] $PreferencesDirectory, [string] $Owner,
+        [switch] $MuteAudio)
 
     if (Test-Path -LiteralPath $Destination) { throw 'The isolated native data directory already exists.' }
     if (!$PSCmdlet.ShouldProcess($Destination, 'Stage isolated native verification inputs')) { return }
@@ -219,6 +224,27 @@ function New-VerificationNativeUserData {
             throw 'A native input changed while being copied into isolation.'
         }
         $receipt += @{ source = $inputFile.source; relative = $inputFile.relative; sha256 = $hash }
+    }
+    if ($MuteAudio) {
+        $path = Join-Path $Destination 'UserPreferences.xml'
+        $document = [Xml.XmlDocument]::new()
+        $document.XmlResolver = $null
+        if ([IO.File]::Exists($path)) {
+            $settings = [Xml.XmlReaderSettings]::new()
+            $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+            $settings.XmlResolver = $null
+            $reader = [Xml.XmlReader]::Create($path, $settings)
+            try { $document.Load($reader) } finally { $reader.Dispose() }
+        } else { $document.LoadXml('<UserPreferences />') }
+        $node = $document.DocumentElement
+        if ($node.Name -cne 'UserPreferences') { throw 'Expected a native UserPreferences document for background audio.' }
+        foreach ($name in @('Settings', 'Audio', 'MasterVolume')) {
+            $child = $node.SelectSingleNode($name)
+            if (!$child) { $child = $node.AppendChild($document.CreateElement($name)) }
+            $node = $child
+        }
+        $node.InnerText = '0'
+        $document.Save($path)
     }
     return $receipt
 }
@@ -514,14 +540,18 @@ try {
         & (Join-Path $repoRoot 'tools\CustomBuildLocal\BuildCustomLocalPackage.cmd') *> (Join-Path $runDirectory 'Build.log')
         if ($LASTEXITCODE -ne 0) { throw "Package build failed with exit code $LASTEXITCODE." }
     }
-    Assert-File (Join-Path $outputDirectory 'SolastaUnfinishedBusiness.dll')
-    Assert-File (Join-Path $outputDirectory 'Info.json')
-    $result.hashes['builtUb'] = (Get-FileHash (Join-Path $outputDirectory 'SolastaUnfinishedBusiness.dll') -Algorithm SHA256).Hash
-    if (-not $ExpectedUbSha256) { $ExpectedUbSha256=$result.hashes['builtUb'] }
-    if ($ExpectedUbSha256 -ne $result.hashes['builtUb']) { throw 'ExpectedUbSha256 does not match the formal build output.' }
+    $targetDirectory = if ($InstalledBaseline) { $installedUbDirectory } else { $outputDirectory }
+    $targetAssembly = Join-Path $targetDirectory 'SolastaUnfinishedBusiness.dll'
+    Assert-File $targetAssembly
+    Assert-File (Join-Path $targetDirectory 'Info.json')
+    $targetHash = (Get-FileHash -LiteralPath $targetAssembly -Algorithm SHA256).Hash
+    if ($InstalledBaseline) { $result.hashes['installedBaselineUb'] = $targetHash }
+    else { $result.hashes['builtUb'] = $targetHash }
+    if (-not $ExpectedUbSha256) { $ExpectedUbSha256 = $targetHash }
+    if ($ExpectedUbSha256 -ne $targetHash) { throw 'ExpectedUbSha256 does not match the selected UB assembly.' }
     $result['expectedUb']=[ordered]@{sha256=$ExpectedUbSha256;location=(Join-Path $installedUbDirectory 'SolastaUnfinishedBusiness.dll');moduleVersionId=$null}
     [void] [Reflection.Assembly]::LoadFrom((Join-Path $repoRoot 'lib\Mono.Cecil.dll'))
-    $ubMetadata=[Mono.Cecil.AssemblyDefinition]::ReadAssembly((Join-Path $outputDirectory 'SolastaUnfinishedBusiness.dll'))
+    $ubMetadata=[Mono.Cecil.AssemblyDefinition]::ReadAssembly($targetAssembly)
     try { $result.expectedUb.moduleVersionId=$ubMetadata.MainModule.Mvid.ToString('D') }
     finally { $ubMetadata.Dispose() }
     $result.hashes['gameAssembly'] = (Get-FileHash (Join-Path $managedDirectory 'Assembly-CSharp.dll') -Algorithm SHA256).Hash
@@ -570,7 +600,7 @@ try {
         $references = @('mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Xml.dll', 'System.Runtime.Serialization.dll' |
             ForEach-Object { Join-Path $frameworkDirectory $_ })
         $references += Join-Path $managedDirectory 'Assembly-CSharp.dll'
-        $references += Join-Path $outputDirectory 'SolastaUnfinishedBusiness.dll'
+        $references += $targetAssembly
         $references += Join-Path $managedDirectory 'UnityModManager\UnityModManager.dll'
         $references += @(Get-ChildItem -LiteralPath $managedDirectory -Filter 'Unity*.dll' | Select-Object -ExpandProperty FullName)
         $references += @($ReferencePath | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
@@ -620,7 +650,12 @@ try {
         if (-not $StartupOnly) {
             $nativeUserFilesBefore = @(Get-VerificationNativeUserFile $nativePreferencesDirectory)
             Write-Json (Join-Path $runDirectory 'Native-OriginalFiles-Before.json') $nativeUserFilesBefore
-            $nativeInputs = @(New-VerificationNativeUserData $nativePreferencesDirectory $nativeUserDataDirectory $NativePreferencesInputDirectory $nativeUserDataOwner)
+            $nativeInputs = @(New-VerificationNativeUserData $nativePreferencesDirectory $nativeUserDataDirectory `
+                $NativePreferencesInputDirectory $nativeUserDataOwner -MuteAudio:$RunInBackground)
+            if ($RunInBackground) {
+                $isolatedPreferences = Join-Path $nativeUserDataDirectory 'UserPreferences.xml'
+                $result['backgroundAudio'] = @{ masterVolume = 0; preferenceSha256 = (Get-FileHash -LiteralPath $isolatedPreferences -Algorithm SHA256).Hash }
+            }
             [IO.File]::WriteAllText((Join-Path $nativeUserDataDirectory '.ub-runtime-evidence'), $runDirectory)
             Write-Json (Join-Path $runDirectory 'Native-UserDataInputs.json') $nativeInputs
             Write-Json (Join-Path $runDirectory 'Native-UserDataLocation.json') @{ path = $nativeUserDataDirectory; owner = $nativeUserDataOwner; evidenceDirectory = $runDirectory }
@@ -658,7 +693,7 @@ try {
         }
         Assert-File (Join-Path $installedUbDirectory 'SolastaUnfinishedBusiness.dll')
         $result.hashes['installedUb'] = (Get-FileHash (Join-Path $installedUbDirectory 'SolastaUnfinishedBusiness.dll') -Algorithm SHA256).Hash
-        if ($result.hashes['builtUb'] -ne $result.hashes['installedUb']) {
+        if ($ExpectedUbSha256 -ne $result.hashes['installedUb']) {
             throw 'The installed UB DLL differs from the build output. Use -Sync after reviewing the build.'
         }
         [xml] $ummParams = [IO.File]::ReadAllText($paramsPath)

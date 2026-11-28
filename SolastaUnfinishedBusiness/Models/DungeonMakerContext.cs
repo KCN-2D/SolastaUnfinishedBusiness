@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
 using HarmonyLib;
 using JetBrains.Annotations;
 using Newtonsoft.Json;
@@ -12,6 +13,7 @@ using SolastaUnfinishedBusiness.Api;
 using SolastaUnfinishedBusiness.Api.Helpers;
 using SolastaUnfinishedBusiness.Api.LanguageExtensions;
 using UnityEngine;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using UnityEngine.AddressableAssets;
 using static SolastaUnfinishedBusiness.Builders.DefinitionBuilder;
 using Object = UnityEngine.Object;
@@ -28,6 +30,7 @@ internal static class DungeonMakerContext
     private static readonly ConditionalWeakTable<MonsterDefinition, MonsterDefinition> UserMonsterReferences = new();
     private static readonly ReadCampaignFile ReadCampaignFromDisk = AccessTools.MethodDelegate<ReadCampaignFile>(
         AccessTools.Method(typeof(UserCampaignPoolManager), "ReadCampaignFromDisk"));
+    [ThreadStatic] private static CampaignJson _preparedCampaignJson;
 
     private delegate UserCampaign ReadCampaignFile(UserCampaignPoolManager owner, string path,
         ref bool someContentRemoved, bool fromGamingPlatform, bool fromExternalSource, List<string> removedContent);
@@ -35,86 +38,139 @@ internal static class DungeonMakerContext
     internal static bool CampaignSaveCompletionTracked { get; set; }
     internal static bool CanPreloadCampaignFiles => CampaignReadRegistrationTracked && CampaignSaveCompletionTracked;
 
-    internal static IEnumerator PreloadCampaignFiles(UserCampaignPoolManager owner)
+    private static (string Path, bool Platform)[] StartupCampaignFiles()
     {
         var directory = TacticalAdventuresApplication.UserCampaignsDirectory;
         var localFiles = Directory.Exists(directory) ? Directory.GetFiles(directory, "*.json") : [];
         var platformFiles = ServiceRepository.GetService<IGamingPlatformService>()?.UserContentPaths.ToArray() ?? [];
 
-        return PreloadCampaignFiles(owner, localFiles, platformFiles);
+        return localFiles.Select(path => (Path: path, Platform: false))
+            .Concat(platformFiles.Select(path => (Path: path, Platform: true))).ToArray();
     }
 
+    internal static bool StartCampaignJsonPreparation(UserCampaignPoolManager owner)
+    {
+        if (owner == null || owner.Enumerated || !CanPreloadCampaignFiles) return false;
+
+        try
+        {
+            var cache = CampaignFiles.GetValue(owner, _ => new CampaignFileCache());
+            cache.JsonPreparation ??= new CampaignJsonPreparation(StartupCampaignFiles().Select(source => source.Path));
+
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    internal static IEnumerator PreloadCampaignFiles(UserCampaignPoolManager owner) =>
+        PreloadCampaignFiles(owner, StartupCampaignFiles());
+
     private static IEnumerator PreloadCampaignFiles(
-        UserCampaignPoolManager owner, string[] localFiles, string[] platformFiles)
+        UserCampaignPoolManager owner, (string Path, bool Platform)[] sources)
     {
         var cache = CampaignFiles.GetValue(owner, _ => new CampaignFileCache());
         var preload = new CampaignPreload();
         cache.Preload = preload;
 
-        foreach (var source in new[] { (Files: localFiles, Platform: false), (Files: platformFiles, Platform: true) })
+        const int lookAhead = 2;
+        var pending = new Queue<Task<CampaignJson>>(lookAhead);
+        var frameWork = Stopwatch.StartNew();
+        var next = 0;
+
+        foreach (var (path, platform) in sources)
         {
-            foreach (var path in source.Files)
+            if (!CanContinue()) yield break;
+
+            while (pending.Count < lookAhead && next < sources.Length)
             {
-                if (Main.IsApplicationQuitting || !ReferenceEquals(cache.Preload, preload) || preload.Consuming)
-                {
-                    yield break;
-                }
-
-                // Leave inaccessible paths to the normal enumeration's error handling.
-                if (TryGetCampaignFileStamp(path, out var beforeRead))
-                {
-                    var removedContent = new List<string>();
-                    var someContentRemoved = false;
-                    preload.RegistrationReached = false;
-                    preload.NativeSaveObserved = false;
-                    preload.SavedPath = null;
-                    preload.Reading = true;
-                    UserCampaign campaign;
-
-                    try
-                    {
-                        campaign = ReadCampaignFromDisk(owner, path, ref someContentRemoved,
-                            source.Platform, false, removedContent);
-                    }
-                    finally
-                    {
-                        preload.Reading = false;
-                    }
-
-                    if (campaign != null)
-                    {
-                        preload.Campaigns.Add(campaign);
-                    }
-
-                    var resultPath = path;
-
-                    if (!source.Platform && preload.NativeSaveObserved && campaign != null && !File.Exists(path))
-                    {
-                        resultPath = preload.SavedPath;
-                    }
-
-                    if (TryGetCampaignFileStamp(resultPath, out var stamp) &&
-                        (stamp.Equals(beforeRead) ||
-                         preload.NativeSaveObserved &&
-                         string.Equals(resultPath, preload.SavedPath, StringComparison.OrdinalIgnoreCase) &&
-                         stamp.Equals(preload.SavedStamp)))
-                    {
-                        var key = (resultPath, source.Platform);
-
-                        if (!preload.Reads.TryGetValue(key, out var reads))
-                        {
-                            reads = new Queue<PreloadedCampaignRead>();
-                            preload.Reads.Add(key, reads);
-                        }
-
-                        var read = new PreloadedCampaignRead(stamp, campaign,
-                            preload.RegistrationReached, someContentRemoved, removedContent.ToArray());
-                        reads.Enqueue(read);
-                    }
-                }
-
-                yield return null;
+                var pendingPath = sources[next++].Path;
+                pending.Enqueue(cache.JsonPreparation?.Take(pendingPath) ??
+                                Task.Run(() => ReadStartupCampaignJson(pendingPath)));
             }
+
+            var ready = pending.Dequeue();
+            while (CanContinue() && !ready.IsCompleted)
+            {
+                yield return null;
+                frameWork.Restart();
+            }
+            if (!CanContinue()) yield break;
+
+            // Leave inaccessible paths to the normal enumeration's error handling.
+            if (TryGetCampaignFileStamp(path, out var beforeRead))
+            {
+                var removedContent = new List<string>();
+                var someContentRemoved = false;
+                preload.RegistrationReached = false;
+                preload.NativeSaveObserved = false;
+                preload.SavedPath = null;
+                preload.Reading = true;
+                var previousJson = _preparedCampaignJson;
+                _preparedCampaignJson = ready.GetAwaiter().GetResult();
+                UserCampaign campaign;
+
+                try
+                {
+                    campaign = ReadCampaignFromDisk(owner, path, ref someContentRemoved, platform, false, removedContent);
+                }
+                finally
+                {
+                    _preparedCampaignJson = previousJson;
+                    preload.Reading = false;
+                }
+
+                if (campaign != null) preload.Campaigns.Add(campaign);
+
+                var resultPath = path;
+
+                if (!platform && preload.NativeSaveObserved && campaign != null && !File.Exists(path))
+                {
+                    resultPath = preload.SavedPath;
+                }
+
+                if (TryGetCampaignFileStamp(resultPath, out var stamp) &&
+                    (stamp.Equals(beforeRead) ||
+                     preload.NativeSaveObserved &&
+                     string.Equals(resultPath, preload.SavedPath, StringComparison.OrdinalIgnoreCase) &&
+                     stamp.Equals(preload.SavedStamp)))
+                {
+                    var key = (resultPath, platform);
+
+                    if (!preload.Reads.TryGetValue(key, out var reads))
+                    {
+                        reads = new Queue<PreloadedCampaignRead>();
+                        preload.Reads.Add(key, reads);
+                    }
+
+                    var read = new PreloadedCampaignRead(stamp, campaign,
+                        preload.RegistrationReached, someContentRemoved, removedContent.ToArray());
+                    reads.Enqueue(read);
+                }
+            }
+
+            if (frameWork.ElapsedMilliseconds < 6) continue;
+
+            yield return null;
+            frameWork.Restart();
+        }
+
+        bool CanContinue() => !Main.IsApplicationQuitting && ReferenceEquals(cache.Preload, preload) && !preload.Consuming;
+    }
+
+    private static CampaignJson ReadStartupCampaignJson(string path)
+    {
+        try
+        {
+            // Use the string overload off-thread. The native reader still owns validation and registration.
+            var json = File.ReadAllText(path);
+            return new CampaignJson(json, JsonUtility.FromJson<UserCampaign>(json));
+        }
+        catch (Exception)
+        {
+            return null;
         }
     }
 
@@ -143,6 +199,8 @@ internal static class DungeonMakerContext
         if (owner != null && CampaignFiles.TryGetValue(owner, out var cache))
         {
             cache.Preload = null;
+            cache.JsonPreparation?.Stop();
+            cache.JsonPreparation = null;
         }
     }
 
@@ -311,6 +369,7 @@ internal static class DungeonMakerContext
 
     internal static void ReleaseCampaignFiles(UserCampaignPoolManager owner)
     {
+        CancelCampaignPreload(owner);
         CampaignFiles.Remove(owner);
     }
 
@@ -345,7 +404,7 @@ internal static class DungeonMakerContext
             return Length == other.Length && LastWriteUtc == other.LastWriteUtc;
         }
 
-        private long Length { get; } = length;
+        internal long Length { get; } = length;
         private DateTime LastWriteUtc { get; } = lastWriteUtc;
     }
 
@@ -363,6 +422,7 @@ internal static class DungeonMakerContext
     {
         internal Dictionary<string, CachedCampaignFile> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
         internal CampaignPreload Preload { get; set; }
+        internal CampaignJsonPreparation JsonPreparation { get; set; }
     }
 
     private sealed class CampaignPreload
@@ -375,6 +435,49 @@ internal static class DungeonMakerContext
         internal CampaignFileStamp SavedStamp;
         internal bool Reading;
         internal bool Consuming;
+    }
+
+    private sealed class CampaignJson(string text, UserCampaign campaign)
+    {
+        internal string Text { get; } = text;
+        internal UserCampaign Campaign { get; } = campaign;
+    }
+
+    private sealed class CampaignJsonPreparation
+    {
+        private const long EarlyReadBudget = 64L * 1024 * 1024;
+        private readonly Dictionary<string, TaskCompletionSource<CampaignJson>> _reads =
+            new(StringComparer.OrdinalIgnoreCase);
+        private volatile bool _stopped;
+
+        internal CampaignJsonPreparation(IEnumerable<string> paths)
+        {
+            var remaining = EarlyReadBudget;
+            foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!TryGetCampaignFileStamp(path, out var stamp) || stamp.Length > remaining) continue;
+                remaining -= stamp.Length;
+                _reads.Add(path, new TaskCompletionSource<CampaignJson>(TaskCreationOptions.RunContinuationsAsynchronously));
+            }
+            var reads = _reads.ToArray();
+            if (reads.Length == 0) return;
+
+            _ = Task.Run(() =>
+            {
+                foreach (var read in reads)
+                    read.Value.SetResult(_stopped ? null : ReadStartupCampaignJson(read.Key));
+            });
+        }
+
+        internal Task<CampaignJson> Take(string path)
+        {
+            if (!_reads.TryGetValue(path, out var ready)) return null;
+            _reads.Remove(path);
+
+            return ready.Task;
+        }
+
+        internal void Stop() => _stopped = true;
     }
 
     private sealed class PreloadedCampaignRead(CampaignFileStamp stamp, UserCampaign campaign,
@@ -407,6 +510,15 @@ internal static class DungeonMakerContext
 
     internal static UserContent TryParseUserContent<T>(string json, out T parsed) where T : UserContent
     {
+        if (_preparedCampaignJson is { Campaign: T prepared } candidate &&
+            string.Equals(candidate.Text, json, StringComparison.Ordinal))
+        {
+            _preparedCampaignJson = null;
+            parsed = prepared;
+
+            return parsed;
+        }
+
         parsed = null;
 
         try

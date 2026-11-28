@@ -45,6 +45,8 @@ internal static class BootContext
             !string.IsNullOrEmpty(RuntimeService?.AutoLoadLocationName) ||
             ServiceRepository.GetService<ISessionService>()?.Session != null)
         {
+            DungeonMakerContext.CancelCampaignPreload(StartupCampaignPool);
+            StartupCampaignPool = null;
             if (!Main.IsApplicationQuitting)
             {
                 stateMachine.RequestStateChange(stateType, parameters);
@@ -53,6 +55,8 @@ internal static class BootContext
             return;
         }
 
+        if (!ReferenceEquals(StartupCampaignPool, pool))
+            DungeonMakerContext.CancelCampaignPreload(StartupCampaignPool);
         StartupCampaignPool = pool;
         StartupTransitionRoutine = FinishStartup(stateMachine, stateType, parameters, pool);
 
@@ -141,6 +145,7 @@ internal static class BootContext
 
         StartupStarted = true;
         CoroutineHost = gameManager;
+        StartCampaignJsonPreparation();
 
 #if DEBUG
         ItemDefinitionVerification.Load();
@@ -223,6 +228,14 @@ internal static class BootContext
         RuntimeService.RuntimeLoaded += RuntimeLoadedHandler;
     }
 
+    internal static void StartCampaignJsonPreparation()
+    {
+        if (StartupCampaignPool != null || Main.Enable == null || Main.IsApplicationQuitting) return;
+
+        var pool = ServiceRepository.GetService<IUserCampaignPoolService>() as UserCampaignPoolManager;
+        if (DungeonMakerContext.StartCampaignJsonPreparation(pool)) StartupCampaignPool = pool;
+    }
+
     internal static void Unload()
     {
         DetachRuntimeLoadedHandler();
@@ -289,6 +302,8 @@ internal static class BootContext
         }
 
         RuntimeInitialized = true;
+        RacesContext.StartCharacterModelCatalogPreparation();
+        StartCampaignJsonPreparation();
 
         // There are feats that need all character classes loaded before they can properly be setup.
         FeatsContext.LateLoad();

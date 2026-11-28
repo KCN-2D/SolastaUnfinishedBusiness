@@ -736,6 +736,22 @@ Check 'every staged input receipt matches source and destination hashes' (@($cop
     $_.sha256 -cne (Get-FileHash -LiteralPath (Join-Path $owned $_.relative) -Algorithm SHA256).Hash
 }).Count -eq 0)
 Check 'staging preserves original preference, save and character bytes, sizes and write times' ((Snapshot $native) -ceq $before)
+$audioPrefs=Join-Path $fixture 'AudioPreferences';$audioOwned=Join-Path $fixture 'AudioOwned'
+$audioInput='<UserPreferences><Settings><Audio><MasterVolume>0.7</MasterVolume><MusicVolume>0.4</MusicVolume></Audio><Gui><FontSize>18</FontSize></Gui></Settings></UserPreferences>'
+Put $audioPrefs 'UserPreferences.xml' $audioInput
+New-VerificationNativeUserData $native $audioOwned $audioPrefs 'audio-owner' -MuteAudio | Out-Null
+$audioOutput=[xml][IO.File]::ReadAllText((Join-Path $audioOwned 'UserPreferences.xml'))
+Check 'background verification mutes the isolated master volume and preserves other settings' (
+    $audioOutput.SelectSingleNode('/UserPreferences/Settings/Audio/MasterVolume').InnerText -ceq '0' -and
+    $audioOutput.SelectSingleNode('/UserPreferences/Settings/Audio/MusicVolume').InnerText -ceq '0.4' -and
+    $audioOutput.SelectSingleNode('/UserPreferences/Settings/Gui/FontSize').InnerText -ceq '18')
+Check 'background verification keeps both native and case preference inputs intact' (
+    (Snapshot $native) -ceq $before -and [IO.File]::ReadAllText((Join-Path $audioPrefs 'UserPreferences.xml')) -ceq $audioInput)
+$emptyPrefs=Join-Path $fixture 'EmptyPreferences';$emptyOwned=Join-Path $fixture 'EmptyAudioOwned'
+New-VerificationNativeUserData $native $emptyOwned $emptyPrefs 'empty-audio-owner' -MuteAudio | Out-Null
+$emptyOutput=[xml][IO.File]::ReadAllText((Join-Path $emptyOwned 'UserPreferences.xml'))
+Check 'background verification mutes first launch without input preferences' (
+    $emptyOutput.SelectSingleNode('/UserPreferences/Settings/Audio/MasterVolume').InnerText -ceq '0')
 $snapshot=@(Get-VerificationNativeUserFile $native)
 Check 'snapshot covers both preferences and all original save and character files' ($snapshot.Count -eq 4 -and
     @($snapshot | Where-Object { -not $_.exists -or !$_.sha256 -or !$_.size -or !$_.lastWriteUtcTicks }).Count -eq 0)
@@ -2108,10 +2124,14 @@ else {
             $source=$RetentionSource.Replace("& (Join-Path `$PSScriptRoot 'Clear-GameTestArtifacts.ps1')",'Invoke-RetentionFixtureClear')
             if($source -ceq $RetentionSource){throw 'The retention fixture did not isolate artifact deletion.'}
             function Invoke-RetentionFixtureClear {
-                param([string]$ArtifactRoot,[switch]$PruneSuperseded,[long]$MaxRetainedBytes,[string[]]$ReferencePath,[string[]]$PreserveDirectory,[switch]$Apply)
-                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $EvidenceRoot -and $PruneSuperseded -and $Apply -and
+                param([string]$ArtifactRoot,[switch]$PruneSuperseded,[long]$MaxRetainedBytes,[string[]]$ReferencePath,[string[]]$PreserveDirectory,[switch]$Apply,[switch]$PassThru)
+                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $script:GameTestArtifactRoot -and $ArtifactRoot -cne $EvidenceRoot -and
+                    $PruneSuperseded -and $Apply -and $PassThru -and
                     $MaxRetainedBytes -eq $MaxRetainedEvidenceBytes -and $ReferencePath.Count -eq 1 -and
                     $ReferencePath[0] -ceq $StorageReferencePath[0] -and $PreserveDirectory.Count -eq 1 -and $PreserveDirectory[0] -ceq $run)
+                $receipt=Join-Path $run 'Cleanup.json'
+                Write-GtJson $receipt @{policy=@{budgetSatisfied=-not $fixture['overBudget'];retainedBytes=100}}
+                return @{path=$receipt}
             }
             function Clear-GtNativeUserData {
                 param([string]$RunDirectory,[string[]]$ReferencePath,[switch]$Keep)
@@ -2127,6 +2147,7 @@ else {
                 @{name='validation only';status='PASS';validateOnly=$true;retention=0;release=0},
                 @{name='retention disabled';status='PASS';budget=0;retention=0;release=1},
                 @{name='no runtime result';status='ERROR';runtime=$false;retention=0;release=0},
+                @{name='workspace budget exceeded';status='PASS';overBudget=$true;budget=50;retention=1;release=1},
                 @{name='native data retained';status='PASS';keepNative=$true;retention=1;release=1}
             )) {
                 $run=Join-Path $FixtureDirectory $fixture.name;[void][IO.Directory]::CreateDirectory($run)
@@ -2135,9 +2156,14 @@ else {
                     restored=$(if($fixture.ContainsKey('restored')){$fixture.restored}else{$true})};
                     EvidenceRoot=$FixtureDirectory;StorageReferencePath=@('CurrentInputs.json');
                     ValidateOnly=[bool]$fixture['validateOnly'];KeepNativeUserData=[bool]$fixture['keepNative'];
-                    MaxRetainedEvidenceBytes=$(if($fixture.ContainsKey('budget')){$fixture.budget}else{21474836480})}
+                    MaxRetainedEvidenceBytes=$(if($fixture.ContainsKey('budget')){$fixture.budget}else{40000000000})}
                 . ([scriptblock]::Create($source))
-                @{name=$fixture.name;passed=($calls.retention -eq $fixture.retention -and $calls.release -eq $fixture.release -and $calls.argumentsExact -and $calls.releaseArgumentsExact)}
+                $retentionRecorded=if($fixture.retention){
+                    $recorded=(Read-GtObject (Join-Path $run 'Result.json')).artifactRetention
+                    $recorded.budgetSatisfied -eq (-not $fixture['overBudget']) -and $recorded.limitBytes -eq $MaxRetainedEvidenceBytes
+                }else{!$result.ContainsKey('artifactRetention')}
+                @{name=$fixture.name;passed=($calls.retention -eq $fixture.retention -and $calls.release -eq $fixture.release -and
+                    $calls.argumentsExact -and $calls.releaseArgumentsExact -and $retentionRecorded)}
             }
         } $retentionBlocks[0].Extent.Text (Join-Path $Directory 'RunnerRetention')
         foreach($check in $retentionChecks){Add-StorageCheck ('automatic retention observes restoration, native release and current input ownership: '+$check.name) $check.passed}
@@ -2899,10 +2925,19 @@ foreach($case in @(
     @{name='direct visible';strict=$false;direct=$true;background=$true;show=$true;startup=$false;action=$false;reject=$true},
     @{name='direct startup';strict=$false;direct=$true;background=$true;show=$false;startup=$true;action=$false;reject=$true},
     @{name='direct without background';strict=$false;direct=$true;background=$false;show=$false;startup=$false;action=$false;reject=$true},
-    @{name='action without private mode';strict=$false;direct=$false;background=$true;show=$false;startup=$false;action=$true;reject=$true}
+    @{name='action without private mode';strict=$false;direct=$false;background=$true;show=$false;startup=$false;action=$true;reject=$true},
+    @{name='installed baseline';direct=$true;background=$true;baseline=$true;skipBuild=$true;hash=('A'*64);reject=$false},
+    @{name='installed baseline without hash';baseline=$true;skipBuild=$true;reject=$true},
+    @{name='installed baseline with sync';baseline=$true;skipBuild=$true;sync=$true;hash=('A'*64);reject=$true},
+    @{name='installed baseline with build';baseline=$true;hash=('A'*64);reject=$true}
 )) {
-    $rejected=$false
-    & {param($case,$body) Import-ContractBinding @{RequireOtherAppForeground=$case.strict;RequireNonInputDesktop=$case.direct;RunInBackground=$case.background;ShowGameWindow=$case.show;StartupOnly=$case.startup;RequireNativeActionProof=$case.action}
+    & {param($case,$body)
+        Import-ContractBinding @{
+            RequireOtherAppForeground=$case['strict'];RequireNonInputDesktop=$case['direct']
+            RunInBackground=$case['background'];ShowGameWindow=$case['show'];StartupOnly=$case['startup']
+            RequireNativeActionProof=$case['action'];InstalledBaseline=$case['baseline'];SkipBuild=$case['skipBuild']
+            Sync=$case['sync'];ExpectedUbSha256=$case['hash']
+        }
         $rejected=$false;try{. ([scriptblock]::Create($body))}catch{$rejected=$true};Add-DesktopProofCheck ('mode preflight: '+$case.name) ($rejected-eq$case.reject)
     } $case $modeBody
 }

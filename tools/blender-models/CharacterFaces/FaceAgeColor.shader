@@ -73,12 +73,12 @@ Shader "Hidden/KCN/FaceAgeColor"
                 #endif
             }
 
-            void AccumulatePigment(float2 uv, float red, inout float2 sum, inout float2 low, inout float total)
+            void AccumulatePigment(float2 uv, float red, inout float3 sum, inout float2 low, inout float total)
             {
                 float3 tap = PigmentSpace(tex2Dlod(_FaceColor, float4(uv, 0, 0)).rgb);
                 float weight = 1 - smoothstep(.045, .091, abs(tap.r - red));
                 float2 pigment = tap.gb - tap.r;
-                sum += pigment * weight;
+                sum += float3(tap.r, pigment) * weight;
                 total += weight;
                 low = min(low, lerp(1, pigment, weight));
             }
@@ -94,7 +94,7 @@ Shader "Hidden/KCN/FaceAgeColor"
                 if (influence <= 0) return color;
 
                 float3 authored = PigmentSpace(color);
-                float2 sum = 0;
+                float3 sum = 0;
                 float2 low = 1;
                 float total = 0;
                 // Compare chroma along the atlas near the cheek and nape. Reject taps
@@ -109,11 +109,15 @@ Shader "Hidden/KCN/FaceAgeColor"
                     if (stepIndex % 2 == 0)
                         AccumulatePigment(uv + direction * .039, authored.r, sum, low, total);
                 }
-                float2 reference = lerp(sum / max(total, 1), low, .54);
-                float2 delta = authored.gb - authored.r - reference;
-                float amount = influence * smoothstep(.033, .089, max(delta.x, delta.y)) * smoothstep(5, 9, total);
-                float2 ceiling = authored.r + reference + .014;
-                authored.gb = lerp(authored.gb, min(authored.gb, ceiling), amount);
+                float3 average = sum / max(total, 1);
+                float2 reference = lerp(average.yz, low, .54);
+                float2 pigment = authored.gb - authored.r;
+                float2 delta = pigment - reference;
+                float amount = influence * smoothstep(.018, .067, max(delta.x, delta.y)) * smoothstep(5, 9, total);
+                // Pale texture marks can raise both brightness and chroma in this region.
+                float red = min(authored.r, average.x + .009);
+                float2 restoredPigment = min(pigment, reference + .010);
+                authored = lerp(authored, float3(red, red + restoredPigment), amount);
                 #if !defined(UNITY_COLORSPACE_GAMMA)
                     authored = GammaToLinearSpace(saturate(authored));
                 #endif

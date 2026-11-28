@@ -66,7 +66,9 @@ public static class CharacterBuildingManagerPatcher
             List<string> __result)
         {
             if (!onlyPlayerSelectable || __result.Count == 0) return;
-            if (category == MorphotypeElementDefinition.ElementCategory.FaceShape && __result.Count > 1)
+            if (__result.Count > 1 && category is MorphotypeElementDefinition.ElementCategory.FaceShape
+                    or MorphotypeElementDefinition.ElementCategory.HairShape
+                    or MorphotypeElementDefinition.ElementCategory.BeardShape)
             {
                 var seen = new HashSet<string>(StringComparer.Ordinal);
                 __result.RemoveAll(option => !seen.Add(option));

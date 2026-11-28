@@ -130,6 +130,27 @@ try {
         throw 'New producer work reused the workspace cleanup result.'
     }
     $results.Add([pscustomobject]@{name='changed cleanup owners and new producer work require cleanup';passed=$true})
+    $cache.cleanupCompletedUtc = $null
+    if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept) $registeredWork) {
+        throw 'An incomplete cleanup was reused.'
+    }
+    $results.Add([pscustomobject]@{name='incomplete cleanup stays eligible for retry';passed=$true})
+    foreach ($scenario in @(
+        @{name='completed with evidence retained';lifecycle='references-closed-payloads-planned';receipts='planned';applied=$true;completed=$true;expected=$true},
+        @{name='producer active';lifecycle='retained-active-resource-producer';receipts='retained-active-resource-producer';applied=$true;completed=$true;expected=$false},
+        @{name='receipt evaluation deferred';lifecycle='references-closed-payloads-planned';receipts='retained-active-resource-producer';applied=$true;completed=$true;expected=$false},
+        @{name='metadata operation unfinished';lifecycle='references-closed-payloads-planned';receipts='planned';applied=$true;completed=$false;expected=$false},
+        @{name='preview only';lifecycle='references-closed-payloads-planned';receipts='planned';applied=$false;completed=$true;expected=$false}
+    )) {
+        $cleanup = [pscustomobject]@{status='INCOMPLETE';applied=$scenario.applied;completedUtc=$completed.ToString('O');
+            resourceLifecycle=[pscustomobject]@{status=$scenario.lifecycle};assemblyReceiptLifecycle=[pscustomobject]@{status=$scenario.receipts};
+            resourceCleanup=@([pscustomobject]@{applied=$true;completed=$true});testCleanup=[pscustomobject]@{applied=$true;completed=$true};
+            metadataCleanup=[pscustomobject]@{applied=$true;completed=$scenario.completed}}
+        if ([bool](Get-GtStorageCleanupCompletedUtc $cleanup) -ne $scenario.expected) {
+            throw "Storage cleanup result classification failed: $($scenario.name)"
+        }
+        $results.Add([pscustomobject]@{name=('storage cleanup result: '+$scenario.name);passed=$true})
+    }
     $reportPath = Join-Path $temporary 'Checks.json'
     $requirements = [pscustomobject]@{reportFile='Checks.json';checks=@([pscustomobject]@{name='resource recovery';minimumCount=1},[pscustomobject]@{name='localized display';minimumCount=2})}
     $validChecks = @([pscustomobject]@{name='resource recovery';passed=$true},[pscustomobject]@{name='localized display';passed=$true},[pscustomobject]@{name='localized display';passed=$true})

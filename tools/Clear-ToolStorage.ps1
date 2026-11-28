@@ -2,11 +2,13 @@
 param(
     [string]$PythonPath,
     [string]$EvidenceRoot,
+    [string]$ResourceBaseline,
     [string[]]$PreserveDirectory=@(),
     [ValidateRange(1,10)][int]$KeepAcceptedCatalogs=2,
     [ValidateRange(0,36500)][double]$MaxTestAgeDays=0,
     [ValidateRange(0,9223372036854775807)][long]$MaxTestBytes=40000000000,
-    [switch]$Apply
+    [switch]$Apply,
+    [switch]$PassThru
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'game-test/GameTest.Common.ps1')
@@ -42,37 +44,49 @@ if($Apply){
 }
 $storageLock=Enter-GtLock
 $operation=New-GtDirectory $evidence 'ToolStorage'
+$pythonAvailable=Test-Path -LiteralPath $PythonPath -PathType Leaf
+function Invoke-ResourceStorageStage([string]$LogName,[string[]]$StageArguments) {
+    $ErrorActionPreference='Continue'
+    & $PythonPath (Join-Path $PSScriptRoot 'asset-authoring/resource_storage.py') --output $operation @StageArguments *> (Join-Path $operation $LogName)
+    if($LASTEXITCODE -ne 0){throw "Resource storage stage failed. See $LogName."}
+}
 $freeBefore=([IO.DriveInfo]::new([IO.Path]::GetPathRoot($script:GameTestRepo))).AvailableFreeSpace
 $report=[ordered]@{schemaVersion=1;kind='tool-storage';evidenceDirectory=$operation;status='running';applied=[bool]$Apply;startedUtc=[datetime]::UtcNow.ToString('O');
     availableBytesBefore=$freeBefore;availableBytesAfter=$null;availableBytesChange=$null;resourceLifecycle=$null;resourceCleanup=@();testCleanup=$null}
 try{
-    $arguments=@((Join-Path $PSScriptRoot 'asset-authoring/resource_storage.py'),'--output',$operation,'--keep-accepted',"$KeepAcceptedCatalogs")
+    $arguments=@('--keep-accepted',"$KeepAcceptedCatalogs")
+    if($ResourceBaseline){$arguments+=@('--retirement-baseline',(Get-GtPath $ResourceBaseline))}
     foreach($directory in $PreserveDirectory){
         $arguments+=@('--retain-directory',(Get-GtPath $directory))
     }
     if($Apply){$arguments+='--apply'}
-    if(Test-Path -LiteralPath $PythonPath -PathType Leaf){
-        $previousErrorPreference=$ErrorActionPreference
-        try{
-            $ErrorActionPreference='Continue'
-            & $PythonPath @arguments *> (Join-Path $operation 'ResourceStorage.log')
-            $lifecycleExitCode=$LASTEXITCODE
-        }finally{$ErrorActionPreference=$previousErrorPreference}
-        if($lifecycleExitCode -ne 0){throw 'Resource lifecycle planning failed; see ResourceStorage.log.'}
+    if($pythonAvailable){
+        Invoke-ResourceStorageStage 'ResourceStorage.log' $arguments
         $lifecycle=Read-GtObject (Join-Path $operation 'ResourceLifecycle.json')
     }else{
         $lifecycle=[pscustomobject]@{status='retained-no-authoring-environment';reason='The optional authoring Python environment is not installed.';plans=@()}
     }
     $report.resourceLifecycle=$lifecycle
     $cleanup=Join-Path $PSScriptRoot 'game-test/Clear-GameTestArtifacts.ps1'
-    foreach($plan in $lifecycle.plans){
-        if($plan.files -eq 0){continue}
-        $report.resourceCleanup+=& $cleanup -ArtifactRoot $plan.root -GeneratedPayloadPlanPath $plan.plan -ReferencePath (Join-Path $operation 'RetainedInputs.json') -PreserveDirectory $PreserveDirectory -Apply:$Apply -PassThru
+    $operationReferences=@(if(Test-Path -LiteralPath (Join-Path $operation 'RetainedInputs.json') -PathType Leaf){Join-Path $operation 'RetainedInputs.json'})
+    function Invoke-ResourceRetirement($Plans) {
+        foreach($plan in $Plans){
+            if($plan.files -eq 0){continue}
+            & $cleanup -ArtifactRoot $plan.root -GeneratedPayloadPlanPath $plan.plan -ReferencePath $operationReferences -PreserveDirectory $PreserveDirectory -Apply:$Apply -PassThru
+        }
+    }
+    $report.resourceCleanup+=@(Invoke-ResourceRetirement $lifecycle.plans)
+    $receipts=$null
+    if($pythonAvailable -and $operationReferences.Count){
+        Invoke-ResourceStorageStage 'AssemblyReceiptStorage.log' @('--retired-assembly-receipts')
+        $receipts=Read-GtObject (Join-Path $operation 'AssemblyReceiptLifecycle.json')
+        $report['assemblyReceiptLifecycle']=$receipts
+        $report.resourceCleanup+=@(Invoke-ResourceRetirement $receipts.plans)
     }
     . (Join-Path $PSScriptRoot 'asset-authoring/UnityAssetBuild/BackgroundEditor.ps1')
     $unityRoot=Join-Path $script:AssetAuthoringWorkspace 'UnityWorkspace'
     $projects=@(Get-ToolAuthoringProject $unityRoot | Sort-Object -Unique)
-    $authoringReferences=@(if(Test-Path -LiteralPath (Join-Path $script:GameTestArtifactRoot 'StorageReferences.json')){Join-Path $script:GameTestArtifactRoot 'StorageReferences.json'})
+    $authoringReferences=$operationReferences+@(if(Test-Path -LiteralPath (Join-Path $script:GameTestArtifactRoot 'StorageReferences.json')){Join-Path $script:GameTestArtifactRoot 'StorageReferences.json'})
     $authoringPreserve=@($PreserveDirectory | Where-Object {Test-GtWithin $_ $script:AssetAuthoringWorkspace})
     $report['authoringCleanup']=@(if($projects.Count){
         $operationPaths=Clear-AssetAuthoringJobs -Project $projects -ReferencePath $authoringReferences -PreserveDirectory $authoringPreserve -KeepLatest 2 -MaxRetainedBytes 20000000000 -Apply:$Apply
@@ -82,19 +96,29 @@ try{
                 logicalBytes=[long]($result.actions | Measure-Object bytes -Sum | ForEach-Object {$_.Sum});retainedBytes=$result.retainedBytes;budgetSatisfied=$result.budgetSatisfied}
         }
     })
-    $report.testCleanup=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneSuperseded -MaxAgeDays $MaxTestAgeDays -MaxRetainedBytes $MaxTestBytes -KeepLatestPerCase 2 -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
-    $report['metadataCleanup']=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneReports -PruneLooseFiles -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
-    if(Test-Path -LiteralPath $PythonPath -PathType Leaf){
-        $previousErrorPreference=$ErrorActionPreference
-        try{
-            $ErrorActionPreference='Continue'
-            & $PythonPath (Join-Path $PSScriptRoot 'asset-authoring/resource_storage.py') --output $operation --inventory-only *> (Join-Path $operation 'StorageInventory.log')
-            $inventoryExitCode=$LASTEXITCODE
-        }finally{$ErrorActionPreference=$previousErrorPreference}
-        if($inventoryExitCode -ne 0){throw 'Tool storage inventory failed; see StorageInventory.log.'}
+    $report.testCleanup=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneSuperseded -MaxAgeDays $MaxTestAgeDays -MaxRetainedBytes $MaxTestBytes -KeepLatestPerCase 2 -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
+    $testPolicy=(Read-GtObject $report.testCleanup.path).policy
+    $report['testRetention']=[ordered]@{limitBytes=$MaxTestBytes;retainedBytes=$testPolicy.retainedBytes;
+        budgetSatisfied=$testPolicy.budgetSatisfied}
+    $report['metadataCleanup']=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneReports -PruneLooseFiles -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
+    if($pythonAvailable){
+        Invoke-ResourceStorageStage 'StorageInventory.log' @('--inventory-only')
         $report['toolInventory']=Join-Path $operation 'StorageInventory.json'
     }
-    $report.status='PASS'
+    $issues=@(if($lifecycle.status -like 'retained-*'){
+        "Resource retirement was deferred ($($lifecycle.status))."
+    }
+    if($receipts -and ($receipts.status -like 'retained-*' -or $receipts.unverifiedRetained.Count)){
+        'Some retired assembly receipts could not be verified. See AssemblyReceiptLifecycle.json.'
+    }
+    if($testPolicy.budgetSatisfied -eq $false){
+        "Referenced or unresolved evidence exceeds the test retention budget ($($testPolicy.retainedBytes) bytes)."
+    }
+    foreach($authoring in $report.authoringCleanup | Where-Object { $_.budgetSatisfied -eq $false }){
+        "Referenced or unresolved authoring jobs exceed their retention budget. See $($authoring.path)."
+    })
+    $report.status=if($issues.Count){'INCOMPLETE'}else{'PASS'}
+    if($issues.Count){$report['issues']=$issues; Write-Warning ($issues -join ' ')}
 }catch{
     $report.status='ERROR';$report.reason=$_.Exception.Message
     throw
@@ -105,4 +129,5 @@ try{
     try{Write-GtJson (Join-Path $operation 'Result.json') $report}
     finally{$storageLock.ReleaseMutex();$storageLock.Dispose()}
 }
-Write-Output "Tool storage report: $operation"
+if($PassThru){Write-Output (Join-Path $operation 'Result.json')}
+else{Write-Output "Tool storage report: $operation"}

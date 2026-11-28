@@ -195,6 +195,7 @@ def stage(api, workspace, args, expected, receipt_path):
     packs = create_resource_packs(manifest, archive_folder, args.release_version,
                                   previous_manifest=args.previous_manifest, previous_packs=args.previous_packs,
                                   mesh_authoring=args.mesh_authoring,
+                                  retired_render_materials=args.retire_render_material,
                                   consume_pack=consume)
     packs_path = checked_source_path(archive_folder / RESOURCE_FILES['packs'])
     if packs['catalogSha256'] != inputs['catalogSha256'] or sha(manifest) != inputs['catalogSha256']:
@@ -292,6 +293,7 @@ def main():
     draft.add_argument('--previous-manifest', type=Path)
     draft.add_argument('--previous-packs', type=Path)
     draft.add_argument('--mesh-authoring', type=Path)
+    draft.add_argument('--retire-render-material', action='append', default=[])
     final = commands.add_parser('publish')
     final.add_argument('--commit', required=True)
     args = parser.parse_args()

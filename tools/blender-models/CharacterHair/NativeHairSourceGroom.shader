@@ -4,6 +4,11 @@ Shader "KCN/SourceGroom/NativeHair"
     {
         [HideInInspector] _UBSurfaceProjection ("Native surface projection", Float) = 0
         [HideInInspector] _UBGroomWardrobe ("Equipment clearance", Float) = 0
+        [HideInInspector] _UBGroomWardrobeBeard ("Facial hair clearance", Float) = 0
+        [HideInInspector] _UBGroomWardrobeDrape ("Equipment drape", Range(0,1)) = 0
+        [HideInInspector] _UBGroomWardrobeNapeTuck ("Nape tucked under high collars", Range(0,1)) = 0
+        [HideInInspector] _UBGroomWardrobeNapeInset ("Nape inset at the collar", Range(0,1)) = 0
+        [HideInInspector] _UBGroomWardrobeShoulderLift ("Hair lifted over the shoulder", Range(0,1)) = 0
         [HideInInspector] _UBGroomWardrobeProfile ("Equipment contour", 2D) = "black" {}
         [HideInInspector] _SupportInVertexFrame ("Vertex support layout", Float) = 0
         [HideInInspector] _FlowInVertexFrame ("Vertex fiber flow", Float) = 0

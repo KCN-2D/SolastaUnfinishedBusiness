@@ -27,6 +27,7 @@ from build_models import PUBLIC_RELATIVE_PATH, RESOURCE_FILES, resource_release_
 ARTIFACTS = ROOT / "tools/game-test/artifacts"
 WORKSPACE = ROOT / "tools/asset-authoring/workspace"
 PUBLIC = ROOT / PUBLIC_RELATIVE_PATH / RESOURCE_FILES['manifest']
+CATALOG_ARCHIVE_RECEIPT = 'CatalogArchive.json'
 
 
 def read(path):
@@ -515,10 +516,10 @@ def work_marker(output):
     return output.parent/'.resource-work'/(output.name+'.json')
 
 
-def work_files(output,*,all_created=False):
+def work_files(output,*,all_created=False,metadata=()):
     if not output.is_dir():return set()
     return {path for folder,names in walk(output,owned_output=True)for name in names for path in(folder/name,)
-            if (all_created or data_payload(path))and path.is_file()}
+            if (all_created or data_payload(path) or path in metadata)and path.is_file()}
 
 
 @contextlib.contextmanager
@@ -604,7 +605,7 @@ def owned_resource_work(command,source,output,*,source_role='catalog',metadata_o
     if prior and (prior.get('kind')!='CharacterResourceWork'or Path(prior['output'])!=output or
                   prior.get('sourceRole','catalog')!=source_role or work_active(prior)):
         raise ValueError('Resource output is already owned by another active producer')
-    initial=work_files(output,all_created=source_role=='receipt')
+    initial=work_files(output,all_created=source_role=='receipt',metadata=metadata)
     old_files={Path(row['path'])for row in prior.get('files',[])}if prior else set()
     record=dict(schemaVersion=1,kind='CharacterResourceWork',output=str(output),command=command,
         state='running',sourceRole=source_role,metadataOutputs=[str(path)for path in sorted(metadata)],
@@ -621,7 +622,7 @@ def owned_resource_work(command,source,output,*,source_role='catalog',metadata_o
         state='failed';failure=error;raise
     finally:
         try:
-            current=work_files(output,all_created=source_role=='receipt')
+            current=work_files(output,all_created=source_role=='receipt',metadata=metadata)
             owned=(current-initial)|(current&old_files)
             inherited=shared_catalog_payloads(source,output,owned,record['sourceManifest']['sha256'])if source_role=='catalog'and owned else {}
             with payload_hash_operation():
@@ -886,6 +887,9 @@ class _ReceiptSnapshot:
             order.append(index)
         self.unique=tuple(unique);self.order=order
         self.retained_bytes=_retained_size((header,self.unique,order))
+        self.cache_weight=self.retained_bytes
+        self.storage_bytes=(_retained_size((header,order))+sys.getsizeof(self.unique)
+                            if self.unique else self.retained_bytes)
     def __iter__(self):return(self.unique[index]for index in self.order)
 
 
@@ -934,17 +938,20 @@ class _ReceiptBatch:
     def __init__(self):
         self.versions=_BatchReferenceVersions(self);self.pins=collections.OrderedDict();self.guards={};self.lookups={}
         self.snapshots=collections.OrderedDict();self.pending={};self.charges={}
-        self.ledger_bytes=0;self.snapshot_bytes=0;self.active={};self.active_bytes=0
+        self.ledger_bytes=0;self.snapshot_bytes=0;self.cache_weight=0;self.active={};self.active_bytes=0
+        self.shared_edges={};self.snapshot_owners={};self.shared_edge_bytes=0
         self.evictions=collections.Counter();self.category_bytes=collections.Counter();self.peak_category_bytes=collections.Counter()
         self.peak_bytes=0;self.peak_ledger_bytes=0;self.peak_snapshot_bytes=0;self.peak_active_bytes=0
         self.guard_payload_reuses=0;self.guard_metadata_reuses=0;self.protected_versions=set()
         self.uncached_snapshots=0;self.largest_uncached_snapshot_bytes=0
     def retained_bytes(self):
-        return self.ledger_bytes+self.snapshot_bytes+self.active_bytes+len(self.active)*384+self.versions.maximum_leases*8192
+        return (self.ledger_bytes+self.snapshot_bytes+self.active_bytes+self.shared_edge_bytes+
+                len(self.active)*384+self.versions.maximum_leases*8192)
     def statistics(self):
         categories={name:dict(bytes=self.category_bytes[name],peakBytes=self.peak_category_bytes[name],entries=sum(token[0]==name for token in self.charges))for name in self.category_bytes.keys()|self.peak_category_bytes.keys()}
         return dict(retainedBytes=self.retained_bytes(),peakRetainedBytes=self.peak_bytes,maximumBytes=self.maximum_bytes,
             ledgerBytes=self.ledger_bytes,snapshotBytes=self.snapshot_bytes,activeBytes=self.active_bytes,
+            sharedEdges=len(self.shared_edges),sharedEdgeBytes=self.shared_edge_bytes,
             peakLedgerBytes=self.peak_ledger_bytes,peakSnapshotBytes=self.peak_snapshot_bytes,peakActiveBytes=self.peak_active_bytes,
             categories=categories,guards=len(self.guards),lookups=len(self.lookups),pins=len(self.pins),versions=len(self.versions),
             heldLeases=self.versions.held_leases,evictions=dict(self.evictions),canonicalPayloadGuardReuses=self.guard_payload_reuses,
@@ -957,7 +964,9 @@ class _ReceiptBatch:
         key,_=self.pins.popitem(last=False);self.uncharge('pins',key);self.evictions['pins']+=1;return True
     def evict_snapshot(self):
         if not self.snapshots:return False
-        _,removed=self.snapshots.popitem(last=False);self.snapshot_bytes-=removed.retained_bytes
+        _,removed=self.snapshots.popitem(last=False)
+        self.snapshot_bytes-=removed.retained_bytes;self.cache_weight-=removed.cache_weight
+        self.release_snapshot_storage(removed)
         self.evictions['snapshots']+=1;return True
     def check_budget(self,protected=None):
         self.peak_ledger_bytes=max(self.peak_ledger_bytes,self.ledger_bytes)
@@ -1119,24 +1128,59 @@ class _ReceiptBatch:
                     header['rows']=[{name:row[name]for name in fields if name in row}if isinstance(row,dict)else row for row in original['rows']]
             else:header=original if special else({name:original[name]for name in('generatorPath','generatorSha256')if name in original}if isinstance(original,dict)else{})
             snapshot=_ReceiptSnapshot(header,document)
-            snapshot.retained_bytes+=_retained_size(key)+384
-            if snapshot.retained_bytes<=self.maximum_snapshot_bytes:
-                self.snapshots[key]=snapshot;self.snapshot_bytes+=snapshot.retained_bytes
-                while self.snapshot_bytes>self.maximum_snapshot_bytes:self.evict_snapshot()
+            key_bytes=_retained_size(key)+384
+            snapshot.cache_weight+=key_bytes;snapshot.storage_bytes+=key_bytes
+            if snapshot.cache_weight<=self.maximum_snapshot_bytes:
+                self.retain_snapshot_storage(snapshot)
+                self.snapshots[key]=snapshot;self.snapshot_bytes+=snapshot.retained_bytes;self.cache_weight+=snapshot.cache_weight
+                while self.cache_weight>self.maximum_snapshot_bytes:self.evict_snapshot()
             else:
                 # A large current receipt still has its normal input lease and
                 # final guards. Only optional reuse is omitted; do not discard
                 # the verified batch or enlarge either memory budget.
                 self.uncached_snapshots+=1
-                if snapshot.retained_bytes>self.largest_uncached_snapshot_bytes:
-                    self.largest_uncached_snapshot_bytes=snapshot.retained_bytes
+                if snapshot.cache_weight>self.largest_uncached_snapshot_bytes:
+                    self.largest_uncached_snapshot_bytes=snapshot.cache_weight
                     print('Processing a receipt outside the optional snapshot cache: '+json.dumps(
-                        dict(path=str(path),retainedBytes=snapshot.retained_bytes,cacheBytes=self.maximum_snapshot_bytes)),flush=True)
+                        dict(path=str(path),retainedBytes=snapshot.cache_weight,cacheBytes=self.maximum_snapshot_bytes)),flush=True)
         if not held:self.hold_snapshot(snapshot)
         return snapshot
+    def retain_snapshot_storage(self,snapshot):
+        identity=id(snapshot)
+        owners=self.snapshot_owners.get(identity,0)
+        self.snapshot_owners[identity]=owners+1
+        if owners:
+            return
+        edges=[]
+        for edge in snapshot.unique:
+            entry=self.shared_edges.get(edge)
+            if entry is None:
+                amount=_retained_size(edge)+sys.getsizeof([None,None,None])+64
+                entry=[edge,amount,0];self.shared_edges[edge]=entry
+                self.shared_edge_bytes+=amount
+            entry[2]+=1;edges.append(entry[0])
+        snapshot.unique=tuple(edges)
+        snapshot.retained_bytes=snapshot.storage_bytes
+
+    def release_snapshot_storage(self,snapshot):
+        identity=id(snapshot)
+        owners=self.snapshot_owners[identity]-1
+        if owners:
+            self.snapshot_owners[identity]=owners
+            return
+        del self.snapshot_owners[identity]
+        for edge in snapshot.unique:
+            entry=self.shared_edges[edge]
+            entry[2]-=1
+            if not entry[2]:
+                self.shared_edge_bytes-=entry[1]
+                del self.shared_edges[edge]
+
     def hold_snapshot(self,snapshot):
         state=self.active.get(id(snapshot))
-        if state is None:self.active[id(snapshot)]=[1,snapshot.retained_bytes];self.active_bytes+=snapshot.retained_bytes
+        if state is None:
+            self.retain_snapshot_storage(snapshot)
+            self.active[id(snapshot)]=[1,snapshot.retained_bytes];self.active_bytes+=snapshot.retained_bytes
         else:state[0]+=1
         try:self.check_budget()
         except BaseException:self.release(snapshot);raise
@@ -1152,7 +1196,9 @@ class _ReceiptBatch:
             if isinstance(value,_ReceiptSnapshot):self.release(value)
     def release(self,snapshot):
         state=self.active[id(snapshot)];state[0]-=1
-        if state[0]==0:self.active_bytes-=state[1];self.active.pop(id(snapshot))
+        if state[0]==0:
+            self.active_bytes-=state[1];self.active.pop(id(snapshot))
+            self.release_snapshot_storage(snapshot)
     def finish(self):
         for raw,target in self.lookups.items():self.lookup(raw,target)
         for _,expected,original in self.guards.values():
@@ -1170,7 +1216,8 @@ class _ReceiptBatch:
         finally:
             self.clear_pending()
             for mapping in(self.pins,self.guards,self.lookups,self.snapshots,self.pending,self.charges,self.active,self.protected_versions):mapping.clear()
-            self.ledger_bytes=self.snapshot_bytes=self.active_bytes=0
+            self.shared_edges.clear();self.snapshot_owners.clear()
+            self.ledger_bytes=self.snapshot_bytes=self.cache_weight=self.active_bytes=self.shared_edge_bytes=0
             self.category_bytes.clear()
 
 
@@ -1338,15 +1385,34 @@ def receipt_references(owners,unresolved=None,*,generation_cache=None,strict=Fal
         else:_batch.clear_pending()
 
 
+def work_metadata_outputs(record, output):
+    metadata = {Path(value) for value in record.get('metadataOutputs', [])}
+    if any(not path.is_absolute() or not path.resolve().is_relative_to(output) for path in metadata):
+        raise ValueError('A resource metadata output escaped its owner')
+    return metadata
+
+
 def work_source_inputs(record,*,generation_cache=None,unresolved=None,_batch=None):
-    """An unfinished or newer producer keeps the source closure it declared."""
+    """Retain the source and proof inputs for a protected producer."""
+    retained = set()
+    if record.get('metadataOutputs'):
+        output = checked_catalog_path(record['output'])
+        declared = {Path(pin['path']): pin for pin in record['files'] if pin.get('role') == 'metadata'}
+        for candidate in work_metadata_outputs(record, output):
+            if not candidate.is_file():
+                continue
+            proof = checked_source_path(candidate)
+            if proof in declared and sha(proof) != declared[proof]['sha256']:
+                raise _ReceiptBatchChanged('A retained producer proof changed: ' + str(proof))
+            retained.add(proof)
+        retained |= receipt_references(retained, unresolved, generation_cache=generation_cache, _batch=_batch)[0]
     pin=record.get('sourceManifest')
     if pin:
         path,_,payloads=source_definition(Path(pin['path']),pin['sha256'])
-        return {path.parent/name for name in payloads
-                if any((path.parent/name).is_relative_to(root)for root in (ARTIFACTS,WORKSPACE))}
+        return retained | {path.parent/name for name in payloads
+                           if any((path.parent/name).is_relative_to(root)for root in (ARTIFACTS,WORKSPACE))}
     pin=record.get('sourceInput')
-    if not pin:return set()
+    if not pin:return retained
     path=checked_source_path(Path(pin['path']));role=pin.get('role')
     payload=pin_role(path,pin)=='payload'
     if _batch is None:actual=sha(path)
@@ -1364,7 +1430,7 @@ def work_source_inputs(record,*,generation_cache=None,unresolved=None,_batch=Non
     if actual!=pin['sha256'].lower():raise ValueError('A resource producer input changed')
     # Proof inputs can live in source directories; storage references only
     # protect resources inside the cleanup owner's existing workspaces.
-    retained={path}if any(path.is_relative_to(root)for root in (ARTIFACTS,WORKSPACE))else set()
+    if any(path.is_relative_to(root)for root in (ARTIFACTS,WORKSPACE)):retained.add(path)
     if payload:return retained
     return retained|receipt_references([path],unresolved,generation_cache=generation_cache,_batch=_batch)[0]
 
@@ -1375,7 +1441,7 @@ def retained_work(current,directory,modified):
     return any(directory.is_relative_to(folder)for folder in directories)
 
 
-def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=None,_batch=None):
+def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=None,_batch=None,replay_inputs_only=False):
     # This first walk only reads ownership; the later walk owns marker creation.
     records=[];retained=[];packages=[];registered=set();active=producer_processes();live=set()
     input_owners=dict(current,retainedDirectories=set())if current.get('retainedInputsSnapshot')else current
@@ -1398,6 +1464,11 @@ def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=N
                         active_work = work_active(document)
                         retained_directory = ('retainedDirectories' in input_owners and
                             retained_work(input_owners, output, 0))
+                        if replay_inputs_only and not retained_directory and 'retainedDirectories' in input_owners:
+                            retained_directory = any(
+                                path.is_absolute() and path.is_relative_to(output) and
+                                retained_work(input_owners, path.parent, 0)
+                                for path in (Path(pin['path']) for pin in document['files']))
                         if active_work or retained_directory:
                             issues=[]
                             live.update(work_source_inputs(document,generation_cache=generation_cache,unresolved=issues,_batch=_batch))
@@ -1405,9 +1476,10 @@ def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=N
                             if _batch is not None:_batch.charge('generation-cache','staged',generation_cache)
                             retained.append(dict(path=str(output),reason='active-resource-producer' if active_work else 'retained-resource-work'))
                             continue
+                        if replay_inputs_only:
+                            continue
                         payloads={};metadata_guards=[];all_created=document.get('sourceRole')=='receipt'
-                        metadata={Path(value)for value in document.get('metadataOutputs',[])}
-                        if any(not path.is_absolute()or not path.resolve().is_relative_to(output)for path in metadata):raise ValueError('A resource metadata output escaped its owner')
+                        metadata=work_metadata_outputs(document,output)
                         for pin in document['files']:
                             path=Path(pin['path'])
                             role=pin_role(path,pin)
@@ -1420,8 +1492,11 @@ def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=N
                                 else:metadata_guards.append(pin)
                         if document.get('state')=='running'and 'baselineFiles'in document:
                             baseline={Path(value)for value in document['baselineFiles']}
-                            if any(not path.is_absolute()or not path.resolve().is_relative_to(output)or(not all_created and not data_payload(path))for path in baseline):raise ValueError('An interrupted resource baseline escaped its owner')
-                            for path in work_files(output,all_created=all_created)-baseline:
+                            if any(not path.is_absolute() or not path.resolve().is_relative_to(output) or
+                                   (not all_created and not data_payload(path) and path not in metadata)
+                                   for path in baseline):
+                                raise ValueError('An interrupted resource baseline escaped its owner')
+                            for path in work_files(output,all_created=all_created,metadata=metadata)-baseline:
                                 digest=sha(checked_source_path(path),payload=path not in metadata)
                                 if path in metadata:metadata_guards.append(dict(path=str(path),sha256=digest,role='metadata'))
                                 else:payloads[path]=digest
@@ -1439,7 +1514,7 @@ def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=N
                     except (OSError,ValueError,KeyError,TypeError)as error:retained.append(dict(path=str(marker),reason=str(error)))
                     finally:
                         if snapshot is not None:_batch.release(snapshot)
-            if RESOURCE_FILES['packageInputs']in names:
+            if not replay_inputs_only and RESOURCE_FILES['packageInputs']in names:
                 try:
                     package=published_package(folder,current,retained_hashes)
                     if package and package['owned_payloads']:
@@ -1449,21 +1524,25 @@ def _discover_registered_work(roots,current,retained_hashes,*,generation_cache=N
     return records,retained,packages,registered,live
 
 
-def discover_work(roots,current,known,apply,retained_hashes=(),*,generation_cache=None):
+def discover_work(roots,current,known,apply,retained_hashes=(),*,generation_cache=None,replay_inputs_only=False):
     cache={}if generation_cache is None else generation_cache
     provisional={key:dict(value)if isinstance(value,dict)else value for key,value in cache.items()}
     batch=_ReceiptBatch()
     try:
         try:
             batch.charge('generation-cache','staged',provisional)
-            result=_discover_registered_work(roots,current,retained_hashes,generation_cache=provisional,_batch=batch)
+            result=_discover_registered_work(roots,current,retained_hashes,generation_cache=provisional,_batch=batch,
+                                             replay_inputs_only=replay_inputs_only)
             batch.charge('generation-cache','staged',provisional);batch.finish()
             cache.clear();cache.update(provisional)
         except _ReceiptBatchUnavailable as error:
             print('Work receipt snapshot unavailable; repeating independent validation: '+str(error),flush=True)
             batch.close();batch=None;provisional=None
-            result=_discover_registered_work(roots,current,retained_hashes,generation_cache=cache)
+            result=_discover_registered_work(roots,current,retained_hashes,generation_cache=cache,
+                                             replay_inputs_only=replay_inputs_only)
         records,retained,packages,registered,live=result
+        if replay_inputs_only:
+            return records,packages,retained,live
         active=producer_processes();source_cache={}
         for root in roots:
             for folder,names in walk(root):
@@ -1684,12 +1763,14 @@ def distribution_catalog():
     return catalog.lower(), guards
 
 
-def plan(output, apply=False, keep_accepted=2,retain_directories=()):
+def plan(output, apply=False, keep_accepted=2,retain_directories=(),retirement_baseline=None,*,replay_inputs_only=False):
+    if replay_inputs_only and apply:
+        raise ValueError('Replay input discovery is read-only')
     with payload_hash_operation()as scope:
-        return _plan(output,apply,keep_accepted,scope,retain_directories)
+        return _plan(output,apply,keep_accepted,scope,retain_directories,retirement_baseline,replay_inputs_only=replay_inputs_only)
 
 
-def _plan(output,apply,keep_accepted,scope,retain_directories=()):
+def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_baseline=None,*,replay_inputs_only=False):
     output = output.resolve()
     if not output.is_relative_to(ARTIFACTS):
         raise ValueError("Storage evidence belongs below game-test/artifacts")
@@ -1708,7 +1789,16 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
     generation_cache={}
     hash_progress(scope,stage='catalog-owners',force=True)
     catalogs, retained = discover(roots,generation_cache=generation_cache)
-    public_sha, distribution_guards = distribution_catalog()
+    product_sha, product_guards = distribution_catalog()
+    public_sha = product_sha
+    distribution_guards = dict(product_guards)
+    if retirement_baseline is not None:
+        baseline = checked_source_path(retirement_baseline)
+        reference = next((row for row in catalogs if row['manifest'] == baseline and row['accepted']), None)
+        if reference is None:
+            raise ValueError('The retirement baseline must be an accepted catalog manifest in an owned workspace.')
+        public_sha = reference['sha256']
+        distribution_guards[baseline] = public_sha
     try:
         current, keep, old = select_retired(catalogs, public_sha, keep_accepted)
     except ValueError as error:
@@ -1719,16 +1809,17 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
         print(json.dumps(record))
         return record
     authored_source_hashes = adopted_source_hashes(current)
-    source_hashes = authored_source_hashes | ({distribution_guards[PUBLIC]} - {public_sha})
+    source_hashes = authored_source_hashes | ({product_sha, product_guards[PUBLIC]} - {public_sha})
     current, keep, old = select_retired(catalogs, public_sha, keep_accepted, source_hashes)
-    protected={row['directory']for row in catalogs if row['sha256']in keep}
-    protected.update(requested)
+    catalog_roots={row['directory']for row in catalogs if row['sha256']in keep}
     if authored_source_hashes:
-        protected.add(checked_catalog_path(Path(read(current['directory']/'Catalog/CatalogQuality.json')['sourceCatalog'])).parent)
+        catalog_roots.add(checked_catalog_path(Path(read(current['directory']/'Catalog/CatalogQuality.json')['sourceCatalog'])).parent)
+    protected=catalog_roots|requested
     current=dict(current,retainedDirectories=protected)
     old=[row for row in old if not retained_work(current,row['directory'],row['modified'])]
     hash_progress(scope,stage='work-and-generation-closure',force=True)
-    work,packages,work_retained,work_inputs=discover_work(roots,current,{row['directory']for row in catalogs}|protected,apply,keep,generation_cache=generation_cache)
+    work,packages,work_retained,work_inputs=discover_work(roots,current,{row['directory']for row in catalogs}|protected,
+        apply,keep,generation_cache=generation_cache,replay_inputs_only=replay_inputs_only)
     # A completed catalog keeps its source/geometry ownership; the work record
     # adds other explicitly generated payloads without replacing that authority.
     by_directory={row['directory']:row for row in catalogs}
@@ -1737,11 +1828,29 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
             known=by_directory[row['directory']];known['owned_payloads'].update(row['owned_payloads']);known['guards']+=row['guards']
         elif not retained_work(current,row['directory'],row['modified']):old.append(row)
     retired=[*old,*packages]
-    unresolved=[];live=set(work_inputs)
-    retirement_ancestors={parent for row in retired for path in row['owned_payloads'] for parent in path.parents}
+    unresolved=[]
+    retirement_ancestors=None if replay_inputs_only else {
+        parent for row in retired for path in row['owned_payloads'] for parent in path.parents}
     hash_progress(scope,stage='retained-input-closure',force=True)
-    live.update(declared_live_inputs([row for row in catalogs if row['directory']in protected],unresolved,
-                                    generation_cache=generation_cache,retirement_ancestors=retirement_ancestors))
+    catalog_inputs=declared_live_inputs([row for row in catalogs if row['directory']in catalog_roots],unresolved,
+                                       generation_cache=generation_cache,retirement_ancestors=retirement_ancestors)
+    requested_catalogs=[row for row in catalogs if row['directory']not in catalog_roots and
+                        any(row['directory'].is_relative_to(directory)for directory in requested)]
+    live=catalog_inputs|work_inputs
+    if requested_catalogs:
+        live=live|declared_live_inputs(requested_catalogs,unresolved,generation_cache=generation_cache,
+                                      retirement_ancestors=retirement_ancestors)
+    if replay_inputs_only:
+        if distribution_catalog() != (product_sha, product_guards) or retirement_baseline is not None and sha(baseline) != public_sha:
+            raise ValueError('Product or retirement baseline changed during replay input discovery')
+        paths=minimum_reference_paths(live|protected)
+        write(output/'ReplayInputs.json',dict(schemaVersion=1,paths=paths))
+        record=dict(schemaVersion=1,status='PASS_REPLAY_INPUT_DISCOVERY',adoptedManifestSha256=product_sha,
+                    replayInputCount=len(paths),unresolvedInputCount=len(unresolved),unverifiedOwnerCount=len(retained),
+                    retainedCatalogHashes=sorted(keep),hashing=hash_statistics(scope))
+        write(output/'ResourceLifecycle.json',record)
+        print(json.dumps(record))
+        return record
     live_directories={path for path in live if path.is_dir()}
     retained_roots=live_directories|protected
     obsolete = {path for row in retired for path in row["owned_payloads"]
@@ -1751,12 +1860,11 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
     if set(before) != {"schemaVersion", "paths"} or before["schemaVersion"] != 1:
         raise ValueError("Unsupported storage references")
     original_sha = sha(references_path) if references_path.exists() else None
-    after = {"schemaVersion": 1, "paths": compact_references(before["paths"], obsolete)}
     # Protect the accepted owner and bytes even when a legacy reference file omitted them.
-    after["paths"] = sorted(set(after["paths"]) | {str(path)for path in protected})
-    after['paths']=minimum_reference_paths(set(after['paths'])|{str(path)for path in live})
+    after={"schemaVersion":1,"paths":minimum_reference_paths(
+        set(compact_references(before["paths"],obsolete))|catalog_roots|catalog_inputs)}
     preview_reference = output / "RetainedInputs.json"
-    write(preview_reference, after)
+    write(preview_reference,{"schemaVersion":1,"paths":minimum_reference_paths(set(after['paths'])|requested|live)})
     plans = []
     hash_progress(scope,stage='payload-retirement-plans',force=True)
     for index, root in enumerate(roots):
@@ -1780,7 +1888,8 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
         plans.append({"root": str(root), "plan": str(destination), "files": len(result["files"]),
                       "logicalBytes": result["logicalBytes"]})
     record = {"schemaVersion": 1, "status": "planned", "adopted": str(current["directory"]),
-              "adoptedManifestSha256": public_sha, "keepAcceptedCatalogs": keep_accepted,
+              "adoptedManifestSha256": product_sha, "keepAcceptedCatalogs": keep_accepted,
+              "retirementBaseline": {"path": str(baseline), "sha256": public_sha} if retirement_baseline is not None else None,
               "retainedCatalogHashes": sorted(keep), "completedCatalogs": len(catalogs),
               "retainedSourceCatalogHashes": sorted(source_hashes),
               "explicitRetainedDirectories":sorted(map(str,requested)),
@@ -1792,7 +1901,9 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
               "referencesAfterCount": len(after["paths"]), "plans": plans,
               "scope": "Declared inactive outputs outside adopted, previous and explicitly retained work. Replay inputs are retained from those owners; creation time does not keep disposable candidates."}
     if apply:
-        if distribution_catalog() != (public_sha, distribution_guards) or (sha(references_path) if references_path.exists() else None) != original_sha:
+        if (distribution_catalog() != (product_sha, product_guards) or
+                retirement_baseline is not None and sha(baseline) != public_sha or
+                (sha(references_path) if references_path.exists() else None) != original_sha):
             raise ValueError("Product or references changed during storage planning")
         write(output / "ReferencesBefore.json", before)
         # Replace only the references proved obsolete by completed catalog ownership.
@@ -1807,18 +1918,135 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=()):
     return record
 
 
+def unreferenced_assembly_receipts(root, references, older_than_ns):
+    """Identify superseded assembly records that no longer own any local output."""
+    payloads, guards, unverified = {}, [], []
+    for directory, names in walk(root):
+        receipt = directory / 'ResourceAssembly.json'
+        manifest = directory / 'Catalog' / RESOURCE_FILES['manifest']
+        if receipt.name not in names or CATALOG_ARCHIVE_RECEIPT in names:
+            continue
+        if any(path in references for path in (receipt, *receipt.parents)):
+            continue
+        try:
+            if not manifest.is_file() or receipt.stat().st_mtime_ns >= older_than_ns or has_payloads(directory):
+                continue
+            marker = work_marker(directory)
+            if marker.is_file():
+                marker = checked_source_path(marker)
+                work = read(marker)
+                if (work.get('kind') != 'CharacterResourceWork' or work.get('schemaVersion') != 1
+                        or checked_catalog_path(work['output']) != directory):
+                    raise ValueError('An assembly receipt has another producer owner.')
+                if work_active(work) or any(pin_role(Path(pin['path']), pin) == 'payload' and Path(pin['path']).exists()
+                                            for pin in work['files']):
+                    continue
+            receipt, manifest = checked_source_path(receipt), checked_source_path(manifest)
+            if receipt.parent != directory or not manifest.is_relative_to(directory):
+                raise ValueError('An assembly receipt escaped its generated owner.')
+            before = receipt.stat()
+            contents = receipt.read_bytes()
+            fingerprint = hashlib.sha256(contents).hexdigest()
+            document = json.loads(contents)
+            del contents
+            manifest_digest = sha(manifest)
+            after = receipt.stat()
+            if (before.st_mtime_ns, before.st_size, before.st_ino) != (after.st_mtime_ns, after.st_size, after.st_ino):
+                raise ValueError('An assembly receipt changed during planning.')
+            if (not isinstance(document, dict) or document.get('status') != 'PASS_STANDALONE_CHARACTER_RESOURCES'
+                    or document.get('catalogSha256') != manifest_digest):
+                raise ValueError('An assembly receipt does not identify its completed catalog.')
+            if document.get('artAccepted') or has_payloads(directory) or (directory / CATALOG_ARCHIVE_RECEIPT).exists():
+                continue
+            for edge in _reference_edges(document):
+                if edge[0] == 'pin' and edge[3] == 'payload':
+                    target = directory / edge[1]
+                    if target.is_relative_to(directory) and target.is_file():
+                        break
+            else:
+                payloads[receipt] = fingerprint
+                guards.append(dict(path=str(manifest), sha256=manifest_digest))
+                if marker.is_file():
+                    guards.append(dict(path=str(marker), sha256=sha(marker)))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            unverified.append(dict(path=str(receipt), reason=str(error)))
+    return payloads, guards, unverified
+
+
+def plan_retired_assembly_receipts(output):
+    """Reclaim closed metadata only after the retired payload plans were applied."""
+    output = checked_catalog_path(output)
+    if not output.is_relative_to(ARTIFACTS):
+        raise ValueError('Storage evidence belongs below game-test/artifacts')
+    lifecycle = read(checked_source_path(output / 'ResourceLifecycle.json'))
+    active = producer_processes()
+    plans, retained = [], []
+    if active or lifecycle['status'] not in ('planned', 'references-closed-payloads-planned'):
+        status = 'retained-active-resource-producer' if active else 'retained-no-resource-plan'
+    else:
+        adopted = checked_catalog_path(lifecycle['adopted'])
+        baseline = lifecycle.get('retirementBaseline') or dict(
+            path=adopted / 'Catalog' / RESOURCE_FILES['manifest'], sha256=lifecycle['adoptedManifestSha256'])
+        manifest = checked_source_path(baseline['path'])
+        owner = checked_source_path(adopted / 'ResourceAssembly.json')
+        if manifest.parent.parent != adopted or sha(manifest) != baseline['sha256']:
+            raise ValueError('The verified catalog changed before assembly receipt retirement.')
+        cutoff = owner.stat().st_mtime_ns
+        reference = checked_source_path(output / 'RetainedInputs.json')
+        references = set()
+        for path in (reference, ARTIFACTS / 'StorageReferences.json'):
+            if not path.is_file():
+                continue
+            record = read(checked_source_path(path))
+            if set(record) != {'schemaVersion', 'paths'} or record['schemaVersion'] != 1 or not isinstance(record['paths'], list):
+                raise ValueError('Unsupported storage references.')
+            if any(not isinstance(value,str) or not value.strip() for value in record['paths']):
+                raise ValueError('Storage references must be paths.')
+            references.update((path.parent / value).resolve() for value in record['paths'])
+        roots = (ARTIFACTS, WORKSPACE)
+        if any(not candidate.is_relative_to(ARTIFACTS) and not candidate.is_relative_to(WORKSPACE)
+               for candidate in references):
+            raise ValueError('An assembly storage reference escaped the generated workspaces.')
+        for index, root in enumerate(roots):
+            payloads, guards, unverified = unreferenced_assembly_receipts(root, references, cutoff)
+            retained.extend(unverified)
+            if not payloads:
+                continue
+            guards.append(dict(path=str(manifest), sha256=baseline['sha256']))
+            plan_path = output / f'AssemblyReceipts-{index}.json'
+            result = create_declared_payload_plan(payloads, reference, plan_path, storage_root=root, guard_inputs=guards)
+            plans.append(dict(root=str(root), plan=str(plan_path), files=len(result['files']), logicalBytes=result['logicalBytes']))
+        status = 'planned'
+    record = dict(schemaVersion=1, status=status, plans=plans, unverifiedRetained=retained)
+    write(output / 'AssemblyReceiptLifecycle.json', record)
+    print(json.dumps(dict(status=status, plans=plans, unverifiedRetained=len(retained))))
+    return record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--keep-accepted", type=int, default=2, choices=range(1, 11))
-    parser.add_argument('--inventory-only',action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--inventory-only', action='store_true')
+    mode.add_argument('--retired-assembly-receipts', action='store_true')
+    mode.add_argument('--replay-inputs-only', action='store_true',
+                      help='Record inputs still used by accepted catalogs and retained work for an archive audit.')
     parser.add_argument('--retain-directory',type=Path,action='append',default=[])
+    parser.add_argument('--retirement-baseline',type=Path,
+                        help='Use an accepted catalog manifest to retire intermediate resources while a candidate is staged.')
     args = parser.parse_args()
+    if args.replay_inputs_only and args.apply:
+        parser.error('--replay-inputs-only is read-only.')
     if args.inventory_only:
         result=inventory_tools(ROOT/'tools');write(args.output/'StorageInventory.json',result)
         print(json.dumps({key:value for key,value in result.items()if key not in ('groups','extensions','skippedReparsePoints')}));return
-    plan(args.output,args.apply,args.keep_accepted,args.retain_directory)
+    if args.retired_assembly_receipts:
+        plan_retired_assembly_receipts(args.output)
+        return
+    plan(args.output,args.apply,args.keep_accepted,args.retain_directory,args.retirement_baseline,
+         replay_inputs_only=args.replay_inputs_only)
 
 
 if __name__ == "__main__":

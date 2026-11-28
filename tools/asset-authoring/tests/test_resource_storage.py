@@ -28,6 +28,57 @@ class ResourceStorageTest(unittest.TestCase):
             archive_spec.loader.exec_module(archive)
         return archive
 
+    def test_retiring_payload_free_assembly_records_preserves_replay_and_archive_owners(self):
+        with self.owned_workspace(canonical=True) as (_, adopted, operation):
+            artifact_root = storage.ARTIFACTS
+            operation.mkdir()
+            manifest_name = storage.RESOURCE_FILES['manifest']
+
+            def make_receipt(directory, *, modified=1, accepted=False, wrong=False, payloads=()):
+                manifest = directory / 'Catalog' / manifest_name
+                storage.write(manifest, dict(resources=[], bundles=[], owner=directory.name))
+                receipt = directory / 'ResourceAssembly.json'
+                storage.write(receipt, dict(status='PASS_STANDALONE_CHARACTER_RESOURCES',
+                    catalogSha256='0'*64 if wrong else storage.sha(manifest), artAccepted=accepted, inputs=list(payloads)))
+                os.utime(receipt, ns=(0, modified * 1_000_000_000))
+                return receipt, manifest
+
+            _, adopted_manifest = make_receipt(adopted, modified=5, accepted=True)
+            retired, retired_manifest = make_receipt(artifact_root / 'Superseded')
+            newer, _ = make_receipt(artifact_root / 'Newer', modified=6)
+            archived, _ = make_receipt(artifact_root / 'Archived')
+            (archived.parent / storage.CATALOG_ARCHIVE_RECEIPT).touch()
+            pinned, _ = make_receipt(artifact_root / 'Pinned')
+            manual, _ = make_receipt(artifact_root / 'ManualReference')
+            mismatch, _ = make_receipt(artifact_root / 'InvalidManifest', wrong=True)
+            work_root = artifact_root / 'ActiveTypedData'
+            typed = work_root / 'numeric-data.json'
+            storage.write(typed, dict(samples=[1, 2]))
+            role = dict(path=str(typed), sha256=storage.sha(typed), role='payload')
+            make_receipt(work_root)
+            storage.write(storage.work_marker(work_root), dict(kind='CharacterResourceWork', schemaVersion=1,
+                output=str(work_root), state='completed', files=[role]))
+            typed_receipt_root = artifact_root / 'TypedInReceipt'
+            payload = typed_receipt_root / typed.name
+            storage.write(payload, dict(samples=[3, 4]))
+            make_receipt(typed_receipt_root, payloads=[dict(role, path=str(payload), sha256=storage.sha(payload))])
+            storage.write(artifact_root / 'StorageReferences.json', dict(schemaVersion=1, paths=[str(manual)]))
+            storage.write(operation / 'RetainedInputs.json', dict(schemaVersion=1, paths=[str(pinned.parent)]))
+            storage.write(operation / 'ResourceLifecycle.json', dict(status='references-closed-payloads-planned',
+                adopted=str(adopted), adoptedManifestSha256=storage.sha(adopted_manifest)))
+
+            with patch.object(storage, 'producer_processes', return_value=[]):
+                lifecycle = storage.plan_retired_assembly_receipts(operation)
+            self.assertEqual(lifecycle['status'], 'planned')
+            self.assertEqual([item['path'] for item in lifecycle['unverifiedRetained']], [str(mismatch)])
+            [selection] = lifecycle['plans']
+            plan = storage.read(selection['plan'])
+            self.assertEqual([item['path'] for item in plan['files']], [str(retired)])
+            self.assertEqual(plan['files'][0]['role'], 'payload')
+            self.assertEqual(plan['files'][0]['sha256'], storage.sha(retired))
+            self.assertEqual({item['path'] for item in plan['guardInputs']}, {str(adopted_manifest), str(retired_manifest)})
+            self.assertTrue(all(path.is_file() for path in (retired, newer, archived, pinned, manual, typed, payload)))
+
     def test_catalog_archive_excludes_retained_and_unplanned_bundle_paths(self):
         archive = self.load_archive()
         with tempfile.TemporaryDirectory() as directory:
@@ -129,6 +180,54 @@ class ResourceStorageTest(unittest.TestCase):
                 storage.write(packs, dict(schemaVersion=1, catalogSha256=packed_digest))
                 self.assertEqual(storage.distribution_catalog(), (
                     packed_digest, {fallback: fallback_digest, packs: storage.sha(packs)}))
+
+    def test_accepted_retirement_baseline_preserves_the_staged_distribution(self):
+        with self.owned_workspace(canonical=True) as (_, source, output):
+            def catalog(directory, contents, accepted, modified):
+                manifest = directory / 'Catalog' / storage.RESOURCE_FILES['manifest']
+                payload = manifest.with_name('hero.bundle')
+                payload.parent.mkdir(parents=True, exist_ok=True)
+                payload.write_bytes(contents)
+                storage.write(manifest, dict(bundles=[dict(file=payload.name, sha256=storage.sha(payload))], meshes=[]))
+                owner = directory / 'ResourceAssembly.json'
+                storage.write(owner, {})
+                return dict(root=storage.ARTIFACTS, directory=directory, owner=owner, manifest=manifest,
+                            sha256=storage.sha(manifest), accepted=accepted, modified=modified,
+                            owned_payloads={payload: storage.sha(payload)}, guards=[])
+
+            baseline = catalog(source, b'accepted', True, 2)
+            staged = catalog(output, b'staged', False, 3)
+            retired = catalog(output.with_name('Retired'), b'obsolete', False, 1)
+            packs = baseline['manifest'].with_name(storage.RESOURCE_FILES['packs'])
+            storage.write(packs, dict(schemaVersion=1, catalogSha256=staged['sha256']))
+            with (patch.object(storage, 'PUBLIC', baseline['manifest']),
+                  patch.object(storage, 'producer_processes', return_value=[]),
+                  patch.object(storage, 'discover', return_value=([baseline, staged, retired], [])),
+                  patch.object(storage, 'discover_work', return_value=([], [], [], set()))):
+                destination = storage.ARTIFACTS / 'Review'
+                deferred = storage.plan(destination)
+                self.assertEqual(deferred['status'], 'retained-no-adopted-owner')
+                with self.assertRaisesRegex(ValueError, 'accepted catalog manifest'):
+                    storage.plan(destination, retirement_baseline=staged['manifest'])
+                planned = storage.plan(destination, retirement_baseline=baseline['manifest'])
+                registry = storage.ARTIFACTS / 'StorageReferences.json'
+                historical = dict(schemaVersion=1, paths=[str(retired['directory'])])
+                storage.write(registry, historical)
+                replay = destination / 'Replay'
+                replay_result = storage.plan(replay, retirement_baseline=baseline['manifest'], replay_inputs_only=True)
+                with self.assertRaisesRegex(ValueError, 'read-only'):
+                    storage.plan(replay, apply=True, replay_inputs_only=True)
+
+            self.assertEqual(planned['adoptedManifestSha256'], staged['sha256'])
+            self.assertEqual(planned['retirementBaseline']['sha256'], baseline['sha256'])
+            self.assertIn(staged['sha256'], planned['retainedCatalogHashes'])
+            self.assertEqual(planned['retiredCatalogs'], [str(retired['directory'])])
+            plan = storage.read(Path(planned['plans'][0]['plan']))
+            self.assertEqual([row['path'] for row in plan['files']], list(map(str, retired['owned_payloads'])))
+            self.assertEqual(replay_result['status'], 'PASS_REPLAY_INPUT_DISCOVERY')
+            replay_paths = storage.read(replay / 'ReplayInputs.json')['paths']
+            self.assertEqual(set(replay_paths), {str(baseline['directory']), str(staged['directory'])})
+            self.assertEqual(storage.read(registry), historical)
 
     def test_payload_hash_scope_reuses_hardlinked_bytes_but_never_aliases_distinct_files(self):
         with tempfile.TemporaryDirectory()as directory:
@@ -588,6 +687,30 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(second.read_bytes(),b'finished')
             self.assertEqual((source/'Catalog/hero.bundle').read_bytes(),b'original')
 
+    def test_requested_work_and_its_replay_inputs_only_protect_the_current_cleanup(self):
+        with self.owned_workspace(canonical=True)as(_,source,output):
+            manifest=source/'Catalog'/storage.RESOURCE_FILES['manifest']
+            owner=source/'ResourceAssembly.json';storage.write(owner,{})
+            adopted=dict(directory=source,owner=owner,sha256=storage.sha(manifest),accepted=True,modified=1)
+            active=output/'Candidate';active.mkdir(parents=True)
+            inputs=storage.ARTIFACTS/'GeneratedInputs';inputs.mkdir()
+            geometry=inputs/'mesh.bundle';geometry.write_bytes(b'prepared geometry')
+            active_owner=active/'ResourceAssembly.json'
+            storage.write(active_owner,dict(input=dict(path=str(geometry),sha256=storage.sha(geometry),role='payload')))
+            candidate=dict(directory=active,owner=active_owner,sha256='f'*64,accepted=False,modified=2,
+                           owned_payloads={},guards=[],root=storage.ARTIFACTS)
+            work=dict(directory=inputs,root=storage.ARTIFACTS,modified=1,owned_payloads={geometry:storage.sha(geometry)},guards=[])
+            with patch.object(storage,'PUBLIC',manifest),patch.object(storage,'producer_processes',return_value=[]), \
+                    patch.object(storage,'discover',return_value=([adopted,candidate],[])), \
+                    patch.object(storage,'discover_work',return_value=([work],[],[],set())):
+                operation=storage.ARTIFACTS/'FirstCleanup'
+                result=storage.plan(operation,apply=True,retain_directories=[output])
+                self.assertEqual(result['plans'][0]['files'],0)
+                self.assertEqual(storage.read(storage.ARTIFACTS/'StorageReferences.json')['paths'],[str(source)])
+                self.assertTrue({str(output),str(geometry)}.issubset(storage.read(operation/'RetainedInputs.json')['paths']))
+                result=storage.plan(storage.ARTIFACTS/'NextCleanup')
+                self.assertEqual(result['plans'][0]['files'],1)
+
     def test_retained_replay_reports_missing_data_and_preserves_changed_recipe_owner(self):
         with self.owned_workspace()as(_,source,output):
             output.mkdir();recipe=source/'recipe.json';storage.write(recipe,{})
@@ -735,6 +858,35 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(payloads,{intermediate:storage.sha(intermediate)})
             self.assertEqual(guards,[pin])
             self.assertTrue(storage.has_payloads(output))
+
+    def test_retained_catalog_work_keeps_external_jobs_used_by_its_declared_proof(self):
+        with self.owned_workspace() as (_, source, output):
+            manifest = source / 'Catalog' / storage.RESOURCE_FILES['manifest']
+            unity_job = storage.WORKSPACE / 'MeshJob'
+            imported_bundle = unity_job / 'Output' / 'mesh.bundle'
+            imported_bundle.parent.mkdir(parents=True)
+            imported_bundle.write_bytes(b'verified mesh')
+            unity_report = unity_job / 'Output' / 'unity-report.json'
+            storage.write(unity_report, dict(bundlePath=str(imported_bundle), bundleSha256=storage.sha(imported_bundle)))
+            proof = output / 'MeshAuthoring.json'
+            with storage.owned_resource_work('fixture-catalog', manifest, output, metadata_outputs=(proof,)):
+                storage.write(proof, dict(unityReport=dict(path=str(unity_report), sha256=storage.sha(unity_report))))
+
+            record = storage.read(storage.work_marker(output))
+            self.assertEqual(record['files'], [dict(path=str(proof), sha256=storage.sha(proof), role='metadata')])
+            expected = {proof, unity_report, imported_bundle, manifest.with_name('hero.bundle')}
+            self.assertEqual(storage.work_source_inputs(record), expected)
+            # Legacy catalog work declared these metadata paths without pinning their own hashes.
+            self.assertEqual(storage.work_source_inputs(dict(record, files=[])), expected)
+
+            with patch.object(storage, 'producer_processes', return_value=[]):
+                current = dict(retainedDirectories={output})
+                _, _, _, _, retained = storage._discover_registered_work((storage.ARTIFACTS, storage.WORKSPACE), current, ())
+            self.assertTrue(expected.issubset(retained))
+
+            storage.write(proof, dict(replaced=True))
+            with self.assertRaisesRegex(storage._ReceiptBatchChanged, 'retained producer proof changed'):
+                storage.work_source_inputs(record)
 
     def test_completed_receipt_closure_rejects_changed_local_inputs(self):
         with self.owned_workspace()as(_,_,output):
@@ -2184,7 +2336,7 @@ class ResourceReceiptBatchTest(unittest.TestCase):
             second=self.seed(root,'B',dict(generatorPath=str(recipe),generatorSha256=pin['sha256'],input=pin));batch=self.batch()
             try:
                 storage.receipt_references([first],strict=True,_batch=batch);ResourceStorageTest.evict_reference_versions(batch)
-                batch.snapshots.clear();batch.snapshot_bytes=0
+                while batch.evict_snapshot(): pass
                 original=batch.read_lease;calls=[]
                 def lease(path,*args,**kwargs):
                     if Path(path)==recipe:calls.append(dict(kwargs))
@@ -2232,7 +2384,9 @@ class ResourceReceiptBatchTest(unittest.TestCase):
         with self.workspace()as root:
             _,first=self.inputs(root,1,'metadata');second=self.seed(root,'B',storage.read(first));batch=self.batch()
             try:
-                storage.receipt_references([first],strict=True,_batch=batch);ResourceStorageTest.evict_reference_versions(batch);batch.snapshots.clear();batch.snapshot_bytes=0
+                storage.receipt_references([first], strict=True, _batch=batch)
+                ResourceStorageTest.evict_reference_versions(batch)
+                while batch.evict_snapshot(): pass
                 with patch.object(storage,'_open_read_lease',return_value=None):
                     with self.assertRaises(storage._ReceiptBatchUnavailable):storage.receipt_references([second],strict=True,_batch=batch)
             finally:batch.close()
@@ -2251,6 +2405,38 @@ class ResourceReceiptBatchTest(unittest.TestCase):
         if release:
             batch.release(snapshot)
         return snapshot
+
+    def test_shared_snapshot_edges_survive_cache_eviction_in_their_original_order(self):
+        batch = storage._ReceiptBatch()
+        try:
+            paths = ['long-source-' + str(index) + '-resource.bin' for index in range(200)]
+            def snapshot(index):
+                choices = paths if index == 0 else list(reversed(paths))
+                payloads = [dict(path=path.encode().decode(), sha256=('a' * 64).encode().decode())
+                            for path in [*choices, choices[0]]]
+                document = dict(inputs=payloads)
+                result = batch.edges(Path(f'owner-{index}.json'), f'{index:064x}', None, document)
+                self.assertEqual(list(result), list(storage._reference_edges(document)))
+                return result
+
+            first = snapshot(0)
+            batch.maximum_snapshot_bytes = first.cache_weight
+            second = snapshot(1)
+            self.assertNotIn(first, batch.snapshots.values())
+            self.assertIs(first.unique[0], second.unique[-1])
+            self.assertEqual(len(batch.shared_edges), len(paths))
+            self.assertEqual(batch.shared_edges[first.unique[0]][2], 2)
+            self.assertEqual(list(first)[0], list(first)[-1])
+            self.assertEqual(list(second)[0], list(second)[-1])
+            batch.release(first)
+            self.assertEqual(batch.shared_edges[second.unique[-1]][2], 1)
+            batch.release(second)
+            self.assertTrue(batch.evict_snapshot())
+            self.assertFalse(batch.shared_edges)
+            self.assertFalse(batch.snapshot_owners)
+            self.assertEqual(batch.shared_edge_bytes, 0)
+        finally:
+            batch.close()
 
     def test_more_than_the_old_count_limit_retains_each_fully_accounted_tiny_snapshot(self):
         batch = storage._ReceiptBatch()

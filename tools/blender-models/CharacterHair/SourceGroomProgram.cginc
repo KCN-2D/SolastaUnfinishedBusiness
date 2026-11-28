@@ -17,10 +17,15 @@
         float _NativeCoreCull, _CullMode, _NativePigmentMean;
         float _SupportInVertexFrame, _FlowInVertexFrame;
         sampler2D _UBGroomWardrobeProfile;
+        sampler2D _UBGroomWardrobeFront;
         float _UBGroomWardrobe;
+        float _UBGroomWardrobeBeard;
+        float _UBGroomWardrobeDrape, _UBGroomWardrobeNapeTuck, _UBGroomWardrobeNapeInset, _UBGroomWardrobeShoulderLift;
         float4x4 _UBGroomWardrobeFromWorld, _UBGroomWardrobeToWorld;
         float4x4 _UBGroomWardrobeHeadFromWorld;
         float4 _UBGroomWardrobeRange, _UBGroomWardrobeProfile_TexelSize;
+        float4 _UBGroomWardrobeFront_TexelSize;
+        float _UBGroomWardrobeFrontBottom;
         #ifdef SOURCE_GROOM_ROLE_PROOF
         float _RoleDebug, _RoleOnly;
         #endif
@@ -201,6 +206,17 @@
             return WardrobeContour(lateral, firstRow + WardrobeHeight(height));
         }
 
+        float WardrobeFront(float side, float height)
+        {
+            float center = .5 * _UBGroomWardrobeFront_TexelSize.x;
+            float lateral = clamp(.5 + side / (2 * _UBGroomWardrobeRange.z), center, 1 - center);
+            float lowest = _UBGroomWardrobeFrontBottom;
+            if (_UBGroomWardrobeBeard <= .5) height = max(height, _UBGroomWardrobeRange.x);
+            float fraction = saturate((height - lowest) / (_UBGroomWardrobeRange.y - lowest));
+            float row = (.5 + fraction * (_UBGroomWardrobeFront_TexelSize.w - 1)) * _UBGroomWardrobeFront_TexelSize.y;
+            return tex2Dlod(_UBGroomWardrobeFront, float4(lateral, row, 0, 0)).r;
+        }
+
         float CollarRim(float direction)
         {
             return max(WardrobeRadius(direction, .11), .85 * WardrobeRadius(direction, .07));
@@ -218,19 +234,164 @@
             return smoothstep(.050, .089, rim) * max(earSide, smoothstep(-3.2, -1.55, head.z));
         }
 
+        float BackCollarFall(float3 position, float3 head)
+        {
+            return (1 - smoothstep(-5.5, -1.55, head.z)) * (1 - smoothstep(-.05, .068, position.z)) *
+                (1 - smoothstep(.15, .273, position.y)) * smoothstep(-.30, -.16, position.y);
+        }
+
+        float RearHairWeight(float3 position, float3 head)
+        {
+            return (1 - smoothstep(-.018, .042, position.z)) * (1 - smoothstep(-4., -2.45, head.z));
+        }
+
+        float RearShoulderClearance(float3 position, float3 head, float3 moved, float rearWeight)
+        {
+            float hanging = rearWeight * (1 - smoothstep(-.15, 1.25, head.y)) *
+                (1 - smoothstep(.174, .254, position.y)) * smoothstep(-.39, -.22, position.y);
+            // A tall, narrow collar covers short nape hair. Leave its scalp fitted and tuck
+            // the covered end in the surface pass.
+            hanging *= 1 - RearCollarCover(position.x);
+            if (hanging <= 0) return 0;
+
+            // Use adjacent samples so each sheet of hair follows the shoulder crest as a whole.
+            const float lateral = .042;
+            const float vertical = .052;
+            float center = WardrobeBack(moved.x, moved.y);
+            float sides = max(WardrobeBack(moved.x - lateral, moved.y), WardrobeBack(moved.x + lateral, moved.y));
+            float heights = max(WardrobeBack(moved.x, moved.y - vertical), WardrobeBack(moved.x, moved.y + vertical));
+            float support = max(center, max(sides - .008, heights - .014));
+            float depth = moved.z + support + .022;
+            float clearance = min(.155, .5 * (depth + sqrt(depth * depth + .000196)));
+            return clearance * hanging * smoothstep(.026, .055, support);
+        }
+
+        float2 LiftHairOverCollar(float3 position, float2 moved, float weight)
+        {
+            float radius = length(moved);
+            if (radius <= .03) return 0;
+            float2 unit = moved / radius;
+            float2 outward = normalize(unit + float2(0, -.21));
+            float2 center = unit + outward;
+            float direction = atan2(center.y, center.x) * (1.0 / 6.283185307) + .5;
+
+            // Average the collar across neighboring heights and directions so a plate edge bends the whole lock.
+            float shell = 0;
+            [unroll]
+            for (int row = -1; row <= 1; row++)
+            {
+                [unroll]
+                for (int column = -1; column <= 1; column++)
+                {
+                    float sampleRadius = WardrobeRadius(direction + column * .030, position.y + row * .035);
+                    shell += (2 - abs(row)) * (2 - abs(column)) * sampleRadius * .0625;
+                }
+            }
+
+            float crest = WardrobeRadius(direction, min(.172, position.y));
+            shell += .30 * max(0, crest - shell);
+            float contact = max(smoothstep(.018, .071, shell), .65 * smoothstep(.028, .072, crest));
+            float clearance = shell + .069 - radius;
+            float lift = min(.095, .5 * (clearance + sqrt(clearance * clearance + .00026)));
+            return outward * (lift * weight * contact * (1 - .20 * smoothstep(.17, .215, abs(position.x))));
+        }
+
+        float DrapeOverHighCollar(float3 position, float3 head, float3 moved, float weight)
+        {
+            if (weight <= 0) return 0;
+            float rear = (1 - smoothstep(-.027, .043, position.z)) * (1 - smoothstep(-4.1, -2., head.z));
+            float fall = weight * rear * (1 - smoothstep(.16, .245, abs(position.x))) *
+                (1 - smoothstep(.165, .263, position.y)) * smoothstep(-.43, -.31, position.y);
+            if (fall <= 0) return 0;
+
+            // Follow the rounded crest across neighboring locks so the collar cannot divide the hair sheet.
+            float support = 0;
+            [unroll]
+            for (int height = -1; height <= 1; height++)
+            {
+                [unroll]
+                for (int side = -1; side <= 1; side++)
+                {
+                    float sampled = WardrobeBack(moved.x + side * .035, moved.y + height * .045);
+                    support = max(support, sampled - abs(side) * .0126 - abs(height) * .02115);
+                }
+            }
+            float clearance = moved.z + support + .047;
+            float lift = min(.18, .5 * (clearance + sqrt(clearance * clearance + .00016)));
+            return lift * fall * smoothstep(.023, .061, support);
+        }
+
+        float LiftLongHairOverShoulder(float3 position, float3 head, float3 moved)
+        {
+            float lift = saturate(_UBGroomWardrobeShoulderLift);
+            if (lift <= 0) return 0;
+
+            float belowEar = (1 - smoothstep(-5.3, -4.5, head.z)) * (1 - smoothstep(-3.4, -2.3, head.y));
+            float shoulder = smoothstep(.060, .100, abs(position.x)) * (1 - smoothstep(.075, .151, position.y)) *
+                smoothstep(-.21, -.095, position.y);
+            float coverage = lift * belowEar * shoulder;
+            if (coverage <= 0) return 0;
+
+            float support = max(WardrobeFront(moved.x, moved.y), WardrobeBack(moved.x, moved.y));
+            return .036 * coverage * smoothstep(.034, .057, support);
+        }
+
         void ClearEquipment(inout float4 vertex)
         {
             if (_UBGroomWardrobe == 0) return;
             float4 world = mul(unity_ObjectToWorld, vertex);
             float3 position = mul(_UBGroomWardrobeFromWorld, world).xyz;
             float radius = length(position.xz);
-            if (position.y <= -.43 || position.y >= _UBGroomWardrobeRange.y || radius <= .03) return;
-            float direction = atan2(position.z, position.x) * (1.0 / 6.283185307) + .5;
+            if (position.y <= -.43 || position.y >= max(_UBGroomWardrobeRange.y, .273) || radius <= .03) return;
             float3 head = mul(_UBGroomWardrobeHeadFromWorld, world).xyz;
+            if (_UBGroomWardrobeBeard > .5)
+            {
+                if (position.y >= _UBGroomWardrobeRange.y) return;
+                float hanging = (1 - smoothstep(-3.60, -2.2, head.y)) * smoothstep(.004, .028, position.z);
+                if (hanging <= 0) return;
+                // Blend the contact across both sides of a collar edge so adjacent strands bend together.
+                const float band = .035;
+                float front = max(WardrobeFront(position.x, position.y),
+                    max(WardrobeFront(position.x, position.y - band), WardrobeFront(position.x, position.y + band)) - .45 * band);
+                float contact = hanging * smoothstep(.020, .052, front) * smoothstep(-.43, -.30, position.y);
+                float overlap = front + .011 - position.z;
+                float bend = min(.135, .5 * (overlap + sqrt(overlap * overlap + .000144))) * contact;
+                float3 outward = mul((float3x3)_UBGroomWardrobeToWorld, float3(0, 0, bend));
+                vertex.xyz += mul((float3x3)unity_WorldToObject, outward);
+                return;
+            }
+
+            float direction = atan2(position.z, position.x) * (1.0 / 6.283185307) + .5;
             float earSide = smoothstep(1.85, 2.8, abs(head.x)) * smoothstep(-3.5, -2.4, head.z);
             float faceSide = max(earSide, smoothstep(-1.1, -.35, head.z));
             float pendant = 1 - smoothstep(lerp(-1.7, -2.8, faceSide), lerp(-.65, -1.55, faceSide), head.y);
-            if (pendant <= 0 && head.y >= .15) return;
+            float authoredDrape = saturate(_UBGroomWardrobeDrape);
+            float hangingHair = smoothstep(.30, .72, _UBGroomWardrobeRange.w);
+            float longHair = (1 - authoredDrape) * hangingHair;
+            float highCollar = 0;
+            if (hangingHair > 0)
+            {
+                float backCollar = max(WardrobeBack(0, .145), max(WardrobeBack(-.08, .145), WardrobeBack(.08, .145)));
+                highCollar = smoothstep(.030, .070, backCollar);
+            }
+            float rearWeight = RearHairWeight(position, head);
+            // Short hair follows the scalp. Only its hanging ends follow the rear of the equipment.
+            float rearEnd = 1 - smoothstep(-3.65, -2.35, head.y);
+            float rearClearance = lerp(rearEnd, 1, smoothstep(.30, .72, _UBGroomWardrobeRange.w));
+            // A tucked nape keeps its original curve as it enters the collar.
+            rearClearance *= 1 - saturate(_UBGroomWardrobeNapeTuck);
+            float fall = longHair * highCollar * BackCollarFall(position, head) * (1 - rearWeight);
+            float highCollarDrape = highCollar * smoothstep(.60, .90, _UBGroomWardrobeRange.w) *
+                smoothstep(.40, .70, authoredDrape);
+            if ((pendant <= 0 && head.y >= .15) || position.y >= _UBGroomWardrobeRange.y)
+            {
+                float2 lift = fall > 0 ? LiftHairOverCollar(position, position.xz, fall) : 0;
+                lift.y -= RearShoulderClearance(position, head, position + float3(lift.x, 0, lift.y), rearWeight * rearClearance);
+                lift.y -= DrapeOverHighCollar(position, head, position + float3(lift.x, 0, lift.y), highCollarDrape);
+                float3 worldLift = mul((float3x3)_UBGroomWardrobeToWorld, float3(lift.x, 0, lift.y));
+                vertex.xyz += mul((float3x3)unity_WorldToObject, worldLift);
+                return;
+            }
             float rim = CollarRim(direction);
             float tuck = CollarWrap(rim, head);
             float shell = WardrobeRadius(direction, position.y);
@@ -247,7 +408,7 @@
                 .46 * (overlap + sqrt(overlap * overlap + .000036)));
             push *= rear * rearLength * smoothstep(.030, .065, back) *
                 (1 - smoothstep(.115, .190, position.y)) * smoothstep(-.43, -.29, position.y) *
-                (1 - RearCollarCover(position.x));
+                (1 - RearCollarCover(position.x)) * rearClearance;
 
             float depth = clamp(.006 - overhang, 0, .042);
             float slope = clamp((shell - WardrobeRadius(direction, position.y + .016)) / .016, 0, 2);
@@ -259,7 +420,65 @@
 
             float3 displacement = float3(position.x * (outward / radius), lift * closeToCloth,
                 position.z * (outward / radius)) * pendant;
-            displacement.z -= push;
+            displacement.z -= push * (1 - .66 * fall);
+            float frontLock = max(smoothstep(-.035, .028, position.z), smoothstep(-6., -2.8, head.z));
+            float drapeWeight = authoredDrape + .87 * longHair * (1 - highCollar) * frontLock;
+            drapeWeight += .45 * longHair * highCollar * smoothstep(-4.65, -2.02, head.z);
+            // A narrow hanging lock can reach a shoulder even when most of the hairstyle stays above the neck.
+            float hangingLock = smoothstep(5.9, 8.0, -head.y) * smoothstep(.012, .052, position.z);
+            drapeWeight = max(drapeWeight, .90 * hangingLock);
+            if (drapeWeight > 0)
+            {
+                // Project the lock across the rounded shoulder outline before it reaches a plate edge.
+                float front = 0;
+                [unroll]
+                for (int height = -1; height <= 1; height++)
+                {
+                    [unroll]
+                    for (int side = -1; side <= 1; side++)
+                    {
+                        float sampled = WardrobeFront(position.x + side * .029, position.y + height * .057);
+                        front = max(front, sampled - abs(height) * .0342 - abs(side) * .0087);
+                    }
+                }
+                float shoulder = max(smoothstep(.018, .063, abs(position.x)), .98 * smoothstep(2.5, 4.1, abs(head.x)));
+                float drape = shoulder * (1 - smoothstep(-2.10, -.44, head.y)) *
+                    smoothstep(-.135, -.017, position.z) * smoothstep(-.395, -.25, position.y) *
+                    (1 - smoothstep(.108, .222, position.y)) * smoothstep(.024, .053, front);
+                float frontClearance = front + .022 - position.z;
+                float bend = min(.19, .5 * (frontClearance + sqrt(frontClearance * frontClearance + .000484)));
+                // Locks hanging behind the neck follow the rear contour. Pulling them over the front
+                // contour first folds the same sheet into the edge of the shoulder plate.
+                displacement.z += (bend + .014 * smoothstep(-7.5, -3.8, head.z)) * drape * drapeWeight * (1 - rearWeight);
+                // Below the neck, bend the rear fall as a section. The wider contour
+                // keeps neighboring cards from following separate plate or cloth edges.
+                float hanging = authoredDrape * hangingHair * (1 - highCollarDrape);
+                if (hanging > 0 && position.z < -.043 && head.y < .33 && position.y < .203)
+                {
+                    float support = 0;
+                    [unroll]
+                    for (int height = -1; height <= 1; height++)
+                    {
+                        [unroll]
+                        for (int side = -1; side <= 1; side++)
+                        {
+                            float sampled = WardrobeBack(position.x + side * .021, position.y + height * .035);
+                            support = max(support, sampled - abs(height) * .01925 - abs(side) * .0063);
+                        }
+                    }
+                    float rearFall = hanging * (1 - smoothstep(-.078, -.043, position.z)) *
+                        (1 - smoothstep(-.66, .33, head.y)) * (1 - smoothstep(.135, .213, abs(position.x))) *
+                        (1 - smoothstep(.106, .203, position.y)) * smoothstep(-.48, -.28, position.y) *
+                        smoothstep(.026, .069, support);
+                    float clearance = position.z + displacement.z + support + .024;
+                    displacement.z -= min(.122, .5 * (clearance + sqrt(clearance * clearance + .000256))) * rearFall;
+                }
+            }
+            if (fall > 0)
+                displacement.xz += LiftHairOverCollar(position, position.xz + displacement.xz, fall);
+            displacement.z -= RearShoulderClearance(position, head, position + displacement, rearWeight * rearClearance);
+            displacement.z -= DrapeOverHighCollar(position, head, position + displacement, highCollarDrape);
+            displacement.y += LiftLongHairOverShoulder(position, head, position + displacement);
             float3 worldDisplacement = mul((float3x3)_UBGroomWardrobeToWorld, displacement);
             vertex.xyz += mul((float3x3)unity_WorldToObject, worldDisplacement);
         }
@@ -273,11 +492,31 @@
 
         void HideTuckedEnds(float3 worldPosition)
         {
-            if (_UBGroomWardrobe == 0) return;
+            if (_UBGroomWardrobe == 0 || _UBGroomWardrobeBeard > .5) return;
             float4 world = float4(worldPosition, 1);
             float3 position = mul(_UBGroomWardrobeFromWorld, world).xyz;
-            if (position.y >= .13) return;
+            if (position.y >= (_UBGroomWardrobeNapeTuck > 0 ? _UBGroomWardrobeRange.y : .13)) return;
             float3 head = mul(_UBGroomWardrobeHeadFromWorld, world).xyz;
+            float inset = saturate(_UBGroomWardrobeNapeInset);
+            float tuckDepth = lerp(-5.25, -4.88, inset);
+            if (_UBGroomWardrobeNapeTuck > 0 && position.z < -.020 && head.z < tuckDepth)
+            {
+                // Tuck the rear tips inside the rim while keeping the hair above the rim visible.
+                float collar = smoothstep(.023, .052, WardrobeBack(position.x, .145));
+                float back = WardrobeBack(position.x, position.y);
+                float overlap = back + position.z + .030 * inset * collar;
+                float coverage = collar * smoothstep(.022, .065, back) *
+                    smoothstep(-.027, .004, overlap) * (1 - smoothstep(-6.8, tuckDepth, head.z));
+                clip(.45 - _UBGroomWardrobeNapeTuck * coverage);
+            }
+            if (position.y >= .13) return;
+            if (position.z < -.035 && head.z < -5.15)
+            {
+                float shortNape = RearCollarCover(position.x) *
+                    (1 - smoothstep(.028, .080, position.y)) *
+                    (1 - smoothstep(-6.5, -5.15, head.z));
+                clip(.43 - shortNape);
+            }
             if (head.y >= -1.65) return;
             float direction = atan2(position.z, position.x) * (1.0 / 6.283185307) + .5;
             float rim = CollarRim(direction);
@@ -293,8 +532,14 @@
                     (1 - smoothstep(.168, .235, abs(position.x))) * (1 - smoothstep(.043, .095, position.y)) *
                     (1 - smoothstep(-2.70, -1.65, head.y));
             }
-            float rear = RearCollarCover(position.x) * smoothstep(.008, .035, -position.z) *
-                (1 - smoothstep(.070, .13, position.y)) * (1 - smoothstep(-2.6, -1.65, head.y));
+            float rear = 0;
+            if (position.z < -.008)
+            {
+                float backDepth = WardrobeBack(position.x, position.y) + position.z;
+                rear = RearCollarCover(position.x) * smoothstep(.008, .035, -position.z) *
+                    (1 - smoothstep(.070, .13, position.y)) * (1 - smoothstep(-2.6, -1.65, head.y)) *
+                    smoothstep(.002, .026, backDepth);
+            }
             clip(.39 - max(front, max(tucked, rear)));
         }
 

@@ -22,6 +22,34 @@ class GroomAttachmentTests(unittest.TestCase):
         owner=importlib.util.module_from_spec(spec);spec.loader.exec_module(owner)
         return owner
 
+    def test_equipment_profile_applies_to_all_prefabs_using_the_shared_geometry(self):
+        owner = self.build_owner()
+        shared = 'common_hairshape_m_shared.bundle'
+        profiles = {'drape': 0.72, 'napeTuck': 1.0}
+        male = {'source': 'Elf_Male_HairShape_M/prefab', 'bundles': [
+            {'file': 'elf_male_hair.bundle'}, {'file': shared}]}
+        female = {'source': 'Dwarf_Female_HairShape_M/prefab', 'bundles': [
+            {'file': 'dwarf_female_hair.bundle'}, {'file': shared}]}
+        other = {'source': 'Elf_Male_HairShape_N/prefab', 'bundles': [{'file': 'elf_male_ridge.bundle'}]}
+        manifest = {'resources': [male, female, other]}
+        design = {'schemaVersion': 1, 'equipmentProfiles': {shared: profiles}}
+
+        self.assertEqual(owner.groom_equipment_profiles(manifest, design), {
+            'elf_male_hair.bundle': (male['source'], profiles),
+            'dwarf_female_hair.bundle': (female['source'], profiles),
+        })
+        override = {'drape': 0.53, 'napeTuck': 1.0}
+        design['equipmentProfiles'][male['source']] = override
+        self.assertEqual(owner.groom_equipment_profiles(manifest, design), {
+            'elf_male_hair.bundle': (male['source'], override),
+            'dwarf_female_hair.bundle': (female['source'], profiles),
+        })
+        another_shared = 'another_hair_mesh.bundle'
+        male['bundles'].append({'file': another_shared})
+        design['equipmentProfiles'][another_shared] = profiles
+        with self.assertRaisesRegex(ValueError, 'Multiple equipment profiles'):
+            owner.groom_equipment_profiles(manifest, design)
+
     def test_equipment_exit_requires_the_first_surface_to_face_outward(self):
         folder = Path(__file__).resolve().parents[2] / 'blender-models/CharacterHair'
         with mock.patch.object(sys, 'path', [str(folder), *sys.path]):
@@ -2688,6 +2716,62 @@ class SourceSurfaceSkinTests(unittest.TestCase):
     def restore_native_cloth_source_fixture(self,current,trees,native,reference):
         with mock.patch.object(self.resources,'load_serialized_bundle',return_value=(object(),native)):
             return self.resources.restore_native_cloth_source(current,trees,1,reference,export_mesh=lambda obj:copy.deepcopy(obj.packet))
+
+    def virtual_frame_fixture(self, root):
+        current, trees, native, original, reference = self.native_cloth_source_fixture(root)
+        for values in (trees, original):
+            values[30]['m_Enabled'] = 1
+            values[60].update(useVertexList=[0,1,2,3], selectionData=[2,3,1,3])
+            data = values[40]
+            data.update(vertexCount=5, triangleList=[0,1,2,0,3,4],
+                        vertexToTriangleInfoList=[2<<24,(1<<24)|2,(1<<24)|3,(1<<24)|4,(1<<24)|5],
+                        vertexToTriangleIndexList=[0,1,0,0,1,1])
+            child = data['childDataList'][0]
+            row = child['vertexWeightList'][0]
+            child['vertexInfoList'][0] = (4<<28)|len(child['vertexWeightList'])
+            child['vertexWeightList'].extend(dict(copy.deepcopy(row), parentIndex=index, weight=.25)
+                                             for index in range(4))
+        return current, trees, native, original, reference
+
+    def test_native_cloth_keeps_skinning_at_live_points_without_a_written_triangle_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, trees, _, _, _ = self.virtual_frame_fixture(Path(directory))
+            before = copy.deepcopy(trees)
+            [repair] = self.resources.prepare_native_cloth_frames(trees)
+            self.assertEqual(repair['clearedSpans'], {3:(1<<24)|4})
+            self.assertEqual(repair['affectedRenderVertices'], {0:[dict(vertex=0, parents=[3])]})
+            self.assertEqual(trees[40]['vertexToTriangleInfoList'],
+                             [2<<24,(1<<24)|2,(1<<24)|3,0,(1<<24)|5])
+            self.assertEqual(trees[40]['childDataList'], before[40]['childDataList'])
+            self.assertEqual(trees[40]['triangleList'], before[40]['triangleList'])
+            self.assertEqual(trees[40]['vertexToTriangleIndexList'], before[40]['vertexToTriangleIndexList'])
+            self.assertEqual(trees[60], before[60])
+            self.assertEqual(trees[50]['virtualDeformerHash'], trees[30]['dataHash'])
+            self.assertEqual(trees[30]['deformerHash'], trees[30]['deformer']['dataHash'])
+            self.assertEqual({key for key in trees if trees[key] != before[key]}, {30,40,50})
+            self.assertEqual(self.resources.prepare_native_cloth_frames(trees), [])
+
+            before[51] = copy.deepcopy(before[50])
+            self.assertEqual(self.resources.prepare_native_cloth_frames(before), [])
+            self.assertNotEqual(before[40]['vertexToTriangleInfoList'][3], 0)
+
+    def test_native_cloth_restore_checks_the_exact_allowed_frame_span(self):
+        with tempfile.TemporaryDirectory() as directory:
+            current, trees, native, original, reference = self.virtual_frame_fixture(Path(directory))
+            self.resources.prepare_native_cloth_frames(trees)
+            repaired = copy.deepcopy(trees)
+            self.restore_native_cloth_source_fixture(current, trees, native, reference)
+            self.assertEqual(trees, original)
+
+            for index in (1,4):
+                with self.subTest(index=index):
+                    trees.clear()
+                    trees.update(copy.deepcopy(repaired))
+                    trees[40]['vertexToTriangleInfoList'][index] = 0
+                    before = copy.deepcopy(trees)
+                    with self.assertRaisesRegex(ValueError, 'supported virtual frame span'):
+                        self.restore_native_cloth_source_fixture(current, trees, native, reference)
+                    self.assertEqual(trees, before)
 
     def test_native_anatomy_restore_keeps_all_parent_weights_and_only_two_owned_fields(self):
         with tempfile.TemporaryDirectory()as directory:

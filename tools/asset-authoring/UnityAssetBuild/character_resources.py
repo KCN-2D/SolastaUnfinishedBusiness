@@ -3087,7 +3087,20 @@ def restore_native_cloth_source(file, trees, mesh_key, reference, *, export_mesh
     for key,field in sorted(data_ids.items()):
         actual=trees[key];original=native_trees[key]
         derived={field,'dataHash'}
-        if field=='vertexHashList':derived.update(('vertexCount','triangleCount'))
+        if field=='vertexHashList':
+            derived.update(('vertexCount','triangleCount'))
+        else:
+            spans='vertexToTriangleInfoList'
+            previous, current_spans=original.get(spans), actual.get(spans)
+            if previous!=current_spans:
+                if not isinstance(previous,list) or not isinstance(current_spans,list) or len(previous)!=len(current_spans):
+                    raise ValueError('A native cloth source changed its virtual frame span domain.')
+                active=unframed_active_cloth_vertices(trees,data_owners[key],{**actual,spans:previous})
+                may_clear={parent for rows in active.values() for row in rows for parent in row['parents']}
+                if any(first!=last and (last!=0 or index not in may_clear)
+                       for index,(first,last) in enumerate(zip(previous,current_spans,strict=True))):
+                    raise ValueError('A native cloth source changed a supported virtual frame span.')
+                derived.add(spans)
         if set(actual)!=set(original)or any(actual[name]!=original[name]for name in original if name not in derived):
             raise ValueError('A native cloth source changed another deformation data field.')
         if field=='vertexHashList':
@@ -3270,6 +3283,8 @@ def prepare_standalone_part(source_path, expected_sha256, target_path, replaceme
         key=metadata[0];trees[key]=resource_asset_preloads(file,trees[key],preload_bindings);metadata_ids.add(key)
     cloth=prepare_native_cloth(trees,cloth_replacements)if replacements else dict(renderDeltas={},virtualDeltas={},changes=[])
     cloth['disabledInvalidComponents']=prepare_native_cloth_state(trees)if replacements or repair_cloth else []
+    if (replacements or repair_cloth) and (frames := prepare_native_cloth_frames(trees)):
+        cloth['virtualFrames']=frames
     trees.update(mesh_trees)
     for key,tree in trees.items():
         if key not in old_trees or tree!=old_trees[key]:file.objects[key].save_typetree(tree)
@@ -3384,6 +3399,35 @@ def retune_groom_defaults(job: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def apply_groom_equipment_profile(source: Path, expected_sha256: str, target: Path,
+                                 profile: dict[str, float]) -> dict[str, Any]:
+    fields = {
+        'drape': '_UBGroomWardrobeDrape',
+        'napeTuck': '_UBGroomWardrobeNapeTuck',
+        'napeInset': '_UBGroomWardrobeNapeInset',
+        'shoulderLift': '_UBGroomWardrobeShoulderLift',
+    }
+    if (not isinstance(profile, dict) or not profile or not profile.keys() <= fields.keys() or
+            any(type(value) not in (int, float) or not 0 <= value <= 1 for value in profile.values())):
+        raise ValueError('Equipment profiles require known groom material controls in the range 0 to 1.')
+
+    _, file = load_serialized_bundle(source, in_memory=True)
+    owners = groom_material_identifiers(file)
+    if not owners:
+        raise ValueError(f'The equipment profile has no groom materials in {source.name}.')
+    updates = []
+    for identifier in sorted(owners):
+        material = file.objects[identifier].read_typetree()
+        floats = dict(material['m_SavedProperties']['m_Floats'])
+        updates.append(dict(pathId=identifier, values={
+            fields[name]: dict(before=floats.get(fields[name]), after=value)
+            for name, value in profile.items()
+        }))
+    receipt = prepare_standalone_part(
+        source, expected_sha256, target, [], export_mesh=None, material_updates=updates)
+    return dict(file=source.name, profile=profile, **receipt)
+
+
 def prepare_native_cloth_state(trees: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep invalid inherited simulations inactive while retaining their guard identities."""
     mismatches=native_cloth_reference_mismatches(trees)
@@ -3438,6 +3482,109 @@ def fixed_cloth_render_vertices(trees, mesh_key):
     return None if attached is None else sorted(attached)
 
 
+def signed_cloth_hash(value):
+    return (int(value) + 2**31) % 2**32 - 2**31
+
+
+def unframed_active_cloth_vertices(trees, controller_key, data):
+    """Find live render attachments whose virtual point has no written triangle frame."""
+    if not data.get('vertexToTriangleInfoList') or not data.get('triangleList'):
+        return {}
+    pointer = dict(m_FileID=0, m_PathID=controller_key)
+    consumers = [tree for tree in trees.values()
+                 if tree.get('m_Enabled') and tree.get('virtualDeformer') == pointer]
+    if len(consumers) != 1:
+        return {}
+    reference = consumers[0].get('clothData', {})
+    if reference.get('m_FileID') != 0 or reference.get('m_PathID') not in trees:
+        return {}
+    simulation = trees[reference['m_PathID']]
+    states = {index: selection
+              for index, selection in zip(simulation['useVertexList'], simulation['selectionData'], strict=True)
+              if selection in (1, 2, 3)}
+    if not states:
+        return {}
+    triangles = data['triangleList']
+    spans = data['vertexToTriangleInfoList']
+    adjacent = data['vertexToTriangleIndexList']
+    if len(spans) != data['vertexCount'] or len(triangles) % 3:
+        raise ValueError('A native cloth mesh has invalid virtual triangle ownership.')
+    written_triangles = {start // 3 for start in range(0, len(triangles), 3)
+                         if all(index in states for index in triangles[start:start + 3])}
+    unavailable = set()
+    for index in states:
+        if not 0 <= index < len(spans):
+            raise ValueError('A native cloth registration escaped its virtual mesh.')
+        count, start = spans[index] >> 24, spans[index] & 0xFFFFFF
+        if count and start + count > len(adjacent):
+            raise ValueError('A native cloth point has an invalid virtual triangle span.')
+        if count and written_triangles.isdisjoint(adjacent[start:start + count]):
+            unavailable.add(index)
+    if not unavailable:
+        return {}
+    affected = defaultdict(list)
+    for ordinal, child in enumerate(data['childDataList']):
+        weights = child['vertexWeightList']
+        for vertex, span in enumerate(child['vertexInfoList']):
+            count, start = span >> 28, span & 0x0FFFFFFF
+            if count and start + count > len(weights):
+                raise ValueError('A native cloth render vertex has an invalid virtual weight span.')
+            parents = [weight['parentIndex'] for weight in weights[start:start + count]]
+            missing = unavailable.intersection(parents)
+            if not missing or any(parent not in states for parent in parents):
+                continue
+            # Match MagicaCloth's use flags: all influences must be registered,
+            # and fixed/extended points may occupy at most 75% of the span.
+            if sum(states[parent] != 1 for parent in parents) <= count * 75 // 100:
+                affected[ordinal].append(dict(vertex=vertex, parents=sorted(missing)))
+    return dict(affected)
+
+
+def prepare_native_cloth_frames(trees):
+    """Let the native skinned rotation stand where no simulation triangle writes a frame."""
+    virtual_data_owners = defaultdict(list)
+    for key, tree in trees.items():
+        deformer = tree.get('deformer', {})
+        pointer = deformer.get('meshData', {})
+        if 'renderDeformerList' in deformer and pointer.get('m_FileID') == 0:
+            virtual_data_owners[pointer['m_PathID']].append(key)
+
+    repairs = []
+    for data_key, owners in virtual_data_owners.items():
+        if len(owners) != 1:
+            continue
+        owner_key = owners[0]
+        controller = trees[owner_key]
+        if not controller.get('m_Enabled') or data_key not in trees:
+            continue
+        data, deformer = trees[data_key], controller['deformer']
+        affected = unframed_active_cloth_vertices(trees, owner_key, data)
+        if not affected:
+            continue
+        spans = data['vertexToTriangleInfoList']
+        cleared = {index: spans[index] for index in sorted({index for child in affected.values()
+                                                          for row in child for index in row['parents']})}
+        consumers = [tree for tree in trees.values()
+                     if tree.get('virtualDeformer') == dict(m_FileID=0, m_PathID=owner_key)]
+        changed = [data, controller, deformer, *consumers]
+        hashes = [tree['dataHash'] for tree in changed]
+        identity = json.dumps([data_key, hashes, cleared], separators=(',', ':')).encode()
+        delta = int.from_bytes(hashlib.sha256(identity).digest()[:4], 'little', signed=True)
+        while delta == 0 or any(signed_cloth_hash(value + delta) == 0 for value in hashes):
+            delta = signed_cloth_hash(delta + 1)
+        for index in cleared:
+            spans[index] = 0
+        for tree in changed:
+            tree['dataHash'] = signed_cloth_hash(tree['dataHash'] + delta)
+        controller['deformerHash'] = signed_cloth_hash(controller['deformerHash'] + delta)
+        for tree in consumers:
+            tree['virtualDeformerHash'] = signed_cloth_hash(tree['virtualDeformerHash'] + delta)
+        repairs.append(dict(controller=owner_key, data=data_key, clearedSpans=cleared,
+                            affectedRenderVertices=affected, hashDelta=delta))
+    return repairs
+
+
+
 def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[int, dict[str, Any]]) -> dict[str, Any]:
     """Prepare serialized render and simulation data for replaced prefab meshes."""
     import copy
@@ -3447,9 +3594,6 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
     from mesh_recipe_codec import source_surface_coordinates, source_surface_skin
     before=copy.deepcopy(trees)
     replaced=replacements
-    def i32(value):
-        return (int(value) + 2**31) % 2**32 - 2**31
-
     def vector(value):
         return np.array([value[axis] for axis in ('x', 'y', 'z')], dtype=np.float32)
 
@@ -3650,11 +3794,11 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
         data['triangleCount'] = sum(map(len, row['packet']['subMeshes'])) // 3
         data['vertexHashList'] = vector_hashes(row['packet']['vertices'])
         data_delta = 2 * (data['vertexCount'] - old_data['vertexCount']) + data['triangleCount'] - old_data['triangleCount']
-        data['dataHash'] = i32(old_data['dataHash'] + data_delta)
+        data['dataHash'] = signed_cloth_hash(old_data['dataHash'] + data_delta)
         delta = data_delta + mesh_hash(row['packet']) - mesh_hash(row['native'])
-        deformer['dataHash'] = i32(deformer['dataHash'] + delta)
+        deformer['dataHash'] = signed_cloth_hash(deformer['dataHash'] + delta)
         tree['deformerHash'] = deformer['dataHash']
-        tree['dataHash'] = i32(tree['dataHash'] + delta)
+        tree['dataHash'] = signed_cloth_hash(tree['dataHash'] + delta)
         render_deltas[key] = delta
         row['renderData'] = data
         data_changes.append(dict(kind='render', component=key, data=data_key, vertices=data['vertexCount'], delta=delta,
@@ -3673,8 +3817,8 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
             child_key = child_ref['m_PathID']
             child = data['childDataList'][ordinal]
             old_child = copy.deepcopy(child)
-            render_list_delta = i32(render_list_delta * 31 + render_deltas.get(child_key, 0))
-            child_delta = i32(child_delta * 31)
+            render_list_delta = signed_cloth_hash(render_list_delta * 31 + render_deltas.get(child_key, 0))
+            child_delta = signed_cloth_hash(child_delta * 31)
             if child_key not in render_deltas:
                 continue
             render = trees[child_key]['deformer']
@@ -3734,8 +3878,8 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
             child['vertexInfoList'] = info
             child['vertexWeightList'] = weights
             child['parentIndexList'] = parents
-            child['childDataHash'] = i32(old_child['childDataHash'] + render_deltas[child_key])
-            child_delta = i32(child_delta + render_deltas[child_key] + len(info) - old_child['vertexCount'])
+            child['childDataHash'] = signed_cloth_hash(old_child['childDataHash'] + render_deltas[child_key])
+            child_delta = signed_cloth_hash(child_delta + render_deltas[child_key] + len(info) - old_child['vertexCount'])
             if samples:
                 shared_skin='surfaceSkin' in binding
                 data_changes.append(dict(kind='surface-skin' if shared_skin else 'cloth-surface',component=key,child=ordinal,vertices=len(samples),
@@ -3745,10 +3889,10 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
                     existingFrameAndHashContractsRetained=True))
         if not child_delta and not render_list_delta:
             continue
-        data['dataHash'] = i32(data['dataHash'] + child_delta)
-        delta = i32(child_delta + render_list_delta)
-        deformer['dataHash'] = i32(deformer['dataHash'] + delta)
-        tree['dataHash'] = i32(tree['dataHash'] + delta)
+        data['dataHash'] = signed_cloth_hash(data['dataHash'] + child_delta)
+        delta = signed_cloth_hash(child_delta + render_list_delta)
+        deformer['dataHash'] = signed_cloth_hash(deformer['dataHash'] + delta)
+        tree['dataHash'] = signed_cloth_hash(tree['dataHash'] + delta)
         tree['deformerHash'] = deformer['dataHash']
         virtual_deltas[key] = delta
         data_changes.append(dict(kind='virtual', component=key, data=data_key, childVertices=[c['vertexCount'] for c in data['childDataList']], delta=delta))
@@ -3758,8 +3902,8 @@ def prepare_native_cloth(trees: dict[int, dict[str, Any]], replacements: dict[in
             virtual_key = tree['virtualDeformer']['m_PathID']
             if virtual_key in virtual_deltas:
                 delta = virtual_deltas[virtual_key]
-                tree['virtualDeformerHash'] = i32(tree['virtualDeformerHash'] + delta)
-                tree['dataHash'] = i32(tree['dataHash'] + delta)
+                tree['virtualDeformerHash'] = signed_cloth_hash(tree['virtualDeformerHash'] + delta)
+                tree['dataHash'] = signed_cloth_hash(tree['dataHash'] + delta)
     return dict(renderDeltas=render_deltas,virtualDeltas=virtual_deltas,changes=data_changes)
 
 

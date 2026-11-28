@@ -707,7 +707,7 @@ try {
         $modelOutput = Join-Path $tempBuildOutputFolder 'BlenderModels/CharacterModels'
         $modelCatalogPath = Join-Path $modelOutput 'CharacterModels.manifest.json'
         $modelPacks = Get-Content -LiteralPath (Join-Path $modelOutput 'CharacterModels.packs.json') -Raw | ConvertFrom-Json
-        if ($modelPacks.schemaVersion -ne 1 -or $modelPacks.catalogSha256 -ine (Get-FileHash -LiteralPath $modelCatalogPath -Algorithm SHA256).Hash) {
+        if ($modelPacks.schemaVersion -ne 1 -or $modelPacks.catalogSha256 -ine (Get-PackageFileSha256 $modelCatalogPath)) {
             throw 'Character model pack metadata differs from the packaged catalog.'
         }
         foreach ($directory in @($localOutputRoot, $localOutputFolder)) {

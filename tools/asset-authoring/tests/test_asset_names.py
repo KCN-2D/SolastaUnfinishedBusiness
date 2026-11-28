@@ -1331,6 +1331,23 @@ class CharacterResourcePackContracts(unittest.TestCase):
             with mock.patch.object(publisher, 'ROOT', root), self.assertRaisesRegex(ValueError, 'rendering material'):
                 publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024)
 
+    def test_resource_update_requires_declaring_retired_render_materials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, output = self.fixture(root)
+            previous = root / 'Previous.json'
+            catalog = publisher.read(manifest)
+            catalog['renderMaterials'] = dict(Paint=dict(bundleFile=catalog['bundles'][0]['file'],
+                materialAsset='Paint', shader='Test/Paint'))
+            publisher.write(previous, catalog)
+            with mock.patch.object(publisher, 'ROOT', root):
+                with self.assertRaisesRegex(ValueError, 'removed catalog entries: Paint'):
+                    publisher.create_resource_packs(manifest, output, '2026.11.07.2', previous_manifest=previous)
+                self.assertFalse(output.exists())
+                result = publisher.create_resource_packs(manifest, output, '2026.11.07.2', previous_manifest=previous,
+                    retired_render_materials=('Paint',))
+                self.assertEqual(len(result['files']), 3)
+
 
 class CharacterGroomContracts(unittest.TestCase):
     def test_fiber_reflection_is_normalized_and_reciprocal_across_roughness(self):

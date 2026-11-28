@@ -98,10 +98,11 @@ def write(path,value):
     try:
         data=json.dumps(value,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n'
         temporary.write_text(data,encoding='utf8')
-        if (os.name=='nt' and len(data)>=8*1024**2 and any(temporary.resolve().is_relative_to(ROOT/folder)
+        system_root=os.environ.get('SystemRoot')
+        if (os.name=='nt' and system_root and len(data)>=8*1024**2 and any(temporary.resolve().is_relative_to(ROOT/folder)
                 for folder in ('tools/game-test/artifacts','tools/asset-authoring/workspace'))):
             # Geometry plans and assembly proofs keep their bytes and paths for replay.
-            compact=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32'/'compact.exe'
+            compact=Path(system_root)/'System32'/'compact.exe'
             try:
                 subprocess.run([str(compact),'/C','/Q',str(temporary.resolve())],
                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
@@ -2989,6 +2990,26 @@ def validate_prepared_resource(row,assembly,verified):
                     raise ValueError('A groom material preset lost its preceding resource ownership.')
                 validate_groom_material_defaults(receipt)
                 expected=operation['sha256']
+            elif kind == 'source-groom-equipment-profile':
+                import tempfile
+                receipt = document(operation['proof'])
+                before, after = (pinned(receipt[key]) for key in ('source', 'target'))
+                recipe = document(operation['recipe'])
+                catalog_ref = assembly['preparedSource']['catalog']
+                profile_key = ('groom-equipment-profiles', catalog_ref['sha256'], operation['recipe']['sha256'])
+                if profile_key not in verified:
+                    verified[profile_key] = groom_equipment_profiles(document(catalog_ref), recipe)
+                if (operation['beforeSha256'] != expected or receipt['source']['sha256'] != expected or
+                        receipt['target']['sha256'] != operation['sha256'] or receipt['file'] != row['file'] or
+                        verified[profile_key].get(row['file']) != (operation['resource'], receipt['profile'])):
+                    raise ValueError('A groom equipment profile lost its source material or design.')
+                with tempfile.TemporaryDirectory(prefix='groom-equipment-', dir=after.parent) as directory:
+                    result = resources.apply_groom_equipment_profile(
+                        before, expected, Path(directory) / after.name, receipt['profile'])
+                    if (result['target']['sha256'] != operation['sha256'] or
+                            result['changedObjects'] != receipt['changedObjects']):
+                        raise ValueError('The groom equipment profile does not reproduce its material changes.')
+                expected = operation['sha256']
             elif kind=='native-groom-lod-materials':
                 import tempfile
                 receipt=document(operation['proof'])
@@ -4998,7 +5019,8 @@ def character_mesh_owners(document):
     return owners
 
 
-def verify_character_mesh_authoring(manifest_path, manifest, assembly, baseline=None, *, edited_bundles=None):
+def verify_character_mesh_authoring(manifest_path, manifest, assembly, baseline=None, *,
+                                    edited_bundles=None, published_index=None):
     """Require evaluated Blender geometry and Unity readback at both distribution entry points."""
     import functools
     import numpy as np
@@ -5011,7 +5033,9 @@ def verify_character_mesh_authoring(manifest_path, manifest, assembly, baseline=
             owners[name].update(roles)
     if not owners:
         return
-    released = {row['file']: row['sha256'] for row in read(PUBLIC / RESOURCE_FILES['packs'])['files']}
+    if published_index is None:
+        published_index = read(PUBLIC / RESOURCE_FILES['packs'])
+    released = {row['file']: row['sha256'] for row in published_index['files']}
     payloads = catalog_payloads(manifest)
     changed = sorted(name for name in owners if name in payloads and released.get(name) != payloads[name])
     if edited_bundles is not None:
@@ -5219,7 +5243,7 @@ def reusable_resource_packs(index, previous_digest, previous_catalog, files, ver
     return reusable
 
 
-def create_resource_packs(manifest_path,output_directory,release_version,maximum_bytes=256*1024*1024,*,configuration=None,previous_manifest=None,previous_packs=None,mesh_authoring=None,consume_pack=None) -> dict[str, Any]:
+def create_resource_packs(manifest_path,output_directory,release_version,maximum_bytes=256*1024*1024,*,configuration=None,previous_manifest=None,previous_packs=None,mesh_authoring=None,consume_pack=None,retired_render_materials=()) -> dict[str, Any]:
     """Stream independent generated resources into bounded release archives."""
     import zipfile
     from character_resources import render_material_files
@@ -5243,7 +5267,8 @@ def create_resource_packs(manifest_path,output_directory,release_version,maximum
         raise ValueError('Resource packs require a standalone character catalog.')
     if mesh_authoring is not None:
         assembly = include_character_mesh_authoring(manifest_path, assembly, mesh_authoring)
-    verify_character_mesh_authoring(manifest_path, manifest, assembly)
+    if previous_packs is None:
+        verify_character_mesh_authoring(manifest_path, manifest, assembly)
     files=[];names=set()
     for row in sorted(manifest['bundles'],key=lambda row:row['file']):
         path=checked_catalog_path(manifest_path.parent,row['file']);name=path.name
@@ -5258,21 +5283,32 @@ def create_resource_packs(manifest_path,output_directory,release_version,maximum
     if mesh_authoring is not None:
         owner['meshAuthoringSha256'] = sha(mesh_authoring)
     previous = None
+    previous_path = None
+    removed_materials = set()
     if previous_manifest is not None:
-        previous_bytes = checked_source_path(previous_manifest).read_bytes()
+        previous_path = checked_source_path(previous_manifest)
+        previous_bytes = previous_path.read_bytes()
         previous_catalog = json.loads(previous_bytes.decode('utf-8-sig'))
         if previous_catalog['schemaVersion'] != manifest['schemaVersion']:
             raise ValueError('Pack ordering requires a previous standalone resource catalog.')
+        render_material_files(previous_catalog)
+        removed_materials = previous_catalog.get('renderMaterials', {}).keys() - manifest.get('renderMaterials', {}).keys()
         previous = catalog_payloads(previous_catalog)
         owner['previousCatalogSha256'] = hashlib.sha256(previous_bytes).hexdigest()
+    if removed_materials != set(retired_render_materials):
+        raise ValueError('Rendering material retirements must match the removed catalog entries: ' +
+                         ', '.join(sorted(removed_materials)))
     reused = []
     if previous_packs is not None:
         if previous is None:
             raise ValueError('Reusing archives requires their previous catalog and pack index.')
         prior_bytes = checked_source_path(previous_packs).read_bytes()
         owner['previousPacksSha256'] = hashlib.sha256(prior_bytes).hexdigest()
-        reused = reusable_resource_packs(json.loads(prior_bytes.decode('utf-8-sig')), owner['previousCatalogSha256'],
-                                         previous, files, release_version, maximum_bytes, configuration)
+        published_index = json.loads(prior_bytes.decode('utf-8-sig'))
+        reused = reusable_resource_packs(published_index, owner['previousCatalogSha256'], previous,
+                                         files, release_version, maximum_bytes, configuration)
+        verify_character_mesh_authoring(manifest_path, manifest, assembly, previous_path.parent,
+                                        published_index=published_index)
     inherited_files = {member for pack in reused for member in pack['files']}
     remaining = [row for row in files if row['file'] not in inherited_files]
     partitions = (remaining,)
@@ -5367,8 +5403,10 @@ def package_resources():
     parser.add_argument('--previous-manifest',type=Path)
     parser.add_argument('--previous-packs',type=Path)
     parser.add_argument('--mesh-authoring',type=Path)
+    parser.add_argument('--retire-render-material',action='append',default=[])
     args=parser.parse_args();result=create_resource_packs(args.manifest,args.output,args.release_version,
-        previous_manifest=args.previous_manifest,previous_packs=args.previous_packs,mesh_authoring=args.mesh_authoring)
+        previous_manifest=args.previous_manifest,previous_packs=args.previous_packs,mesh_authoring=args.mesh_authoring,
+        retired_render_materials=args.retire_render_material)
     print(json.dumps(dict(status='PASS_RESOURCE_PACKS',packs=len(result['packs']),bytes=sum(row['bytes']for row in result['packs']))))
 
 
@@ -10865,6 +10903,35 @@ def bind_groom_design_asset(job):
     return source.name, (receipt, authorities, generation_pin)
 
 
+def groom_equipment_profiles(manifest, designs):
+    authored = designs.get('equipmentProfiles')
+    if designs.get('schemaVersion') != 1 or not isinstance(authored, dict) or not authored:
+        raise ValueError('The groom design does not define equipment profiles.')
+    by_resource = collections.defaultdict(list)
+    by_dependency = collections.defaultdict(list)
+    for row in manifest['resources']:
+        if re.search(r'_HairShape_', row['source'], re.I):
+            by_resource[row['source']].append(row)
+            for bundle in row['bundles'][1:]:
+                by_dependency[bundle['file']].append(row)
+    group_profiles = {}
+    resource_profiles = {}
+    for target, profile in authored.items():
+        resource = by_resource.get(target)
+        if resource and len(resource) != 1:
+            raise ValueError(f'The groom design has no unique hair resource for {target}.')
+        matches = resource or by_dependency.get(target)
+        profiles = resource_profiles if resource else group_profiles
+        if not matches:
+            raise ValueError(f'The groom design has no hair resource or shared dependency for {target}.')
+        for row in matches:
+            file = row['bundles'][0]['file']
+            if file in profiles:
+                raise ValueError(f'Multiple equipment profiles apply to {file}.')
+            profiles[file] = (row['source'], profile)
+    return {**group_profiles, **resource_profiles}
+
+
 def prepare_groom_frame_resources():
     from concurrent.futures import ProcessPoolExecutor,as_completed
     import character_resources as resources
@@ -10874,6 +10941,7 @@ def prepare_groom_frame_resources():
     parser.add_argument('--shader-report',type=Path)
     parser.add_argument('--shader-validation',type=Path)
     parser.add_argument('--texture-report',type=Path)
+    parser.add_argument('--equipment-profile', type=Path, help='Apply the equipment fits from a groom design.')
     parser.add_argument('--files',nargs='*',default=[])
     parser.add_argument('--shader-only',action='store_true')
     parser.add_argument('--preset-only',action='store_true')
@@ -10891,6 +10959,9 @@ def prepare_groom_frame_resources():
     if args.cloth_continuity_only and (args.shader_only or args.preset_only or args.shader_report or
                                      args.texture_report or args.before_preset):
         parser.error('Use --cloth-continuity-only with the existing groom mesh and material assets.')
+    if args.equipment_profile and (args.files or args.preset_only or args.cloth_continuity_only or
+                                   args.before_preset or args.texture_report):
+        parser.error('Use --equipment-profile for material fitting with an optional compiled shader.')
     if args.preserve_cloth_attachments and not args.cloth_continuity_only:
         parser.error('Use --preserve-cloth-attachments with --cloth-continuity-only.')
     source=checked_catalog_path(args.source);output=checked_catalog_path(args.output)
@@ -10911,6 +10982,12 @@ def prepare_groom_frame_resources():
     if args.shader_only:
         if args.files or args.texture_report is not None:raise ValueError('A shader-only update cannot also change groom meshes or textures.')
         selected=set()
+    profile_design = None
+    profiles = {}
+    if args.equipment_profile:
+        profile_design = dict(path=str(args.equipment_profile.resolve()), sha256=sha(args.equipment_profile))
+        profiles = groom_equipment_profiles(manifest, read(args.equipment_profile))
+        selected = set()
     prior_files=set(prior_frames.get('files',[]))
     if not args.cloth_continuity_only and selected & prior_files:
         raise ValueError('Regenerating the same groom requires its original frame catalog.')
@@ -10938,6 +11015,8 @@ def prepare_groom_frame_resources():
         *(dict(original=original,archive=archive)for original,archive in zip(live_producers,pins))])
     if shader_reuse is not None:pins.append(shader_reuse['bundle'])
     else:pins.extend(dict(path=str(Path(path).resolve()),sha256=sha(path))for path in (args.shader_report,shader_path,args.shader_validation))
+    if profile_design:
+        pins.append(profile_design)
     presets=None
     if args.before_preset:
         previous = [dict(path=str(path.resolve()), sha256=sha(path)) for path in args.before_preset]
@@ -11030,6 +11109,20 @@ def prepare_groom_frame_resources():
         raise ValueError('Groom validation failed for '+str(len(failures))+' resources; see GroomFailures.json.')
     shader_name=assembly['groomShading']['shader']['file']
     shader_proof=save_compiled_groom_shader(source,catalog,proofs,shader_name,shader_path,shader,args.shader_validation,pins)if shader is not None else None
+    for name, (resource, profile) in profiles.items():
+        proof = proofs[name]
+        before = proof['sha256']
+        receipt = resources.apply_groom_equipment_profile(source / 'Catalog' / name, before, catalog / name, profile)
+        digest = receipt['target']['sha256']
+        if digest == before:
+            continue
+        path = output / 'MaterialReceipts' / (name + '.json')
+        write(path, receipt)
+        proof.update(sha256=digest, bytes=(catalog / name).stat().st_size,
+                     allRetainedObjectFieldsExactAfterReferenceRebasing=False)
+        proof.setdefault('appearanceFinishing', []).append(dict(
+            kind='source-groom-equipment-profile', resource=resource, recipe=profile_design,
+            beforeSha256=before, sha256=digest, proof=dict(path=str(path.resolve()), sha256=sha(path))))
     texture_receipt=None
     if texture is not None:
         texture_path=Path(texture['bundlePath']);name=texture_path.name
@@ -11088,15 +11181,17 @@ def prepare_groom_frame_resources():
         finishing['attachmentBoundaries'] = sum(len(change.get('attachmentBoundaries', ())) for change in changes)
         finishing['fixedAnchorFrames'] = sum(len(change.get('fixedAnchorFrames', ())) for change in changes)
         assembly['groomClothContinuity']=finishing
-    elif not args.preset_only:
+    elif not args.preset_only and not profiles:
         assembly['groomVertexFrames']=dict(prior_frames,**finishing)
         assembly['groomVertexFrames'].update(files=sorted(prior_files|selected),meshes=prior_frames.get('meshes',0)+finishing['meshes'])
+    if profiles:
+        assembly['groomEquipmentProfiles'] = dict(recipe=profile_design, resources=sorted(profiles), review='pending')
     assembly['artAccepted']=False
     write(output/'ResourceAssembly.json',assembly)
     if args.cloth_continuity_only:
         status = 'PREPARED_GROOM_CLOTH_CONTINUITY_REVIEW_PENDING'
     else:
-        status = 'PREPARED_GROOM_MATERIALS_REVIEW_PENDING' if args.preset_only else 'PREPARED_GROOM_VERTEX_FRAMES_REVIEW_PENDING'
+        status = 'PREPARED_GROOM_MATERIALS_REVIEW_PENDING' if args.preset_only or profiles else 'PREPARED_GROOM_VERTEX_FRAMES_REVIEW_PENDING'
     write(output/'Preparation.json',dict(status=status,**finishing))
     print(json.dumps(dict(status=status,groomFiles=len(selected),catalog=assembly['catalogSha256'])))
 

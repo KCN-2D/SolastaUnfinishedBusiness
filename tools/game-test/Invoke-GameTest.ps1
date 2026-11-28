@@ -19,7 +19,7 @@ param(
     [Nullable[bool]]$ScenarioSaveScenario=$null,
     [string[]]$ScenarioReferencePath=@(),
     [string[]]$StorageReferencePath=@(),
-    [ValidateRange(0,9223372036854775807)][long]$MaxRetainedEvidenceBytes=21474836480,
+    [ValidateRange(0,9223372036854775807)][long]$MaxRetainedEvidenceBytes=40000000000,
     [switch]$KeepNativeUserData
 )
 . (Join-Path $PSScriptRoot 'GameTest.Common.ps1')
@@ -334,10 +334,18 @@ finally {
             }
             if ($MaxRetainedEvidenceBytes -gt 0) {
                 try {
-                    & (Join-Path $PSScriptRoot 'Clear-GameTestArtifacts.ps1') -ArtifactRoot $EvidenceRoot `
+                    $retention = & (Join-Path $PSScriptRoot 'Clear-GameTestArtifacts.ps1') -ArtifactRoot $script:GameTestArtifactRoot `
                         -PruneSuperseded -MaxRetainedBytes $MaxRetainedEvidenceBytes `
-                        -ReferencePath $StorageReferencePath -PreserveDirectory @($run) -Apply *> (Join-Path $run 'ArtifactRetention.log')
-                } catch { Write-Warning ('Artifact retention did not complete: '+$_.Exception.Message) }
+                        -ReferencePath $StorageReferencePath -PreserveDirectory @($run) -Apply -PassThru 6> (Join-Path $run 'ArtifactRetention.log')
+                    $policy = (Read-GtObject $retention.path).policy
+                    $result['artifactRetention'] = [ordered]@{ report=$retention.path; limitBytes=$MaxRetainedEvidenceBytes;
+                        retainedBytes=$policy.retainedBytes; budgetSatisfied=$policy.budgetSatisfied }
+                    if (-not $policy.budgetSatisfied) { Write-Warning "Workspace evidence exceeds its retention budget. See $($retention.path)." }
+                } catch {
+                    $result['artifactRetention'] = [ordered]@{ budgetSatisfied=$false; error=$_.Exception.Message }
+                    Write-Warning ('Artifact retention did not complete: '+$_.Exception.Message)
+                }
+                Write-GtJson (Join-Path $run 'Result.json') $result
             }
         }
     } finally {

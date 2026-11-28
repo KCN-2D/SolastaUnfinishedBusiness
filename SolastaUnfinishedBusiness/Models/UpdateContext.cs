@@ -317,6 +317,33 @@ internal static class UpdateContext
         }
     }
 
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateCharacterContentHardLink(string newPath, string existingPath,
+        IntPtr reserved);
+
+    private static bool TryReuseCharacterModelFile(string source, string destination, long bytes, string expectedHash,
+        CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+            !CreateCharacterContentHardLink(destination, source, IntPtr.Zero)) return false;
+
+        var valid = false;
+        try
+        {
+            // The staged cache only reads verified bundles. Replacements delete the directory entry first.
+            var matches = new FileInfo(destination).Length == bytes && ContentSha(destination) == expectedHash;
+            cancellation.ThrowIfCancellationRequested();
+            valid = matches;
+            return valid;
+        }
+        finally
+        {
+            if (!valid) File.Delete(destination);
+        }
+    }
+
     // Runs on the catalog worker. Verified content survives UMM updates beside
     // the mod directory, and one complete generation is exposed to rendering.
     internal static string PrepareCharacterModelFiles(string directory, CancellationToken cancellation)
@@ -499,14 +526,18 @@ internal static class UpdateContext
                         if (File.Exists(destination)) File.Delete(destination);
                         foreach (var seed in new[] { directory, installed })
                         {
+                            var bytes = (long)files[name]["bytes"];
+                            var expectedHash = (string)files[name]["sha256"];
                             if (seed == installed && installedHashes != null &&
-                                (!installedHashes.TryGetValue(name, out var hash) || hash != (string)files[name]["sha256"])) continue;
+                                (!installedHashes.TryGetValue(name, out var hash) || hash != expectedHash)) continue;
                             var candidate = Path.Combine(seed, name);
                             AssertContentPath(candidate);
-                            if (!File.Exists(candidate) || new FileInfo(candidate).Length != (long)files[name]["bytes"]) continue;
-                            using var input = File.OpenRead(candidate);
-                            if (!CopyCharacterModelFile(input, destination, (long)files[name]["bytes"],
-                                    (string)files[name]["sha256"], token)) continue;
+                            if (!File.Exists(candidate) || new FileInfo(candidate).Length != bytes) continue;
+                            if (seed != installed || !TryReuseCharacterModelFile(candidate, destination, bytes, expectedHash, token))
+                            {
+                                using var input = File.OpenRead(candidate);
+                                if (!CopyCharacterModelFile(input, destination, bytes, expectedHash, token)) continue;
+                            }
                             verified.Add(name);
                             break;
                         }

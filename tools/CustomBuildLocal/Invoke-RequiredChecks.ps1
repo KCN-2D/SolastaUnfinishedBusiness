@@ -54,6 +54,22 @@ function Test-PackageMatch($First, $Second) {
     return $true
 }
 
+function Read-StorageCleanupEvidence([string]$Path, [string]$StorageRoot) {
+    if (-not $Path) { return }
+    $Path = Get-GtPath $Path
+    if (-not (Test-GtWithin $Path $StorageRoot) -or [IO.Path]::GetFileName($Path) -cne 'Result.json' -or
+        -not [IO.File]::Exists($Path)) { return }
+    Assert-GtFile $Path
+    $result = Read-GtObject $Path
+    if ($result.kind -cne 'tool-storage' -or $result.evidenceDirectory -ine (Split-Path -Parent $Path)) { return }
+
+    $catalog = if ($result.resourceLifecycle.PSObject.Properties['adoptedManifestSha256']) {
+        $result.resourceLifecycle.adoptedManifestSha256
+    }
+    [pscustomobject]@{path=$Path;status=$result.status;catalogSha256=$catalog;startedUtc=$result.startedUtc;
+        completedUtc=$result.completedUtc;reusableUtc=(Get-GtStorageCleanupCompletedUtc $result)}
+}
+
 try {
     if ($CodexHook) {
         $inputReader = [IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false),$true)
@@ -229,6 +245,7 @@ try {
         ScenarioReferencePath = @($plan.references)
         ScenarioObservation = $plan.observation
         ScenarioSaveScenario = $plan.saveScenario
+        StorageReferencePath = $plan.storageReference
         Deploy = $true
         Launch = $true
         RequireNonInputDesktop = $true
@@ -241,12 +258,15 @@ try {
 '@
             [IO.File]::WriteAllText($runnerPath,$runner,[Text.UTF8Encoding]::new($true))
             $runPlanPath = Join-Path $evidenceRoot 'RequiredNative.json'
+            $storageReference = Join-Path $evidenceRoot 'NativeStorageReferences.json'
+            Write-GtJson $storageReference ([ordered]@{schemaVersion=1;paths=$workDirectories})
             Write-GtJson $runPlanPath ([ordered]@{
                 runner=(Join-Path $repositoryRoot 'tools/game-test/Invoke-GameTest.ps1')
                 casePath=$plan.native.casePath;buildDirectory=$buildDirectory;gameExe=$plan.gameExe
                 gameDirectory=$gameDirectory;evidenceRoot=$plan.native.evidenceRoot;adapter=$plan.native.adapter
                 sources=$plan.native.sources;type=$plan.native.type;validator=$plan.native.validator
                 references=$plan.native.references;observation=$observation;saveScenario=$saveScenario
+                storageReference=$storageReference
             })
             $output = Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$runnerPath,$runPlanPath)
             $nativeDirectory = [string]($output | Select-Object -Last 1)
@@ -258,29 +278,73 @@ try {
             Assert-GtRequiredEvidence (Split-Path -Parent $nativePath) $plan.native.requirements
         }
         if ((Get-GtHash $zipPath) -ine $build.zipSha256) { throw '配布ZIPと正式ビルドの内容が一致していません。' }
+        $resourceBaseline = if ($plan.PSObject.Properties['resourceBaseline'] -and $plan.resourceBaseline) {
+            Get-GtPath $plan.resourceBaseline
+        }
         $cleanupPath = Join-Path $evidenceRoot 'RunRequiredCleanup.ps1'
-        $cleanup = '$p=Get-Content -LiteralPath $args[0] -Raw|ConvertFrom-Json; if($p.pruneRuns){& $p.runner -ArtifactRoot $p.root -PruneSuperseded -KeepLatestPerCase 1 -PreserveDirectory @($p.preserve) -Apply}; if($p.pruneWorkspace){& $p.workspaceRunner -PreserveDirectory @($p.preserve) -Apply}'
+        $cleanup = @'
+$p = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json
+if ($p.pruneRuns) {
+    & $p.runner -ArtifactRoot $p.root -PruneSuperseded -KeepLatestPerCase 1 -PreserveDirectory @($p.preserve) -Apply
+}
+if ($p.pruneWorkspace) {
+    $arguments = @{PreserveDirectory = @($p.preserve); Apply = $true; PassThru = $true}
+    if ($p.resourceBaseline) { $arguments.ResourceBaseline = $p.resourceBaseline }
+    & $p.workspaceRunner @arguments
+}
+'@
         [IO.File]::WriteAllText($cleanupPath,$cleanup,[Text.UTF8Encoding]::new($true))
         $cleanupPlan = Join-Path $evidenceRoot 'RequiredCleanup.json'
         $cleanupSourcePaths = @($PSCommandPath,(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1'),
             (Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1'),
             (Join-Path $repositoryRoot 'tools/asset-authoring/resource_storage.py'),
             (Join-Path $repositoryRoot 'tools/asset-authoring/UnityAssetBuild/BackgroundEditor.ps1'))
+        if ($resourceBaseline) { $cleanupSourcePaths += $resourceBaseline }
         $cleanupSources = @($cleanupSourcePaths | ForEach-Object { [ordered]@{path=$_;sha256=(Get-GtHash $_)} })
         # Wrapper changes revalidate the check contracts; cleanup reuse follows its own owners.
         $cleanupOwners = @($cleanupSources | Where-Object { $_.path -ine $PSCommandPath })
         $registeredWork = Join-Path $script:GameTestArtifactRoot 'StorageReferences.json'
-        $cleanupCurrent = Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $registeredWork
+        $storageRoot = Join-Path $script:GameTestArtifactRoot 'ToolStorage'
+        $storageCatalog = if ($resourceBaseline) { Get-GtHash $resourceBaseline } else {
+            $modelDirectory = Join-Path $repositoryRoot 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels'
+            $packIndex = Join-Path $modelDirectory 'CharacterModels.packs.json'
+            $modelManifest = Join-Path $modelDirectory 'CharacterModels.manifest.json'
+            if ([IO.File]::Exists($packIndex)) { (Read-GtObject $packIndex).catalogSha256 }
+            elseif ([IO.File]::Exists($modelManifest)) { Get-GtHash $modelManifest }
+        }
+        $cleanupResult = if ($cached -and $cached.PSObject.Properties['cleanupResult']) { $cached.cleanupResult }
+        if (-not $cleanupResult -and $cached -and [IO.File]::Exists($cleanupPlan)) {
+            # Earlier gates logged the applied report without keeping its identity in the cache.
+            $loggedReport = Get-Content -LiteralPath $script:logPath -Tail 300 | Where-Object {
+                $_.StartsWith($storageRoot + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -and
+                $_.EndsWith([IO.Path]::DirectorySeparatorChar + 'Result.json',[StringComparison]::Ordinal)
+            } | Select-Object -Last 1
+            $previousResult = Read-StorageCleanupEvidence $loggedReport $storageRoot
+            if ($previousResult -and $previousResult.reusableUtc -and
+                (ConvertTo-GtUtcDate $previousResult.startedUtc) -ge [IO.File]::GetLastWriteTimeUtc($cleanupPlan) -and
+                (ConvertTo-GtUtcDate $previousResult.completedUtc) -le (ConvertTo-GtUtcDate $cached.utc)) {
+                $cleanupResult = $previousResult
+                $cached.cleanupCompletedUtc = $cleanupResult.reusableUtc
+            }
+        }
+        $cleanupCurrent = $storageCatalog -and $cleanupResult -and $cleanupResult.catalogSha256 -ieq $storageCatalog -and
+            [IO.File]::Exists($cleanupResult.path) -and
+            (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $registeredWork)
         $cleanupCompletedUtc = if ($cleanupCurrent) { $cached.cleanupCompletedUtc } else { $null }
         if ($verificationChanged -or -not $cleanupCurrent) {
             Write-GtJson $cleanupPlan ([ordered]@{runner=(Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1');
                 workspaceRunner=(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1');root=$evidenceRoot;
                 pruneRuns=$verificationChanged;pruneWorkspace=-not $cleanupCurrent;
-                preserve=@($buildDirectory,(Split-Path -Parent $nativePath))+$workDirectories})
-            [void](Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$cleanupPath,$cleanupPlan))
-            if (-not $cleanupCurrent) { $cleanupCompletedUtc = [datetime]::UtcNow.ToString('O') }
+                preserve=@($buildDirectory,(Split-Path -Parent $nativePath))+$workDirectories;resourceBaseline=$resourceBaseline})
+            $cleanupOutput = @(Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$cleanupPath,$cleanupPlan))
+            if (-not $cleanupCurrent) {
+                $cleanupResult = Read-StorageCleanupEvidence ($cleanupOutput | Select-Object -Last 1) $storageRoot
+                if ($storageCatalog -and $cleanupResult -and $cleanupResult.catalogSha256 -ieq $storageCatalog) {
+                    $cleanupCompletedUtc = $cleanupResult.reusableUtc
+                }
+            }
         }
-        Write-GtJson $cachePath ([ordered]@{schemaVersion=1;status='PASS';utc=[datetime]::UtcNow.ToString('O');buildDirectory=$buildDirectory;nativeResult=$nativePath;nativeInputs=$nativeInputs;source=$environment.source;packageSha256=$build.zipSha256;event=$eventName;workDirectories=$workDirectories;cleanupSources=$cleanupSources;cleanupCompletedUtc=$cleanupCompletedUtc})
+        Write-GtJson $cachePath ([ordered]@{schemaVersion=1;status='PASS';utc=[datetime]::UtcNow.ToString('O');buildDirectory=$buildDirectory;nativeResult=$nativePath;nativeInputs=$nativeInputs;source=$environment.source;packageSha256=$build.zipSha256;event=$eventName;workDirectories=$workDirectories;cleanupSources=$cleanupSources;cleanupCompletedUtc=$cleanupCompletedUtc;cleanupResult=$cleanupResult})
         if ($CodexHook) { Write-Output '{}' } else { Write-Output "必須検証成功: $cachePath" }
     } finally { Pop-Location }
     exit 0
