@@ -324,13 +324,11 @@ finally {
             Write-GtJson (Join-Path $run 'Result.json') $result
         }
         if (-not $ValidateOnly -and $result.runtimeResult -and $result.restored) {
-            if ($result.status -eq 'PASS') {
-                try {
-                    $release=Clear-GtNativeUserData -RunDirectory $run -ReferencePath $StorageReferencePath -Keep:$KeepNativeUserData
-                    if ($release.status -eq 'RETAINED') { Write-Warning ('Native user data retained: '+$release.reason) }
-                } catch {
-                    Write-Warning ('Native data release did not complete: '+$_.Exception.Message)
-                }
+            try {
+                $release=Clear-GtNativeUserData -RunDirectory $run -ReferencePath $StorageReferencePath -Keep:$KeepNativeUserData
+                if ($release.status -eq 'RETAINED') { Write-Warning ('Native user data retained: '+$release.reason) }
+            } catch {
+                Write-Warning ('Native data release did not complete: '+$_.Exception.Message)
             }
             if ($MaxRetainedEvidenceBytes -gt 0) {
                 try {

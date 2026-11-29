@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using HarmonyLib;
@@ -716,6 +717,22 @@ internal static partial class RacesContext
         }
     }
 
+    private static readonly ConditionalWeakTable<RulesetCharacter, AppearanceEdit> AppearanceEdits = new();
+
+    private sealed class AppearanceEdit
+    {
+        internal int Frame;
+    }
+
+    internal static void NoteAppearanceEdit(RulesetCharacter character)
+    {
+        if (character != null && SettingsContext.GuiModManagerInstance.EnableCustomFaces)
+            AppearanceEdits.GetOrCreateValue(character).Frame = Time.frameCount;
+    }
+
+    internal static bool HasPendingAppearanceEdit(RulesetCharacter character) =>
+        character != null && AppearanceEdits.TryGetValue(character, out var edit) && Time.frameCount - edit.Frame < 3;
+
     internal static void RefreshCharacterModels(GraphicsCharacter graphics)
     {
         if (_characterModelsUnloading || !graphics || graphics.RulesetCharacter == null) return;
@@ -750,6 +767,11 @@ internal static partial class RacesContext
             if (DeferCharacterModelRefresh)
             {
                 owner.DeferRefresh();
+                return;
+            }
+            if (HasPendingAppearanceEdit(graphics.RulesetCharacter))
+            {
+                owner.DeferAppearanceEditRefresh();
                 return;
             }
             if (SettingsContext.GuiModManagerInstance.EnableCustomFaces &&
@@ -2674,16 +2696,17 @@ internal static partial class RacesContext
             internal readonly Dictionary<UnityEngine.Object, long> Assets;
             internal int Owners;
             internal LinkedListNode<NativeSourceEntry> Unused;
-            internal NativeSourceEntry(UnityEngine.Object source, UnityEngine.ResourceManagement.AsyncOperations.AsyncOperationHandle handle)
+            internal NativeSourceEntry(UnityEngine.Object source, UnityEngine.ResourceManagement.AsyncOperations.AsyncOperationHandle handle,
+                Dictionary<UnityEngine.Object, long> assets)
             {
                 Source = source; Handle = handle;
                 Data = source is GameObject prefab ? CustomModels.SkinMeshSource.NativePrefabData(prefab) : [];
-                Assets = NativeSourceAssets(source).ToDictionary(asset => asset,
-                    asset => Math.Max(0L, UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(asset)));
+                Assets = Data.Count == 0 ? assets : new Dictionary<UnityEngine.Object, long>(assets);
                 foreach (var data in Data) Assets[data] = CustomModels.SkinMeshSource.NativeDataMemorySize(data);
             }
         }
         private readonly Dictionary<UnityEngine.Object, NativeSourceEntry> _nativeSources = [];
+        private readonly ConditionalWeakTable<UnityEngine.Object, Dictionary<UnityEngine.Object, long>> _nativeAssetSizes = new();
         private readonly Dictionary<UnityEngine.Object, string> _nativeDataFingerprints = [];
         private readonly LinkedList<NativeSourceEntry> _unusedNativeSources = new();
         private int _preparedSources, _preparedNativeSourceReferences;
@@ -2965,8 +2988,7 @@ internal static partial class RacesContext
                     ReleaseRetainedResource(retained);
                     return;
                 }
-                retained.Assets = NativeSourceAssets(source).ToDictionary(asset => asset,
-                    asset => Math.Max(0L, UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(asset)));
+                retained.Assets = NativeAssetSizes(source);
                 foreach (var asset in retained.Assets)
                 {
                     if (_retainedResourceAssets.TryGetValue(asset.Key, out var shared))
@@ -3235,16 +3257,22 @@ internal static partial class RacesContext
         }
         internal static CharacterModelBlueprint ReadBlueprint(string directory, CharacterModelBlueprint previous)
         {
-            directory = UpdateContext.PrepareCharacterModelFiles(directory, _characterModelReadCancellation);
-            var path = System.IO.Path.Combine(directory, "CharacterModels.manifest.json");
-            if (!System.IO.File.Exists(path)) throw new System.IO.FileNotFoundException("The custom character model catalog is missing.", path);
-            var bytes = System.IO.File.ReadAllBytes(path);
-            using var sha = CustomModels.CreateAssetSha256();
-            var digest = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+            var files = UpdateContext.PrepareCharacterModelFiles(directory, _characterModelReadCancellation);
+            directory = files.Directory;
+            var template = files.Catalog;
+            var digest = files.CatalogSha;
+            byte[] bytes = null;
+            if (template == null)
+            {
+                var path = System.IO.Path.Combine(directory, "CharacterModels.manifest.json");
+                if (!System.IO.File.Exists(path))
+                    throw new System.IO.FileNotFoundException("The custom character model catalog is missing.", path);
+                bytes = System.IO.File.ReadAllBytes(path);
+                digest = UpdateContext.CharacterModelDocumentSha(bytes);
+            }
             if (previous?.Digest == digest && previous.Directory == directory) return previous;
-            using var stream = new System.IO.MemoryStream(bytes, false);
-            using var text = new System.IO.StreamReader(stream, System.Text.Encoding.UTF8, true);
-            var template = Parse(text.ReadToEnd());
+            template ??= UpdateContext.ReadCharacterModelDocument(bytes);
+            ValidateDeclarationSchema(template);
             if ((int)template["schemaVersion"] != 3) return new CharacterModelBlueprint(digest, template, null, directory);
             var resources = CreateManifest(template);
             Validate(resources);
@@ -3272,14 +3300,9 @@ internal static partial class RacesContext
             }
             return new CharacterModelCatalog(blueprint.Directory, manifest);
         }
-        private static JObject Parse(string json)
+        private static void ValidateDeclarationSchema(JObject data)
         {
-            using var text = new System.IO.StringReader(json);
-            using var reader = new JsonTextReader(text)
-                { DateParseHandling = DateParseHandling.None, FloatParseHandling = FloatParseHandling.Double };
-            var data = JObject.Load(reader,
-                new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
-            if (reader.Read() || data.Properties().Any(property => property.Name is not ("schemaVersion" or "recipeVersion" or "bundles" or "meshes" or "materials" or "textureRemaps" or "resources" or "renderMaterials")) ||
+            if (data.Properties().Any(property => property.Name is not ("schemaVersion" or "recipeVersion" or "bundles" or "meshes" or "materials" or "textureRemaps" or "resources" or "renderMaterials")) ||
                 !JsonField(data, "schemaVersion", JTokenType.Integer) || !JsonField(data, "recipeVersion", JTokenType.String) ||
                 data["bundles"] is not JArray bundles || data["meshes"] is not JArray meshes || data["materials"] is not JArray materials)
                 throw new System.IO.InvalidDataException("Invalid custom character model catalog JSON schema.");
@@ -3358,7 +3381,6 @@ internal static partial class RacesContext
                         !JsonField(parameter, "set", JTokenType.String))
                         throw new System.IO.InvalidDataException("Invalid completed character part parameter binding.");
             }
-            return data;
         }
 
         private static CharacterModelManifest CreateManifest(JObject data)
@@ -4480,7 +4502,7 @@ internal static partial class RacesContext
                     if (!handle.IsValid() || !handle.IsDone ||
                         handle.Status != UnityEngine.ResourceManagement.AsyncOperations.AsyncOperationStatus.Succeeded ||
                         handle.Result as UnityEngine.Object != source) return;
-                    var acquired = new NativeSourceEntry(source, handle);
+                    var acquired = new NativeSourceEntry(source, handle, NativeAssetSizes(source));
                     _nativeSources.Add(source, acquired);
                     entry = acquired;
                 }
@@ -4536,6 +4558,11 @@ internal static partial class RacesContext
         }
         internal bool HasPreparedBinding(string fingerprint) => _meshes.TryGetValue(fingerprint, out var entry) &&
             entry.mode == "authored" && !string.IsNullOrEmpty(entry.bindingFile) && entry.LoadedBinding != null;
+
+        private Dictionary<UnityEngine.Object, long> NativeAssetSizes(UnityEngine.Object source) =>
+            _nativeAssetSizes.GetValue(source, value => NativeSourceAssets(value).ToDictionary(asset => asset,
+                asset => Math.Max(0L, UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(asset))));
+
         private static HashSet<UnityEngine.Object> NativeSourceAssets(UnityEngine.Object source)
         {
             var assets = new HashSet<UnityEngine.Object> { source };
@@ -5125,21 +5152,23 @@ internal static partial class RacesContext
         private void ReleaseDerivedData() => ReleaseSourceData(_derivedKeys);
         internal static void ReleaseSourceData(HashSet<string> retained)
         {
-            foreach (var key in retained.ToArray())
-            {
-                var entry = _derivedData[key];
-                if (entry.Owners <= 0) throw new InvalidOperationException("A derived native binding has no active presentation owner.");
-                if (--entry.Owners == 0)
-                {
-                    // Cache immutable mesh/data clones, never the source graph or its
-                    // live renderer, deformer and actor ownership snapshots.
-                    entry.Unused = _unusedDerivedData.AddLast(key);
-                    _unusedDerivedBytes += entry.Bytes;
-                    if (_characterModelsUnloading) DestroyUnusedDerivedData(key);
-                }
-                retained.Remove(key);
-            }
+            foreach (var key in retained.ToArray()) ReleaseSourceData(retained, key);
             TrimUnusedDerivedData();
+        }
+        private static void ReleaseSourceData(HashSet<string> retained, string key)
+        {
+            if (!retained.Contains(key)) return;
+            var entry = _derivedData[key];
+            if (entry.Owners <= 0)
+                throw new InvalidOperationException("A derived native binding has no active presentation owner.");
+            if (--entry.Owners == 0)
+            {
+                // Keep only the immutable mesh and derived binding data in this cache.
+                entry.Unused = _unusedDerivedData.AddLast(key);
+                _unusedDerivedBytes += entry.Bytes;
+                if (_characterModelsUnloading) DestroyUnusedDerivedData(key);
+            }
+            retained.Remove(key);
         }
 
         private GraphicsCharacter _graphics;
@@ -5158,7 +5187,7 @@ internal static partial class RacesContext
         private Coroutine _sourcePreparationCoroutine;
         private GraphicsCharacterFactoryManager _sourcePreparationFactory;
         private int _sourcePreparationRequest;
-        private bool _busy, _suspended, _initializationFailed, _refreshPending;
+        private bool _busy, _suspended, _initializationFailed, _refreshPending, _appearanceEditRefreshPending;
         private int _materialRefreshDepth;
         private bool _materialRefreshPending, _materialRefreshFailed;
         private int _initializationDepth;
@@ -5315,6 +5344,12 @@ internal static partial class RacesContext
         {
             _refreshPending = _characterModelRefreshPending = true;
             CharacterModelOwners.Add(this);
+        }
+
+        internal void DeferAppearanceEditRefresh()
+        {
+            _appearanceEditRefreshPending = true;
+            DeferRefresh();
         }
 
         internal void RefreshPending()
@@ -5778,25 +5813,92 @@ internal static partial class RacesContext
         private readonly List<Material> _faceAgeSlots = [];
         private readonly GroomWardrobe _groomWardrobe = new();
         private static readonly SemaphoreSlim GroomContactWorkers = new(2, 2);
-        private readonly Dictionary<string, (Task<GroomContactGeometry> Result, CancellationTokenSource Cancellation)>
-            _groomContactWork = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, GroomContactOperation> SharedGroomContactWork = new(StringComparer.Ordinal);
+        private static readonly HashSet<string> PreparedGroomContact = new(StringComparer.Ordinal);
+        private static int _groomContactPreparationFrame = -1;
+        private readonly Dictionary<string, GroomContactOperation> _groomContactWork = new(StringComparer.Ordinal);
+
+        private sealed class GroomContactOperation(Mesh source, Mesh originalCloth, Task<GroomContactGeometry> result,
+            CancellationTokenSource cancellation)
+        {
+            internal readonly Mesh Source = source;
+            internal readonly Mesh OriginalCloth = originalCloth;
+            internal readonly Task<GroomContactGeometry> Result = result;
+            internal readonly CancellationTokenSource Cancellation = cancellation;
+            internal ExceptionDispatchInfo PreparationFailure;
+            internal int Owners;
+            internal bool CanPrepare => Source && Result.Status == TaskStatus.RanToCompletion && PreparationFailure == null;
+        }
 
         private bool GroomContactReady => _groomContactWork.Count != 0 &&
-                                         _groomContactWork.Values.All(work => work.Result.IsCompleted);
+                                         _groomContactWork.All(pair => _derivedData.ContainsKey(pair.Key) ||
+                                             pair.Value.Result.IsCompleted && !pair.Value.CanPrepare);
 
         private void LateUpdate()
         {
             if (_suspended || _busy) return;
-            if (GroomContactReady && _graphics && !DeferCharacterModelRefresh)
-                RefreshCharacterModels(_graphics);
+            if ((_appearanceEditRefreshPending || _groomContactWork.Count != 0) && _graphics && !IsInitializing &&
+                !_characterModelsUnloading && !DeferCharacterModelRefresh &&
+                !HasPendingAppearanceEdit(_graphics.RulesetCharacter) && !CharacterModelCreations.ContainsKey(_graphics) &&
+                _groomContactPreparationFrame != Time.frameCount)
+            {
+                if (_appearanceEditRefreshPending || GroomContactReady)
+                {
+                    // The editor and its portrait can both publish in the same frame.
+                    _groomContactPreparationFrame = Time.frameCount;
+                    _appearanceEditRefreshPending = false;
+                    RefreshCharacterModels(_graphics);
+                }
+                else PrepareCompletedGroomContact();
+            }
             _groomWardrobe.Apply();
+        }
+
+        private void PrepareCompletedGroomContact()
+        {
+            foreach (var pair in _groomContactWork)
+            {
+                var work = pair.Value;
+                if (!work.CanPrepare || _derivedData.ContainsKey(pair.Key)) continue;
+                // Unity mesh creation and cloth binding can run a detail level at a time.
+                // Publish the complete set of levels together through Refresh.
+                _groomContactPreparationFrame = Time.frameCount;
+                try
+                {
+                    RetainSourceData(PreparedGroomContact, pair.Key,
+                        () => CreateGroomContactData(pair.Key, work.Source, work.OriginalCloth,
+                            work.Result.GetAwaiter().GetResult()), null);
+                }
+                catch (Exception exception) { work.PreparationFailure = ExceptionDispatchInfo.Capture(exception); }
+                return;
+            }
+        }
+
+        private static UnityEngine.Object[] CreateGroomContactData(string key, Mesh source, Mesh cloth,
+            GroomContactGeometry geometry)
+        {
+            var fitted = ApplyGroomContact(source, geometry);
+            if (!fitted) return [new TextAsset("null")];
+            try
+            {
+                if (cloth)
+                    GroomBindings.GetValue(fitted, mesh =>
+                        CreateAuthoredBaseBinding(cloth, mesh, key, fixedClothOffsets: true));
+                return [fitted];
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(fitted);
+                throw;
+            }
         }
 
         private void RefreshGroomWardrobe()
         {
             if (UsesCompleteCharacterModels && _faceAgeFrame.Scale > 0f)
                 _groomWardrobe.Refresh(_graphics, CharacterModelLodStates.TryGetValue(_graphics, out var lod) ?
-                    lod.Levels : SkinJointLods(_graphics), _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity));
+                    lod.Levels : SkinJointLods(_graphics), _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity),
+                    _faceAgeFrame.LipHeight);
         }
 
         private static bool TryFaceAgeFrame(GraphicsCharacter graphics, CharacterModelSkin skin, out FaceAgeFrame frame)
@@ -5868,14 +5970,15 @@ internal static partial class RacesContext
                 if (head.Source.ClothOwner) continue;
                 var frame = reference.Frame;
                 var source = head.Authored;
-                var key = $"nose-surface:2:{CharacterModelFingerprint(source)}:{reference.Source}";
+                var surfaceSlots = SurfaceSubMeshes(source, head.Renderer, true);
+                var key = $"nose-surface:3:{head.AuthoredIdentity}:{reference.Source}:{string.Join(",", surfaceSlots)}";
                 var repaired = RetainDerivedData(key, () =>
                 {
-                    var mesh = RepairNoseSurface(source, SurfaceTriangles(source, head.Renderer, true),
+                    var mesh = RepairNoseSurface(source, ReadSurfaceTriangles(source, surfaceSlots),
                         frame.AnatomicalCoordinates(bind), frame.NoseHeight, frame.NoseWidth);
                     return mesh ? [mesh] : [new TextAsset("null")];
                 })[0] as Mesh;
-                if (repaired) head.SetAuthored(repaired);
+                if (repaired) head.SetAuthored(repaired, key);
             }
             if (headFrames.Count == 0 || !SettingsContext.GuiModManagerInstance.EnableCustomFaces)
             {
@@ -5954,9 +6057,11 @@ internal static partial class RacesContext
                 var palette = beard && clothRoots == null
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
-                var revision = beard ? 19 : 18;
-                var key = $"groom-contact:{revision}:{CharacterModelFingerprint(source)}:" +
-                          $"{CharacterModelFingerprint(head.Authored)}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
+                const int revision = 23;
+                var originalCloth = clothRoots == null ? null : groom.Source.Original;
+                var key = $"groom-contact:{revision}:{groom.AuthoredIdentity}:" +
+                          $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
+                          (originalCloth ? groom.Fingerprint + ":" : string.Empty) +
                           (palette == null ? string.Empty : string.Join(",", palette));
                 Mesh fitted;
                 if (_derivedData.ContainsKey(key))
@@ -5965,19 +6070,21 @@ internal static partial class RacesContext
                 }
                 else if (_groomContactWork.TryGetValue(key, out var work))
                 {
-                    if (!work.Result.IsCompleted)
+                    if (!work.Result.IsCompleted || work.CanPrepare)
                     {
                         requested.Add(key);
                         continue;
                     }
-                    _groomContactWork.Remove(key);
-                    work.Cancellation.Dispose();
+                    ReleaseGroomContact(key);
+                    work.PreparationFailure?.Throw();
                     var geometry = work.Result.GetAwaiter().GetResult();
-                    fitted = RetainDerivedData(key, () =>
-                    {
-                        var result = ApplyGroomContact(source, geometry);
-                        return result ? [result] : [new TextAsset("null")];
-                    })[0] as Mesh;
+                    fitted = RetainDerivedData(key, () => CreateGroomContactData(key, source, originalCloth, geometry))[0] as Mesh;
+                }
+                else if (SharedGroomContactWork.TryGetValue(key, out var shared))
+                {
+                    RetainGroomContact(key, shared);
+                    requested.Add(key);
+                    continue;
                 }
                 else
                 {
@@ -6008,7 +6115,9 @@ internal static partial class RacesContext
                         finally { GroomContactWorkers.Release(); }
                     }, cancellation);
                     _ = operation.ContinueWith(faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                    _groomContactWork.Add(key, (operation, cancellationSource));
+                    var pending = new GroomContactOperation(source, originalCloth, operation, cancellationSource);
+                    SharedGroomContactWork.Add(key, pending);
+                    RetainGroomContact(key, pending);
                     requested.Add(key);
                     continue;
                 }
@@ -6021,26 +6130,39 @@ internal static partial class RacesContext
                     if (binding == null) continue;
                     bindings.Add(groom.Renderer, binding);
                 }
-                groom.SetAuthored(fitted);
+                groom.SetAuthored(fitted, key);
             }
             foreach (var obsolete in _groomContactWork.Keys.Where(key => !requested.Contains(key)).ToArray())
-            {
-                CancelGroomContact(_groomContactWork[obsolete]);
-                _groomContactWork.Remove(obsolete);
-            }
+                ReleaseGroomContact(obsolete);
         }
 
         private void CancelGroomContact()
         {
-            foreach (var work in _groomContactWork.Values) CancelGroomContact(work);
-            _groomContactWork.Clear();
+            foreach (var key in _groomContactWork.Keys.ToArray()) ReleaseGroomContact(key);
         }
 
-        private static void CancelGroomContact((Task<GroomContactGeometry> Result, CancellationTokenSource Cancellation) work)
+        private void RetainGroomContact(string key, GroomContactOperation work)
         {
-            work.Cancellation.Cancel();
+            _groomContactWork.Add(key, work);
+            work.Owners++;
+        }
+
+        private void ReleaseGroomContact(string key)
+        {
+            var work = _groomContactWork[key];
+            _groomContactWork.Remove(key);
+            // The preview and the portrait can request the same immutable fit.
+            // A later selection retires only the caller's interest in that work.
+            if (--work.Owners != 0) return;
+            SharedGroomContactWork.Remove(key);
+            ReleaseSourceData(PreparedGroomContact, key);
+            TrimUnusedDerivedData();
             if (work.Result.IsCompleted) work.Cancellation.Dispose();
-            else _ = work.Result.ContinueWith(_ => work.Cancellation.Dispose(), TaskScheduler.Default);
+            else
+            {
+                work.Cancellation.Cancel();
+                _ = work.Result.ContinueWith(_ => work.Cancellation.Dispose(), TaskScheduler.Default);
+            }
         }
 
         private Dictionary<SkinnedMeshRenderer, string[]> PrepareFaceAge(GraphicsCharacter graphics,
@@ -6066,7 +6188,7 @@ internal static partial class RacesContext
                 if (head < 0 || head >= bind.Length) continue;
                 var boundary = bindings.TryGetValue(skin.Renderer, out var binding) ? binding.BoundaryOverrides?.Keys : null;
                 var protectedVertices = boundary == null ? null : new HashSet<int>(boundary);
-                var key = "face-age:5:" + anchorFingerprint + ":" + CharacterModelFingerprint(source) + ":" +
+                var key = "face-age:5:" + anchorFingerprint + ":" + skin.AuthoredIdentity + ":" +
                           (protectedVertices == null
                               ? string.Empty
                               : string.Join(",", protectedVertices.OrderBy(vertex => vertex)));
@@ -6089,42 +6211,52 @@ internal static partial class RacesContext
                 var reliefScale = Mathf.Clamp(.028f, .8f * frame.Scale, 1.2f * frame.Scale);
                 var headForward = toHead.inverse.MultiplyVector(frame.Forward) * reliefScale;
                 var gradientToMesh = toHead.transpose;
-                var positionDeltas = new Vector3[positions.Length];
-                var normalDeltas = new Vector3[positions.Length];
-                var tangentDeltas = new Vector3[positions.Length];
-                AddFrame(YouthfulFace, false);
-                AddFrame(ElderlyFace, true);
+                var youthful = NewDeltas();
+                var elderly = NewDeltas();
+                const float step = .01f;
+                for (var vertex = 0; vertex < positions.Length; vertex++)
+                {
+                    if (protectedVertices?.Contains(vertex) == true) continue;
+                    var point = (toHead.MultiplyPoint3x4(positions[vertex]) - frame.Eyes) / frame.Scale;
+                    var x = Vector3.Dot(point, frame.Across);
+                    var y = Vector3.Dot(point, frame.Up);
+                    var depth = Vector3.Dot(point, frame.Forward);
+                    var amount = FaceAgeRelief(x, y, depth, frame);
+                    youthful.Positions[vertex] = headForward * amount.Young;
+                    elderly.Positions[vertex] = headForward * amount.Old;
+                    if ((amount.Young == 0f && amount.Old == 0f) || normals.Length != positions.Length) continue;
+
+                    var right = FaceAgeRelief(x + step, y, depth, frame);
+                    var left = FaceAgeRelief(x - step, y, depth, frame);
+                    var upper = FaceAgeRelief(x, y + step, depth, frame);
+                    var lower = FaceAgeRelief(x, y - step, depth, frame);
+                    var front = FaceAgeRelief(x, y, depth + step, frame);
+                    var back = FaceAgeRelief(x, y, depth - step, frame);
+                    if (amount.Young != 0f)
+                        UpdateBasis(vertex, youthful, right.Young - left.Young, upper.Young - lower.Young,
+                            front.Young - back.Young);
+                    if (amount.Old != 0f)
+                        UpdateBasis(vertex, elderly, right.Old - left.Old, upper.Old - lower.Old, front.Old - back.Old);
+                }
+                mesh.AddBlendShapeFrame(YouthfulFace, 100f, youthful.Positions, youthful.Normals, youthful.Tangents);
+                mesh.AddBlendShapeFrame(ElderlyFace, 100f, elderly.Positions, elderly.Normals, elderly.Tangents);
                 return mesh;
 
-                void AddFrame(string name, bool elderly)
+                (Vector3[] Positions, Vector3[] Normals, Vector3[] Tangents) NewDeltas() =>
+                    (new Vector3[positions.Length], new Vector3[positions.Length], new Vector3[positions.Length]);
+
+                void UpdateBasis(int vertex, (Vector3[] Positions, Vector3[] Normals, Vector3[] Tangents) target,
+                    float across, float up, float forward)
                 {
-                    const float step = .01f;
-                    float Relief(float x, float y, float depth) => FaceAgeRelief(x, y, depth, frame, elderly);
-                    for (var vertex = 0; vertex < positions.Length; vertex++)
-                    {
-                        if (protectedVertices?.Contains(vertex) == true) continue;
-                        var point = (toHead.MultiplyPoint3x4(positions[vertex]) - frame.Eyes) / frame.Scale;
-                        var x = Vector3.Dot(point, frame.Across);
-                        var y = Vector3.Dot(point, frame.Up);
-                        var depth = Vector3.Dot(point, frame.Forward);
-                        var amount = Relief(x, y, depth);
-                        positionDeltas[vertex] = headForward * amount;
-                        normalDeltas[vertex] = tangentDeltas[vertex] = Vector3.zero;
-                        if (amount == 0f || normals.Length != positions.Length) continue;
-                        var gradient = (frame.Across * (Relief(x + step, y, depth) - Relief(x - step, y, depth)) +
-                                        frame.Up * (Relief(x, y + step, depth) - Relief(x, y - step, depth)) +
-                                        frame.Forward * (Relief(x, y, depth + step) - Relief(x, y, depth - step))) /
-                                       (2f * step * frame.Scale);
-                        gradient = gradientToMesh.MultiplyVector(gradient);
-                        var normal = normals[vertex];
-                        var adjusted = (normal - gradient * (Vector3.Dot(normal, headForward) /
-                            Mathf.Max(.5f, 1f + Vector3.Dot(gradient, headForward)))).normalized;
-                        normalDeltas[vertex] = adjusted - normal;
-                        if (tangents.Length != positions.Length) continue;
-                        var tangent = (Vector3)tangents[vertex];
-                        tangentDeltas[vertex] = Quaternion.FromToRotation(normal, adjusted) * tangent - tangent;
-                    }
-                    mesh.AddBlendShapeFrame(name, 100f, positionDeltas, normalDeltas, tangentDeltas);
+                    var gradient = gradientToMesh.MultiplyVector(
+                        (frame.Across * across + frame.Up * up + frame.Forward * forward) / (2f * step * frame.Scale));
+                    var normal = normals[vertex];
+                    var adjusted = (normal - gradient * (Vector3.Dot(normal, headForward) /
+                        Mathf.Max(.5f, 1f + Vector3.Dot(gradient, headForward)))).normalized;
+                    target.Normals[vertex] = adjusted - normal;
+                    if (tangents.Length != positions.Length) return;
+                    var tangent = (Vector3)tangents[vertex];
+                    target.Tangents[vertex] = Quaternion.FromToRotation(normal, adjusted) * tangent - tangent;
                 }
             }
             catch
@@ -6134,7 +6266,7 @@ internal static partial class RacesContext
             }
         }
 
-        private static float FaceAgeRelief(float x, float y, float depth, FaceAgeFrame frame, bool elderly)
+        private static (float Young, float Old) FaceAgeRelief(float x, float y, float depth, FaceAgeFrame frame)
         {
             // Eyelids, the lip line, hairline and the head/torso cut keep their original fit.
             var side = Mathf.Abs(x);
@@ -6146,10 +6278,10 @@ internal static partial class RacesContext
             var mask = eyeOpening * Fade(2.18f, 1.59f, side) *
                        Fade(frame.LipHeight - .27f, frame.LipHeight + .27f, y) * Fade(2.82f, 2.09f, y) *
                        Fade(-.85f, -.24f, depth) * Mathf.Max(lipLine, lipCorners) * noseGuard;
-            if (mask == 0f) return 0f;
+            if (mask == 0f) return default;
             var cheekHeight = Mathf.Lerp(frame.NoseHeight, 0f, .23f);
             var cheek = Bell(side, 1.12f, .56f) * Bell(y, cheekHeight, .58f);
-            if (!elderly) return .065f * cheek * mask;
+            var young = .065f * cheek * mask;
             var tearTrough = Bell(side, .86f, .53f) * Bell(y, -.46f - .14f * side, .21f);
             var smileLevel = Mathf.InverseLerp(frame.LipHeight, frame.NoseHeight, y);
             var smileSide = Mathf.Lerp(frame.LipWidth + .13f, frame.NoseWidth + .15f, smileLevel);
@@ -6164,8 +6296,9 @@ internal static partial class RacesContext
             var temple = Bell(side, 1.47f, .39f) * Bell(y, .64f, .49f);
             var midfaceLength = Mathf.InverseLerp(.50f, 1.28f, frame.NoseHeight - frame.LipHeight);
             var cheekVolume = Mathf.Lerp(.133f, .170f, midfaceLength);
-            return mask * (.052f * lowerCheek - cheekVolume * cheek - .085f * tearTrough - .082f * smileLine -
-                           .065f * outerEye - .045f * temple - forehead);
+            var old = mask * (.052f * lowerCheek - cheekVolume * cheek - .085f * tearTrough - .082f * smileLine -
+                              .065f * outerEye - .045f * temple - forehead);
+            return (young, old);
 
             static float Fade(float edge, float center, float value) =>
                 Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(edge, center, value));
@@ -6254,45 +6387,50 @@ internal static partial class RacesContext
             var preparedSources = _preparedSources; _preparedSources = null;
             _busy = true;
             _refreshPending = false;
+            _appearanceEditRefreshPending = false;
             CharacterModelOwners.Add(this);
             try
             {
                 var renderers = jointRenderers ?? CharacterModelRenderers(graphics);
                 var jointLods = jointRenderers == null ? null : SkinJointLods(graphics);
-                var sameLods = SameSkinJointLods(_jointLods, jointLods, renderers);
                 if (renderers.Count == 0)
                 {
                     if (HasSources || _groomContactWork.Count != 0) Release(false, true);
                     else CharacterModelOwners.Remove(this);
                     return;
                 }
-                var sources = CustomModels.SkinMeshSource.Capture(graphics, renderers);
-                if (sources == null) throw new InvalidOperationException("Native face source ownership could not be resolved.");
-                var sameSources = preparedSources == null && sameLods && ReferenceEquals(_actor, graphics.RulesetCharacter) &&
-                                  _catalog == catalog && renderers.Count == _skins.Count &&
-                                  _skins.All(skin => sources.TryGetValue(skin.Renderer, out var source) && skin.IsCurrent(graphics, source));
-                if (sameSources && !GroomContactReady)
+                var sameScope = preparedSources == null && ReferenceEquals(_actor, graphics.RulesetCharacter) &&
+                                SameSkinJointLods(_jointLods, jointLods, renderers);
+                var canReuse = sameScope && _catalog == catalog && renderers.Count == _skins.Count;
+                var canExtend = sameScope && catalog == null && SnapshotScopeCurrent && OnlySourceSnapshots;
+                var sameSources = false;
+                if (canReuse || canExtend)
                 {
-                    RefreshMaterials();
-                    RefreshGroomWardrobe();
-                    return;
-                }
-                if (preparedSources == null && sameLods && catalog == null && ReferenceEquals(_actor, graphics.RulesetCharacter) &&
-                    SnapshotScopeCurrent && OnlySourceSnapshots && _skins.All(skin => renderers.Contains(skin.Renderer) &&
-                        sources.TryGetValue(skin.Renderer, out var source) && skin.IsCurrent(graphics, source)))
-                {
-                    var body = graphics.GetComponent<BodyShapePresentation>();
-                    foreach (var renderer in renderers.Where(renderer => !_skins.Any(skin => skin.Renderer == renderer)))
+                    var current = CustomModels.SkinMeshSource.Capture(graphics, renderers) ??
+                                  throw new InvalidOperationException("Native face source ownership could not be resolved.");
+                    var existingSourcesMatch = _skins.All(skin => current.TryGetValue(skin.Renderer, out var source) &&
+                                                                 skin.IsCurrent(graphics, source));
+                    sameSources = canReuse && existingSourcesMatch;
+                    if (sameSources && !GroomContactReady)
                     {
-                        var source = body?.SourceBeforeOverlay(renderer) ?? sources[renderer];
-                        _skins.Add(new CharacterModelSkin(graphics, renderer, source,
-                            CharacterModelFingerprint(source.Original), source.Original, null));
+                        RefreshMaterials();
+                        RefreshGroomWardrobe();
+                        return;
                     }
-                    // New native inputs can introduce a real joint correction.
-                    // Plan it using the original sources; any output falls back
-                    // to the normal upper-restore/lower-apply transaction below.
-                    PrepareJoints(graphics, new Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding>(), jointLods);
-                    if (OnlySourceSnapshots) { RefreshBodyShape(graphics); return; }
+                    if (canExtend && existingSourcesMatch)
+                    {
+                        var body = graphics.GetComponent<BodyShapePresentation>();
+                        foreach (var renderer in renderers.Where(renderer => !_skins.Any(skin => skin.Renderer == renderer)))
+                        {
+                            var source = body?.SourceBeforeOverlay(renderer) ?? current[renderer];
+                            _skins.Add(new CharacterModelSkin(graphics, renderer, source,
+                                CharacterModelFingerprint(source.Original), source.Original, null));
+                        }
+                        // A newly seen source can require a joint correction.
+                        // Apply it through the normal source transaction.
+                        PrepareJoints(graphics, new Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding>(), jointLods);
+                        if (OnlySourceSnapshots) { RefreshBodyShape(graphics); return; }
+                    }
                 }
                 if (!sameSources) CancelGroomContact();
                 var sourceReceipt = sameSources ? _sourcePreparationReceipt : null;
@@ -6303,10 +6441,7 @@ internal static partial class RacesContext
                 CharacterModelOwners.Add(this);
                 _actor = graphics.RulesetCharacter;
                 _catalog = catalog;
-                ReleaseBodyShape(graphics);
-                if (graphics.GetComponent<BodyShapePresentation>() is { HasSources: true })
-                    throw new InvalidOperationException("Body overlays have not finished restoring before a face replacement.");
-                sources = CustomModels.SkinMeshSource.Capture(graphics, renderers);
+                var sources = CustomModels.SkinMeshSource.Capture(graphics, renderers);
                 if (sources == null) throw new InvalidOperationException("Restored native character model sources could not be resolved.");
                 // Resolve and validate every source before changing any renderer.
                 foreach (var renderer in renderers)
@@ -6584,6 +6719,7 @@ internal static partial class RacesContext
             try
             {
             _refreshPending = false;
+            _appearanceEditRefreshPending = false;
             _suspended = false;
             if (preserveGroom) _groomWardrobe.DetachGroom();
             else
@@ -6743,6 +6879,7 @@ internal static partial class RacesContext
         private readonly Bounds _nativeBounds = renderer.localBounds;
         private Bounds _appliedBounds;
         private CustomModels.SkinMeshSource _source = source;
+        private string _authoredIdentity;
         private bool _clothInstalled;
         internal bool IsCurrent(GraphicsCharacter owner, CustomModels.SkinMeshSource current) => Renderer &&
             _jointSkin == IsJointSkin(Renderer) && (!_trackJointSampler || _jointSamplerState == JointPeriodicSamplers(Renderer)) &&
@@ -6757,8 +6894,16 @@ internal static partial class RacesContext
             _source.Original == _original && !_clothInstalled && _restoreGraph == null && !_trackJointSampler &&
             _appliedBounds.Equals(default(Bounds)) && _appliedBones.SequenceEqual(_bones);
         internal CustomModels.SkinMeshSource Source => _source;
+        internal Mesh RestMesh => _original;
+        internal Transform[] RestBones => _bones;
         internal Mesh Authored => authored;
-        internal void SetAuthored(Mesh mesh) => authored = mesh;
+        internal string AuthoredIdentity => _authoredIdentity ??=
+            authored == _original ? Fingerprint : CharacterModelFingerprint(authored);
+        internal void SetAuthored(Mesh mesh, string derivedIdentity = null)
+        {
+            authored = mesh;
+            _authoredIdentity = derivedIdentity;
+        }
         internal void ValidateSource(bool hasBinding)
         {
             if (authored == _original) return;

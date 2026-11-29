@@ -152,7 +152,7 @@ def verify_native_catalog(result_path, manifest):
     catalog = selected['catalog']
     if (result['status'] != 'PASS' or result.get('nativeVerificationStatus') != 'PASS' or result['restored'] is not True
             or selected['completed'] is not True or selected['optionRestored'] is not True
-            or Path(catalog['path']).resolve() != manifest or catalog['sha256'].lower() != sha(manifest)):
+            or catalog['sha256'].lower() != sha(manifest)):
         raise ValueError('A restored native game run must have verified this exact model catalog.')
 
 

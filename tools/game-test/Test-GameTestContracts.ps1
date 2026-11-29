@@ -1830,14 +1830,27 @@ function Get-VerificationProcessState {
         Write-GtJson (Join-Path $contract 'Directory.json') @{schemaVersion=1;layout='GameTest';requestedName='Contracts';directory=$contract}
         Write-GtJson (Join-Path $contract 'Result.json') @{schemaVersion=1;kind='tool-contracts';fixtureScope='isolated';evidenceDirectory=$contract;status='PASS';
             startedUtc=[datetime]::UtcNow.AddDays(-4).ToString('O');completedUtc=[datetime]::UtcNow.AddDays(-3).ToString('O')}
+        $storageRuns=@(1..2 | ForEach-Object {
+            $storage=Join-Path $toolRoot "storage-$_"
+            [void][IO.Directory]::CreateDirectory($storage)
+            Write-GtJson (Join-Path $storage 'Directory.json') @{schemaVersion=1;layout='GameTest';requestedName='ToolStorage';directory=$storage}
+            Write-GtJson (Join-Path $storage 'Result.json') @{schemaVersion=1;kind='tool-storage';evidenceDirectory=$storage;status='PASS';
+                startedUtc=[datetime]::UtcNow.AddDays(-4).ToString('O');completedUtc=[datetime]::UtcNow.AddDays(-3).ToString('O')}
+            foreach($file in @('AssemblyReceiptLifecycle.json','AssemblyReceipts-0.json','AssemblyReceiptStorage.log')){
+                [IO.File]::WriteAllText((Join-Path $storage $file),'{}')
+            }
+            $storage
+        })
+        [IO.File]::WriteAllText((Join-Path $storageRuns[1] 'AssemblyReceipts-unknown.json'),'unowned')
         $staleEmpty=Join-Path $toolRoot 'stale-empty';$protectedEmpty=Join-Path $toolRoot 'protected-empty'
         foreach($path in @($staleEmpty,$protectedEmpty)){[void][IO.Directory]::CreateDirectory($path);[IO.Directory]::SetLastWriteTimeUtc($path,[datetime]::UtcNow.AddDays(-3))}
         $toolPlan=Invoke-StorageCleanup $toolRoot -Prune -Preserve @($protectedEmpty,(Join-Path $toolRoot 'late-file')) -Options @{MaxAgeDays=1;ReferencePath=@($toolReference)}
-        Add-StorageCheck 'legacy tool audit and owned contract preview without deletion' (@($toolPlan.actions|Where-Object kind -eq 'superseded-run').Count -eq 2 -and [IO.Directory]::Exists($contract))
+        Add-StorageCheck 'owned audits and completed storage reports are eligible for preview' (@($toolPlan.actions|Where-Object kind -eq 'superseded-run').Count -eq 3 -and [IO.Directory]::Exists($contract) -and [IO.Directory]::Exists($storageRuns[0]))
         $toolApplied=Invoke-StorageCleanup $toolRoot -Prune -Apply -Preserve @($protectedEmpty,(Join-Path $toolRoot 'late-file')) -Options @{MaxAgeDays=1;ReferencePath=@($toolReference)}
         Add-StorageCheck 'completed tool receipts and stale empty directories are retired' (-not [IO.Directory]::Exists((Join-Path $toolRoot 'complete')) -and -not [IO.Directory]::Exists($contract) -and -not [IO.Directory]::Exists($staleEmpty))
         Add-StorageCheck 'tool cleanup retains references incomplete ownership and unknown payloads' ([IO.Directory]::Exists($protectedAudit) -and [IO.Directory]::Exists($protectedEmpty) -and [IO.File]::Exists($incompletePath) -and [IO.File]::Exists((Join-Path $toolRoot 'unowned/payload.bin')))
-        Add-StorageCheck 'tool diagnostics survive deletion with original identity hashes' (@($toolApplied.retiredRuns|Where-Object {$_.kind -eq 'tool' -and $_.identitySha256 -match '^[a-f0-9]{64}$'}).Count -eq 2)
+        Add-StorageCheck 'storage reports retire with owned assembly receipts and keep unknown payloads' (-not [IO.Directory]::Exists($storageRuns[0]) -and [IO.File]::Exists((Join-Path $storageRuns[1] 'AssemblyReceipts-unknown.json')))
+        Add-StorageCheck 'tool diagnostics survive deletion with original identity hashes' (@($toolApplied.retiredRuns|Where-Object {$_.kind -eq 'tool' -and $_.identitySha256 -match '^[a-f0-9]{64}$'}).Count -eq 3)
         $lateAudit=Join-Path $toolRoot 'late-file'
         Set-StorageQueryMutation (Join-Path $lateAudit 'new.txt') @{new='consumer'} 1
         try {
@@ -2140,9 +2153,9 @@ else {
             }
             foreach($fixture in @(
                 @{name='passed run';status='PASS';retention=1;release=1},
-                @{name='failed run';status='FAIL';retention=1;release=0},
-                @{name='runtime error';status='ERROR';retention=1;release=0},
-                @{name='blocked run';status='BLOCKED';retention=1;release=0},
+                @{name='failed run';status='FAIL';retention=1;release=1},
+                @{name='runtime error';status='ERROR';retention=1;release=1},
+                @{name='blocked run';status='BLOCKED';retention=1;release=1},
                 @{name='unrestored run';status='PASS';restored=$false;retention=0;release=0},
                 @{name='validation only';status='PASS';validateOnly=$true;retention=0;release=0},
                 @{name='retention disabled';status='PASS';budget=0;retention=0;release=1},
@@ -2546,6 +2559,27 @@ else {
         Add-StorageCheck 'native data release is idempotent after its evidence owner remains' ($again.status -ceq 'ALREADY_RELEASED' -and
             $again.actions.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $release.run 'SourceFreeze.json')) -and
             (Get-GtHash (Join-Path $release.run 'Result.json')) -ceq $release.resultHash)
+
+        foreach ($variant in @('untouched','edited','created','deleted')) {
+            $release=New-StorageReleaseOwner ('content-'+$variant)
+            $relative='UserContent/Campaigns/owned.json'
+            $staged=Join-Path $release.native.path $relative
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $staged))
+            [IO.File]::WriteAllText($staged,'staged campaign')
+            $source=Join-Path $release.run 'source-input.txt'
+            $inputs=if ($variant -eq 'created') { @() } else { @(@{source=$source;relative=$relative;sha256=(Get-GtHash $staged)}) }
+            Write-GtJson (Join-Path $release.runtime 'Native-UserDataInputs.json') @($inputs)
+            if ($variant -eq 'edited') { [IO.File]::WriteAllText($staged,'edited campaign') }
+            if ($variant -eq 'deleted') { [IO.File]::Delete($staged) }
+            $outcome=Clear-GtNativeUserData -RunDirectory $release.run
+            if ($variant -eq 'untouched') {
+                Add-StorageCheck 'native release discards unchanged staged user content' ($outcome.status -ceq 'RELEASED' -and
+                    -not (Test-Path -LiteralPath $release.native.path))
+            } else {
+                Add-StorageCheck ('native release retains '+$variant+' user content') ($outcome.status -ceq 'RETAINED' -and
+                    $outcome.actions[0].reason -ceq 'unexported-native-output' -and (Test-Path -LiteralPath $release.native.path))
+            }
+        }
 
         $keptNative=$true
         foreach($mode in @('reference','preserve','keep')) {

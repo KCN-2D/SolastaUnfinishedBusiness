@@ -8,7 +8,7 @@
     },
     {
       "path": "NativeHairSourceGroom.shader",
-      "sha256": "4aeca123ec8cb7e9e0d52d44082e4c5813518c980671ab97410c4299b9c6f14e"
+      "sha256": "49a05f401db2de5bd21da5c969781b63f471383660f729a3652c1e55575f706e"
     },
     {
       "path": "SourceGroom.cginc",
@@ -16,7 +16,7 @@
     },
     {
       "path": "SourceGroomProgram.cginc",
-      "sha256": "3d4b34101094ee754b5a5ecfe95b631c535abea3291492c01fb8d1a7a86152e7"
+      "sha256": "394295c38aa584a6e19691359ab0a2cc25c819713b7cf9e141c639390d66accb"
     }
   ],
   "materials": [
@@ -186,6 +186,11 @@
         },
         {
           "name": "_UBGroomWardrobeBeard",
+          "kind": "float",
+          "value": 0
+        },
+        {
+          "name": "_UBGroomFitStart",
           "kind": "float",
           "value": 0
         }

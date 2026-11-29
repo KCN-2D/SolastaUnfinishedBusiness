@@ -220,16 +220,30 @@ def prepare(args, source, output):
         raise ValueError('The character resource assembly differs from its catalog.')
     available = models.catalog_payloads(manifest)
     proofs = {row['file']: row for row in assembly['proofs']}
-    by_cab = {row['newCab']: name for name, row in proofs.items()}
+    by_cab = {row['newCab']: name for name, row in proofs.items() if row.get('newCab')}
+    dependencies = defaultdict(set)
+    for resource in manifest['resources']:
+        dependencies[resource['bundles'][0]['file']].update(row['file'] for row in resource['bundles'])
     surface, _ = models.source_owner()
 
     @lru_cache(maxsize=8)
     def load_installed_bundle(path, sha256):
         return resources.load_serialized_bundle(checked(dict(path=path, sha256=sha256)), in_memory=True)[1]
 
-    def resolve(file, pointer):
+    def resolve(file, pointer, bundle):
         if pointer['m_FileID']:
             cab = file.externals[pointer['m_FileID'] - 1].name
+            if cab not in by_cab:
+                for name in sorted(dependencies[bundle]):
+                    path = models.checked_catalog_path(source / 'Catalog', name)
+                    checked_file = load_installed_bundle(str(path), available[name])
+                    previous = by_cab.setdefault(checked_file.name, name)
+                    if previous != name:
+                        raise ValueError('The character catalog has conflicting serialized file owners.')
+                    if checked_file.name == cab:
+                        break
+            if cab not in by_cab:
+                raise ValueError(f'A character resource has no declared bundle for {cab}.')
             name = by_cab[cab]
             path = models.checked_catalog_path(source / 'Catalog', name)
             file = load_installed_bundle(str(path), available[name])
@@ -287,7 +301,7 @@ def prepare(args, source, output):
         layouts = {row['pathId']: row for row in chart['meshes'] if row['collar']} if chart else {}
         if chart and (not layouts or layouts.keys() - faces):
             raise ValueError('A skin chart requires an authored face mesh and its declared material source.')
-        face_palettes = resources.face_skin_bone_palettes(native, faces, resolve)
+        face_palettes = resources.face_skin_bone_palettes(native, faces, lambda file, pointer: resolve(file, pointer, name))
         for identifier in sorted(faces):
             row = rows[identifier]
             if row['firstVertex'] != 0:
@@ -497,7 +511,7 @@ def bind_mesh_bundle(name, job, compiled_reference, recipe_sha, output, identity
     receipt = resources.prepare_standalone_part(original, job['source']['sha256'], mesh_target,
                                                 replacements, export_mesh=models.export_current_mesh,
                                                 material_updates=material_updates, material_slot_updates=slot_updates)
-    models.write(receipt_path, dict(receipt, file=name, bindInputs=evidence))
+    models.write(receipt_path, dict(receipt, file=name, sourceObjects=len(native.objects), bindInputs=evidence))
     return receipt_path
 
 
@@ -615,6 +629,9 @@ def bind(args, source, output):
             mesh_finishing['headBodyFrameShading'] = job['headBodyFrameShading']
         proof.setdefault('appearanceFinishing', []).append(mesh_finishing)
         entry['sha256'] = receipt['target']['sha256']
+        source_objects = receipt['sourceObjects']
+        if proof.get('objects', source_objects) != source_objects:
+            raise ValueError(f'The source object count differs from its catalog proof: {name}')
         added_objects = len(receipt['objectsAdded'])
         if part_slots:
             groom = 'groomSlots' in job
@@ -629,7 +646,7 @@ def bind(args, source, output):
             entry['sha256'] = textures['sha256']
             added_objects += len(textures['objectsAdded'])
         proof.update(sha256=entry['sha256'], bytes=target.stat().st_size,
-                     objects=proof['objects'] + added_objects,
+                     objects=source_objects + added_objects,
                      allRetainedObjectFieldsExactAfterReferenceRebasing=False)
     manifest_path = output / manifest_key
     models.verify_character_mesh_authoring(manifest_path, manifest, assembly, source / 'Catalog', edited_bundles=plan.keys())

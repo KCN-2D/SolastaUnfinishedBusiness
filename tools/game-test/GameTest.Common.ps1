@@ -25,19 +25,23 @@ function Test-GtWithin([string] $Path, [string] $Parent) {
 }
 
 function Assert-GtPlainPath([string] $Path) {
-    $cursor = Get-GtPath $Path
+    $absolute = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($absolute)
+    $boundary = $root.TrimEnd('\', '/')
+    $cursor = $absolute.TrimEnd('\', '/')
     while ($cursor) {
         if ($script:GtValidatedDirectories.Contains($cursor)) { break }
+        $atRoot = $cursor.Equals($boundary, [StringComparison]::OrdinalIgnoreCase)
         try {
-            $attributes=[IO.File]::GetAttributes($cursor)
+            $attributes=[IO.File]::GetAttributes($(if ($atRoot) { $root } else { $cursor }))
             if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse points are not accepted: $cursor" }
             if ($attributes -band [IO.FileAttributes]::Directory) { [void]$script:GtValidatedDirectories.Add($cursor) }
         } catch {
             $cause=$_.Exception.InnerException
             if ($cause -isnot [IO.FileNotFoundException] -and $cause -isnot [IO.DirectoryNotFoundException]) { throw }
         }
-        $parent = Split-Path -Parent $cursor
-        if ($parent -eq $cursor) { break }; $cursor = $parent
+        if ($atRoot) { break }
+        $cursor = [IO.Path]::GetDirectoryName($cursor).TrimEnd('\', '/')
     }
 }
 
@@ -1021,7 +1025,8 @@ function Get-GtToolRun([string]$Path,$Result) {
         $caseId=if($storageReport){'@ToolStorage'}else{'@ToolContracts'}
         if($storageReport){
             foreach($entry in Get-ChildItem -LiteralPath $Path -Force){
-                if($entry.PSIsContainer -or $entry.Name -cnotmatch '^(Directory|Result|ResourceLifecycle|RetainedInputs|ReferencesBefore|ResourcePayloads-[01]|StorageInventory)\.json$|^(ResourceStorage|StorageInventory)\.log$'){
+                if($entry.PSIsContainer -or $entry.Name -cnotmatch
+                    '^(Directory|Result|ResourceLifecycle|RetainedInputs|ReferencesBefore|ResourcePayloads-[01]|AssemblyReceiptLifecycle|AssemblyReceipts-[01]|StorageInventory)\.json$|^(ResourceStorage|AssemblyReceiptStorage|StorageInventory)\.log$'){
                     throw 'Storage report contains unowned files.'
                 }
             }
@@ -1186,6 +1191,35 @@ function Get-GtStorageReferenceText {
     return $references.ToString()
 }
 
+function Test-GtNativeUserDataOutput($Companion) {
+    foreach ($name in @('Saves','LostSaves','Characters','ExportedCharacters')) {
+        $folder=Join-Path $Companion.path $name
+        if ([IO.Directory]::Exists($folder)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($folder,'*',[IO.SearchOption]::AllDirectories)) { return $true }
+        }
+    }
+
+    $content=Get-GtPath (Join-Path $Companion.path 'UserContent')
+    $receipt=Join-Path $Companion.evidence 'Native-UserDataInputs.json'
+    $inputs=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ([IO.File]::Exists($receipt)) {
+        foreach ($entry in @(Read-GtObject $receipt)) {
+            if ($entry.relative -notmatch '^UserContent[\\/]') { continue }
+            $target=Get-GtPath (Join-Path $Companion.path $entry.relative)
+            if (-not (Test-GtWithin $target $content) -or $entry.sha256 -notmatch '^[0-9a-f]{64}$' -or
+                $inputs.ContainsKey($target)) { throw 'Invalid user-content staging receipt.' }
+            $inputs.Add($target,$entry.sha256)
+        }
+    }
+    if ([IO.Directory]::Exists($content)) {
+        foreach ($file in [IO.Directory]::EnumerateFiles($content,'*',[IO.SearchOption]::AllDirectories)) {
+            if (-not $inputs.ContainsKey($file) -or (Get-GtHash $file) -ne $inputs[$file]) { return $true }
+            [void]$inputs.Remove($file)
+        }
+    }
+    return $inputs.Count -gt 0
+}
+
 function Clear-GtNativeUserData {
     [CmdletBinding()]
     param([Parameter(Mandatory=$true)][string]$RunDirectory,[string[]]$ReferencePath=@(),[string[]]$PreserveDirectory=@(),[switch]$Keep,[switch]$Preview)
@@ -1225,15 +1259,6 @@ function Clear-GtNativeUserData {
         }
         # Re-read the same case/scenario consumers used by general artifact cleanup.
         return (Get-GtStorageReferenceText).IndexOf($Companion.owner,[StringComparison]::OrdinalIgnoreCase) -ge 0
-    }
-    function Test-NativeReleaseOutput($Companion){
-        foreach($name in @('Saves','Characters')){
-            $folder=Join-Path $Companion.path $name
-            if([IO.Directory]::Exists($folder)){
-                foreach($file in [IO.Directory]::EnumerateFiles($folder,'*',[IO.SearchOption]::AllDirectories)){return $true}
-            }
-        }
-        return $false
     }
     try{
         $references=Read-GtStorageReferences $ReferencePath
@@ -1275,14 +1300,14 @@ function Clear-GtNativeUserData {
                 locationSha256=$companion.locationSha256;runtimeResult=$runtimePath;runtimeResultSha256=$runtimeIdentityHash}
             $actions.Add($action)
             if($Keep -or (Test-NativeReleaseReference $companion $PreserveDirectory)){$action.reason='explicit-native-data-reference';continue}
-            if(Test-NativeReleaseOutput $companion){$action.reason='unexported-native-output';continue}
+            if(Test-GtNativeUserDataOutput $companion){$action.reason='unexported-native-output';continue}
             # Process checks precede the final fresh reference, marker and output reads.
             Assert-NativeReleaseOwner
             if(Test-NativeReleaseReference $companion $PreserveDirectory){$action.reason='late-native-data-reference';continue}
             Assert-GtStorageReferences $references
             $confirmed=@(Get-GtNativeUserDataCompanions $run|Where-Object path -eq $companion.path)
             if($confirmed.Count -ne 1 -or $confirmed[0].locationSha256 -ne $companion.locationSha256){throw 'Native user-data ownership changed before deletion.'}
-            if(Test-NativeReleaseOutput $companion){$action.reason='late-unexported-native-output';continue}
+            if(Test-GtNativeUserDataOutput $companion){$action.reason='late-unexported-native-output';continue}
             Write-NativeReleaseEvent 'action-planned' $action
             if(-not $Preview){
                 Remove-Item -LiteralPath $companion.path -Recurse -Force

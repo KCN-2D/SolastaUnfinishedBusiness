@@ -6553,13 +6553,17 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
                 if tile<8:end=1.;taper=np.ones_like(v)
                 else:taper=np.clip((end-v)/settings['tipTaper'],0,1)
             else:taper=np.minimum(np.clip((v-start)/settings['rootTaper'],0,1),np.clip((end-v)/settings['tipTaper'],0,1))
-            half_width=float(random.uniform(*settings['halfWidthPixels']))*taper
+            strand_width=float(random.uniform(*settings['halfWidthPixels']))
+            half_width=strand_width*taper
             distance=x+.5-center
             # Separate achromatic pigment per strand. Its independent seed
             # preserves the authored alpha, normal and strand placement.
             intensity=float(pigment_random.uniform(.65,1.))
             pigment_phase=float(pigment_random.uniform(0,2*math.pi))
-            strand_pigment=np.clip(intensity+.025*np.sin(2*math.pi*v+pigment_phase),.6,1.)
+            across=np.clip(distance/strand_width,-1,1)
+            length_variation=.025*np.sin(2*math.pi*v+pigment_phase)
+            fiber_variation=.032*np.sin(2*math.pi*(3.5*v+.55*across)+pigment_phase)
+            strand_pigment=np.clip(intensity+length_variation+fiber_variation*(1-.5*np.abs(across)),.6,1.)
             closer=np.abs(distance)<nearest
             pigment[closer]=strand_pigment[closer]
             nearest=np.minimum(nearest,np.abs(distance))
@@ -6584,13 +6588,14 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
     return color,normals,rows,settings
 
 
-def generate_strand_atlas(output,settings=None,*,purpose='fine'):
+def generate_strand_atlas(output,settings=None,*,purpose='fine',color_only=False):
     """Build an owned fine or primary atlas through the same recipe writer."""
     color,normals,rows,settings=strand_atlas_arrays(settings,purpose=purpose)
     width,height=color.shape[1],color.shape[0]
     primary=purpose=='primary';prefix='Primary'if primary else'Fine'
     textures=[];material_properties={}
-    texture_inputs=[('_GroomColor',prefix+'GroomMask',color),('_GroomNormal',prefix+'GroomNormalRGB',normals)]
+    texture_inputs=[('_GroomColor',prefix+'GroomMask',color)]
+    if not color_only:texture_inputs.append(('_GroomNormal',prefix+'GroomNormalRGB',normals))
     if primary:texture_inputs.append(('_MainTex',prefix+'GroomMainGate',np.full((1,1,4),255,np.uint8)))
     for property,name,pixels in texture_inputs:
         # Primary arrays use shader/GPU bottom-left coordinates. PNG import
@@ -6619,6 +6624,7 @@ def main():
     parser.add_argument('--strand-atlas',action='store_true')
     parser.add_argument('--atlas-profile',type=Path)
     parser.add_argument('--atlas-purpose',choices=('fine','primary'),default='fine')
+    parser.add_argument('--atlas-color-only',action='store_true')
     parser.add_argument('--core-repair-from');parser.add_argument('--restore-core-geometry',action='store_true')
     parser.add_argument('--core-multiplicity-from');parser.add_argument('--multiplicity-proof')
     parser.add_argument('--soft-coverage-pilot',action='store_true')
@@ -6699,6 +6705,8 @@ def generate_owned(args,output,parser):
         if parser is None:raise ValueError(message)
         parser.error(message)
     if args.strand_atlas:
+        if args.atlas_color_only and args.atlas_purpose!='fine':
+            argument_error('--atlas-color-only requires a fine strand atlas.')
         if any((args.input,args.asset,args.lod is not None,args.core_repair_from,args.restore_core_geometry,
                 args.core_multiplicity_from,args.multiplicity_proof,args.soft_coverage_pilot,args.visible_shell_refinement,
                 args.native_hair_domain,args.domain_contract,args.curved_core,args.layered_atlas_cards,args.designs)):
@@ -6707,8 +6715,10 @@ def generate_owned(args,output,parser):
         output.mkdir(exist_ok=True)
         assert not any(output.iterdir()),'Use a fresh strand atlas directory.'
         settings=read(args.atlas_profile)['primaryAtlas'if args.atlas_purpose=='primary'else'strandAtlas']if args.atlas_profile else None
-        print(json.dumps(generate_strand_atlas(output,settings,purpose=args.atlas_purpose)));return
-    if args.atlas_profile or args.atlas_purpose!='fine':argument_error('An atlas profile/purpose belongs to --strand-atlas.')
+        print(json.dumps(generate_strand_atlas(output,settings,purpose=args.atlas_purpose,
+            color_only=args.atlas_color_only)));return
+    if args.atlas_profile or args.atlas_purpose!='fine' or args.atlas_color_only:
+        argument_error('Atlas options require --strand-atlas.')
     if not args.input:argument_error('Geometry generation requires --input.')
     if args.native_hair_domain:
         assert args.domain_contract,'Native material/default/GPU classifier authority is required.'

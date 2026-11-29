@@ -157,6 +157,24 @@ internal static class UpdateContext
         return BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
     }
 
+    internal static string CharacterModelDocumentSha(byte[] bytes)
+    {
+        using var hash = CustomModels.CreateAssetSha256();
+        return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "").ToLowerInvariant();
+    }
+
+    internal static JObject ReadCharacterModelDocument(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes, false);
+        using var text = new StreamReader(stream, Encoding.UTF8, true);
+        using var reader = new JsonTextReader(text)
+            { DateParseHandling = DateParseHandling.None, FloatParseHandling = FloatParseHandling.Double };
+        var data = JObject.Load(reader,
+            new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+        if (reader.Read()) throw new InvalidDataException("Unexpected data after a character model document.");
+        return data;
+    }
+
     private static void AssertContentLeaf(string name)
     {
         if (string.IsNullOrEmpty(name) || name != Path.GetFileName(name) ||
@@ -346,9 +364,10 @@ internal static class UpdateContext
 
     // Runs on the catalog worker. Verified content survives UMM updates beside
     // the mod directory, and one complete generation is exposed to rendering.
-    internal static string PrepareCharacterModelFiles(string directory, CancellationToken cancellation)
+    internal static (string Directory, JObject Catalog, string CatalogSha) PrepareCharacterModelFiles(
+        string directory, CancellationToken cancellation)
     {
-        if (!File.Exists(Path.Combine(directory, "CharacterModels.packs.json"))) return directory;
+        if (!File.Exists(Path.Combine(directory, "CharacterModels.packs.json"))) return (directory, null, null);
         CancellationTokenSource source;
         lock (CharacterModelDownloadGate)
         {
@@ -384,19 +403,22 @@ internal static class UpdateContext
         }
     }
 
-    private static string InstallCharacterModelFiles(string directory, CancellationToken cancellation)
+    private static (string Directory, JObject Catalog, string CatalogSha) InstallCharacterModelFiles(
+        string directory, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         const string catalogName = "CharacterModels.manifest.json";
         const string metadataName = "CharacterModels.packs.json";
         directory = Path.GetFullPath(directory);
         AssertContentPath(directory);
-        var metadataPath = Path.Combine(directory, metadataName);
-        var specification = JObject.Parse(File.ReadAllText(metadataPath));
-        var identity = ContentSha(metadataPath);
-        var catalog = JObject.Parse(File.ReadAllText(Path.Combine(directory, catalogName)));
+        var metadataBytes = File.ReadAllBytes(Path.Combine(directory, metadataName));
+        var specification = ReadCharacterModelDocument(metadataBytes);
+        var identity = CharacterModelDocumentSha(metadataBytes);
+        var catalogBytes = File.ReadAllBytes(Path.Combine(directory, catalogName));
+        var catalogSha = CharacterModelDocumentSha(catalogBytes);
+        var catalog = ReadCharacterModelDocument(catalogBytes);
         if ((int?)specification["schemaVersion"] != 1 || (int?)catalog["schemaVersion"] != 3 ||
-            ContentSha(Path.Combine(directory, catalogName)) != (string)specification["catalogSha256"])
+            catalogSha != (string)specification["catalogSha256"])
             throw new InvalidDataException("Character content metadata and catalog differ.");
         var files = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
         var declarations = ((JArray)catalog["bundles"]).OfType<JObject>()
@@ -457,17 +479,20 @@ internal static class UpdateContext
                    (string)state["kind"] == "SolastaUnfinishedBusiness.CharacterModels" &&
                    (string)state["distributionSha256"] == identity && (bool?)state["completed"] == true &&
                    File.Exists(Path.Combine(folder, catalogName)) &&
-                   ContentSha(Path.Combine(folder, catalogName)) == (string)specification["catalogSha256"] &&
-                   files.All(pair => File.Exists(Path.Combine(folder, pair.Key)) &&
-                       new FileInfo(Path.Combine(folder, pair.Key)).Length == (long)pair.Value["bytes"]);
+                   ContentSha(Path.Combine(folder, catalogName)) == catalogSha &&
+                   files.All(pair =>
+                   {
+                       var file = new FileInfo(Path.Combine(folder, pair.Key));
+                       return file.Exists && file.Length == (long)pair.Value["bytes"];
+                   });
         }
         cancellation.ThrowIfCancellationRequested();
-        if (Complete(installed)) return installed;
+        if (Complete(installed)) return (installed, catalog, catalogSha);
         if (!Directory.Exists(installed) && Directory.Exists(previous))
         {
             _ = OwnedCharacterContentEntries(previous);
             Directory.Move(previous, installed);
-            if (Complete(installed)) return installed;
+            if (Complete(installed)) return (installed, catalog, catalogSha);
         }
         Dictionary<string, string> installedHashes = null;
         if (Directory.Exists(installed))
@@ -491,8 +516,8 @@ internal static class UpdateContext
         WriteCharacterContentOwner(staging, owner);
         var legacyDownload = Path.Combine(staging, "Download.partial");
         if (File.Exists(legacyDownload)) File.Delete(legacyDownload);
-        File.Copy(Path.Combine(directory, catalogName), Path.Combine(staging, catalogName), true);
-        File.Copy(metadataPath, Path.Combine(staging, metadataName), true);
+        File.WriteAllBytes(Path.Combine(staging, catalogName), catalogBytes);
+        File.WriteAllBytes(Path.Combine(staging, metadataName), metadataBytes);
         bool Valid(string folder, string name) => File.Exists(Path.Combine(folder, name)) &&
             new FileInfo(Path.Combine(folder, name)).Length == (long)files[name]["bytes"] &&
             ContentSha(Path.Combine(folder, name)) == (string)files[name]["sha256"];
@@ -600,7 +625,7 @@ internal static class UpdateContext
             AssertContentPath(legacy);
             if (File.Exists(legacy)) File.Delete(legacy);
         }
-        return installed;
+        return (installed, catalog, catalogSha);
     }
 
     internal static void Load()

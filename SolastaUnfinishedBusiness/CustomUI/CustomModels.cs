@@ -4121,7 +4121,7 @@ public static class CustomModels
                 }
                 if (consumers == 0) throw new InvalidOperationException("A boundary cloth binding has no resolved native consumer.");
                 var info = (uint[])Get(child, "vertexInfoList");
-                var weights = (Array)Get(child, "vertexWeightList");
+                var weights = NativeWeightBuffer.Bind((Array)Get(child, "vertexWeightList"));
                 var result = new HashSet<int>();
                 foreach (var index in requested)
                 {
@@ -4134,7 +4134,7 @@ public static class CustomModels
                     var nativeOnly = true;
                     for (var offset = 0; offset < count; offset++)
                     {
-                        var parent = (int)Get(weights.GetValue(start + offset), "parentIndex");
+                        var parent = weights.Read(start + offset).Parent;
                         if (parent < 0 || parent >= virtualCount)
                             throw new InvalidOperationException("A boundary cloth vertex references an invalid virtual parent.");
                         if (used.Contains(parent)) nativeOnly = false;
@@ -6592,15 +6592,12 @@ public static class CustomModels
                     skin.OriginalWeights = (float[])skin.Weights.Clone();
                 }
                 CaptureDonorWeights();
-                if (_data.Count != 0)
-                {
-                    CompleteJobs();
-                    ValidatePreparedSharedBindings();
-                }
+                CompleteJobs();
+                if (_data.Count != 0) ValidatePreparedSharedBindings();
                 try
                 {
                     _started = true;
-                    CompleteJobs(); DisposeOwners();
+                    DisposeOwners();
                     ClearWeights();
                     foreach (var data in _data) Put(data.Deformer, "MeshData", data.Replacement);
                     foreach (var rest in _physicalClothRest) rest.Apply();

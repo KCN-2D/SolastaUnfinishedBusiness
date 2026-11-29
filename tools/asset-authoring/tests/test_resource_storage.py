@@ -123,19 +123,29 @@ class ResourceStorageTest(unittest.TestCase):
             standalone.write_bytes(b'bytes only in the retired catalog')
             retained = catalog / 'retained.bundle'
             retained.write_bytes(b'bytes pinned by an active replay receipt')
+            unplanned = catalog / 'unplanned.bundle'
+            unplanned.write_bytes(b'bytes protected by the transitive input closure')
             active = root / 'active.bundle'
             active.hardlink_to(shared)
             unrelated = catalog / 'unmanaged.bundle'
             unrelated.touch()
-            declared = {path.name: storage.sha(path) for path in (shared, standalone, retained)}
+            declared = {path.name: storage.sha(path) for path in (shared, standalone, retained, unplanned)}
             report = root / 'ResourceLifecycle.json'
+            plan = root / 'ResourcePayloads-0.json'
+            closure = root / 'RetainedInputs.json'
             evidence = root / 'Evidence'
             evidence.mkdir()
             external = root / 'External'
             external.mkdir()
             storage.write(root / 'StorageReferences.json', dict(schemaVersion=1, paths=[str(retained)]))
+            storage.write(closure, dict(schemaVersion=1, paths=[str(unplanned)]))
+            storage.write(plan, dict(schemaVersion=1, artifactRoot=str(root),
+                reference=dict(path=str(closure), sha256=storage.sha(closure)), files=[
+                    dict(path=str(path), sha256=declared[path.name], bytes=path.stat().st_size)
+                    for path in (shared, standalone, retained)]))
             storage.write(report, dict(status='references-closed-payloads-planned', adoptedManifestSha256='public',
-                explicitRetainedDirectories=[], retainedCatalogHashes=[], retiredCatalogs=[str(owner)]))
+                explicitRetainedDirectories=[], retainedCatalogHashes=[], retiredCatalogs=[str(owner)],
+                plans=[dict(root=str(root), plan=str(plan), files=3)]))
             with (patch.object(archive, 'ARTIFACTS', root), patch.object(archive, 'WORKSPACE', root),
                   patch.object(archive, 'BLOBS', root / 'LocalObjects'),
                   patch.object(archive, 'distribution_catalog', return_value=('public', {})),
@@ -146,6 +156,9 @@ class ResourceStorageTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'distinct retired snapshot'):
                     archive.offload_retired_catalogs(report, [owner], [owner], evidence, False)
                 storage.write(root / 'StorageReferences.json', dict(schemaVersion=1, paths=[str(catalog)]))
+                with self.assertRaisesRegex(ValueError, 'registered as a replay input'):
+                    archive.offload_retired_catalogs(report, [owner], [], evidence, False)
+                storage.write(root / 'StorageReferences.json', dict(schemaVersion=1, paths=[str(owner)]))
                 with self.assertRaisesRegex(ValueError, 'registered as a replay input'):
                     archive.offload_retired_catalogs(report, [owner], [], evidence, False)
                 storage.write(root / 'StorageReferences.json', dict(schemaVersion=1, paths=[str(retained)]))
@@ -162,10 +175,10 @@ class ResourceStorageTest(unittest.TestCase):
                 result = archive.offload_retired_catalogs(report, [owner], [], evidence, True)
                 self.assertEqual(result['removed'], 2)
                 self.assertEqual(result['status'], 'PASS_RETIRED_CATALOGS_OFFLOADED')
-                self.assertTrue(active.is_file() and unrelated.is_file() and retained.is_file())
+                self.assertTrue(all(path.is_file() for path in (active, unrelated, retained, unplanned)))
                 self.assertFalse(shared.exists() or standalone.exists())
                 self.assertEqual(archive.restore_catalog(owner), 2)
-                self.assertEqual({path.name: storage.sha(path) for path in (shared, standalone, retained)}, declared)
+                self.assertEqual({path.name: storage.sha(path) for path in (shared, standalone, retained, unplanned)}, declared)
 
     def test_packed_distribution_pins_both_manifest_owners(self):
         with self.owned_workspace() as (_, source, output):

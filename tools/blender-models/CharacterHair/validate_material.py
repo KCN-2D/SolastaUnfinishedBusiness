@@ -91,10 +91,29 @@ def validate_float_ownership(original_properties, properties, original_floats, f
         assert properties[name] in (2,3) and abs(floats[name]-value)<1e-6, "A declared float differs from its intended recipe value."
 
 
+def retired_groom_properties(baseline_shader, original_properties, properties, ownership):
+    compiler_bundle = ownership['bundle']
+    assert (ownership['status'] == 'PASS_SHADER_MATERIAL_AND_BRDF_CONTRACTS'
+            and reference(compiler_bundle['path']) == compiler_bundle), 'The prior compiler output changed.'
+    original_material, compiled_shader, _ = material(compiler_bundle['path'])
+    # Adoption changes the bundle and object ID while preserving the compiled program bytes.
+    adopted_reader, compiled_reader = baseline_shader.object_reader, compiled_shader.object_reader
+    assert (original_material is not None and ownership['shader'] == baseline_shader.m_ParsedForm.m_Name
+            and adopted_reader is not None and compiled_reader is not None
+            and adopted_reader.get_raw_data() == compiled_reader.get_raw_data()), (
+        'The compiler output does not identify the baseline shader.')
+    authored = ownership['candidateFloats']
+    saved = dict(original_material.m_SavedProperties.m_Floats)
+    return {name for name in original_properties.keys() - properties.keys()
+            if name.startswith('_UBGroom') and original_properties[name] in (2, 3)
+            and name in authored and name in saved and abs(saved[name] - authored[name]) < 1e-6}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument('--baseline-validation', type=Path)
     parser.add_argument("--recipe", type=Path, default=Path(__file__).with_name('materials.json'))
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
@@ -107,6 +126,7 @@ def main():
     assert report['inputSha256'] == reference(args.recipe)['sha256']
     assert report["bundleSha256"] == reference(bundle)["sha256"]
     original, original_shader, original_properties = material(args.baseline)
+    baseline = reference(args.baseline)
     current, shader, properties = material(bundle)
     assert len(recipe['materials'])==1, 'One material contract is required.'
     declared=recipe['materials'][0]
@@ -123,8 +143,12 @@ def main():
     if original is not None:
         assert colors(current)==colors(original), "Material color defaults changed."
         assert textures(current)==textures(original), "Material texture defaults or sampler ST changed."
-    validate_float_ownership(original_properties, properties,
-        dict(original.m_SavedProperties.m_Floats) if original is not None else floats, floats, authored_floats)
+    original_floats = dict(original.m_SavedProperties.m_Floats) if original is not None else floats
+    retired = set() if args.baseline_validation is None else retired_groom_properties(
+        original_shader, original_properties, properties, read(args.baseline_validation))
+    retained_properties = {name: kind for name, kind in original_properties.items() if name not in retired}
+    retained_floats = {name: value for name, value in original_floats.items() if name not in retired}
+    validate_float_ownership(retained_properties, properties, retained_floats, floats, authored_floats)
     assert report["materials"][0]["passes"] == ["FORWARD", "FORWARD", "ShadowCaster"]
     # The native shader renders both sides independently of its saved _CullMode.
     # Checking only property preservation admitted a scalp-coverage regression.
@@ -147,10 +171,11 @@ def main():
     assert len(material_assets)==1, 'The recipe material has no unique compiled asset address.'
     asset=material_assets[0]
     result = {"status": "PASS_SHADER_MATERIAL_AND_BRDF_CONTRACTS", "bundle": reference(bundle),
-              "baselineBundle": reference(args.baseline), "report": reference(args.report),
+              "baselineBundle": baseline, "report": reference(args.report),
               "recipe": reference(args.recipe),
               "materialAsset": asset, "shader": shader.m_ParsedForm.m_Name,
-              "nativePropertiesRetained": original_properties, "newProperties": {name: properties[name] for name in properties.keys()-original_properties.keys()},
+              "nativePropertiesRetained": retained_properties, "retiredAuthoredFloats": sorted(retired),
+              "newProperties": {name: properties[name] for name in properties.keys()-original_properties.keys()},
               "candidateFloats": {name: floats[name] for name in authored_floats},
               "passes": report["materials"][0]["passes"],
               "culling": culling, "compiledPasses": actual_passes, "baselineCompiledPasses": baseline_passes,

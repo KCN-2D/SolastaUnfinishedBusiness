@@ -230,9 +230,10 @@ internal static class BootContext
 
     internal static void StartCampaignJsonPreparation()
     {
-        if (StartupCampaignPool != null || Main.Enable == null || Main.IsApplicationQuitting) return;
+        if (Main.Enable == null || Main.IsApplicationQuitting) return;
 
         var pool = ServiceRepository.GetService<IUserCampaignPoolService>() as UserCampaignPoolManager;
+        if (StartupCampaignPool != null && !ReferenceEquals(StartupCampaignPool, pool)) return;
         if (DungeonMakerContext.StartCampaignJsonPreparation(pool)) StartupCampaignPool = pool;
     }
 

@@ -251,7 +251,7 @@ def archive_receipt(owner, manifest):
     return path, receipt
 
 
-def retired_catalog_snapshots(report, selected, preserve):
+def retired_catalog_snapshots(report, selected, preserve, *, verify_inputs):
     proof = read(checked_source_path(report))
     adopted, _ = distribution_catalog()
     if proof.get('status') != 'references-closed-payloads-planned' or proof.get('adoptedManifestSha256') != adopted:
@@ -265,6 +265,7 @@ def retired_catalog_snapshots(report, selected, preserve):
             retained.add(release['catalogSha256'])
     protected = {owner_path(value) for value in (*proof['explicitRetainedDirectories'], *preserve)}
     references = registered_archive_paths()
+    payloads = retirement_payloads(proof, verify_inputs=verify_inputs)
     snapshots = {}
     for value in selected:
         owner = owner_path(value)
@@ -277,7 +278,7 @@ def retired_catalog_snapshots(report, selected, preserve):
         receipt_path, receipt = archive_receipt(owner, manifest)
         files = {}
         directory = checked_catalog_path(owner / 'Catalog')
-        if directory in references:
+        if directory in references or references.intersection(directory.parents):
             raise ValueError(f'The selected bundle catalog is registered as a replay input: {directory}')
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -285,9 +286,11 @@ def retired_catalog_snapshots(report, selected, preserve):
                 if digest is None:
                     continue
                 leaf = Path(entry.path)
-                if leaf in references:
+                if leaf in references or leaf not in payloads:
                     continue
                 info = regular_bundle(leaf)
+                if payloads[leaf] != (digest, info.st_size):
+                    raise ValueError(f'A retired payload differs from its plan: {leaf}')
                 identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
                 files[entry.name] = leaf, digest, identity
         snapshots[owner] = manifest, receipt_path, receipt, files
@@ -311,7 +314,7 @@ def check_snapshot_file(path, identity):
 
 
 def offload_retired_catalogs(report, selected, preserve, evidence, apply, *, copy_only=False):
-    snapshots = retired_catalog_snapshots(report, selected, preserve)
+    snapshots = retired_catalog_snapshots(report, selected, preserve, verify_inputs=apply or copy_only)
     store = external_store()
     if store is None or not store.is_dir():
         raise ValueError('Configure the external catalog store before offloading snapshots.')
@@ -374,7 +377,7 @@ def offload_retired_catalogs(report, selected, preserve, evidence, apply, *, cop
 
     references = registered_archive_paths()
     adopted, _ = distribution_catalog()
-    if any(manifest == adopted or path.parent in references or path in references
+    if any(manifest == adopted or path in references or references.intersection(path.parents)
            for manifest, _, _, files in snapshots.values() for path, _, _ in files.values()):
         raise ValueError('The selected archive bundles gained a distribution or replay reference.')
     # A durable index is installed before the corresponding local filenames are removed.

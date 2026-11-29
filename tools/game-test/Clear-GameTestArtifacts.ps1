@@ -603,6 +603,7 @@ try {
                 $companions=@(Get-GtNativeUserDataCompanions $run.path)
                 $companionsByRun[$run.path]=$companions
                 if (@($companions | Where-Object { (Test-Preserved $_.path) -or (Test-Referenced $_.path) }).Count) { $retentionReasons[$run.path]='preserved-native-companion' }
+                elseif (@($companions | Where-Object { Test-GtNativeUserDataOutput $_ }).Count) { $retentionReasons[$run.path]='unexported-native-output' }
             } catch {
                 $retentionReasons[$run.path]='unrecognized-native-companion'
                 $actions.Add([pscustomobject]@{kind='retained';path=$run.path;bytes=0;applied=$false;reason=$_.Exception.Message})
@@ -755,7 +756,9 @@ try {
                     if ($Apply) {
                         Assert-RunDeletionReady $run
                         $confirmed=@(Get-GtNativeUserDataCompanions $run.path)
-                        if (@($confirmed | Where-Object path -eq $companion.path).Count -ne 1) { throw 'Native user-data ownership changed before deletion.' }
+                        $owned=@($confirmed | Where-Object path -eq $companion.path)
+                        if ($owned.Count -ne 1) { throw 'Native user-data ownership changed before deletion.' }
+                        if (Test-GtNativeUserDataOutput $owned[0]) { throw 'Native output appeared before deletion.' }
                         Assert-ReferencesCurrent
                         Remove-Item -LiteralPath $companion.path -Recurse -Force;$action.applied=$true;Save-CleanupReport $action
                     }

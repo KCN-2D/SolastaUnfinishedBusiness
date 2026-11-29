@@ -55,7 +55,8 @@ internal static class DungeonMakerContext
         try
         {
             var cache = CampaignFiles.GetValue(owner, _ => new CampaignFileCache());
-            cache.JsonPreparation ??= new CampaignJsonPreparation(StartupCampaignFiles().Select(source => source.Path));
+            cache.JsonPreparation ??= new CampaignJsonPreparation();
+            cache.JsonPreparation.AddSources(StartupCampaignFiles().Select(source => source.Path));
 
             return true;
         }
@@ -448,24 +449,28 @@ internal static class DungeonMakerContext
         private const long EarlyReadBudget = 64L * 1024 * 1024;
         private readonly Dictionary<string, TaskCompletionSource<CampaignJson>> _reads =
             new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _scheduled = new(StringComparer.OrdinalIgnoreCase);
+        private long _remaining = EarlyReadBudget;
         private volatile bool _stopped;
 
-        internal CampaignJsonPreparation(IEnumerable<string> paths)
+        internal void AddSources(IEnumerable<string> paths)
         {
-            var remaining = EarlyReadBudget;
-            foreach (var path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
+            var added = new List<(string Path, TaskCompletionSource<CampaignJson> Slot)>();
+            foreach (var path in paths)
             {
-                if (!TryGetCampaignFileStamp(path, out var stamp) || stamp.Length > remaining) continue;
-                remaining -= stamp.Length;
-                _reads.Add(path, new TaskCompletionSource<CampaignJson>(TaskCreationOptions.RunContinuationsAsynchronously));
+                if (_scheduled.Contains(path) || !TryGetCampaignFileStamp(path, out var stamp) || stamp.Length > _remaining) continue;
+                _remaining -= stamp.Length;
+                _scheduled.Add(path);
+                var slot = new TaskCompletionSource<CampaignJson>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _reads.Add(path, slot);
+                added.Add((path, slot));
             }
-            var reads = _reads.ToArray();
-            if (reads.Length == 0) return;
+            if (added.Count == 0) return;
 
             _ = Task.Run(() =>
             {
-                foreach (var read in reads)
-                    read.Value.SetResult(_stopped ? null : ReadStartupCampaignJson(read.Key));
+                foreach (var (path, slot) in added)
+                    slot.SetResult(_stopped ? null : ReadStartupCampaignJson(path));
             });
         }
 

@@ -559,6 +559,35 @@ class CharacterResourceContracts(unittest.TestCase):
         import character_resources
         return character_resources
 
+    def test_compiled_groom_can_retire_only_a_private_float_owned_by_its_exact_baseline(self):
+        path = _PATH.parents[1] / 'blender-models/CharacterHair/validate_material.py'
+        spec = importlib.util.spec_from_file_location('validate_groom_material', path)
+        assert spec is not None and spec.loader is not None
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        compiler_bundle = {'path': 'compiled.materials.bundle', 'sha256': 'a' * 64}
+        shader_name = 'KCN/SourceGroom/NativeHair'
+        shader = SimpleNamespace(m_ParsedForm=SimpleNamespace(m_Name=shader_name),
+                                 object_reader=SimpleNamespace(get_raw_data=lambda: b'shader'))
+        adopted = copy.deepcopy(shader)
+        old_properties = {'_UBGroomBeardLift': 2, '_Cutoff': 2}
+        saved = {'_UBGroomBeardLift': 1., '_Cutoff': .5}
+        original = SimpleNamespace(m_SavedProperties=SimpleNamespace(m_Floats=saved.items()))
+        current = {'_UBGroomFitStart': 2}
+        authority = {'status': 'PASS_SHADER_MATERIAL_AND_BRDF_CONTRACTS', 'bundle': compiler_bundle,
+                     'shader': shader_name, 'candidateFloats': saved}
+        with mock.patch.object(validator, 'reference', return_value=compiler_bundle), \
+             mock.patch.object(validator, 'material', return_value=(original, shader, old_properties)):
+            retired = validator.retired_groom_properties(adopted, old_properties, current, authority)
+            self.assertEqual(retired, {'_UBGroomBeardLift'})
+            retained = {name: kind for name, kind in old_properties.items() if name not in retired}
+            with self.assertRaisesRegex(AssertionError, 'native shader property'):
+                validator.validate_float_ownership(retained, current, {'_Cutoff': .5},
+                                                   {'_UBGroomFitStart': 0.}, {'_UBGroomFitStart': 0.})
+            adopted.object_reader.get_raw_data = lambda: b'different shader'
+            with self.assertRaisesRegex(AssertionError, 'baseline shader'):
+                validator.retired_groom_properties(adopted, old_properties, current, authority)
+
     def test_groom_lod_coverage_includes_untextured_lower_lod_consumers(self):
         api=self.resource_module()
         pointer=lambda key:dict(m_FileID=0,m_PathID=key)
@@ -665,6 +694,14 @@ class CharacterResourceContracts(unittest.TestCase):
             self.assertEqual(set(saved.objects),{1,10,11,12,20,30,31,32})
             self.assertTrue(receipt['assetRootPreloadsExact']);self.assertEqual(receipt['assetRoots'],3)
             self.assertEqual(source.read_bytes(),original)
+            destination=output/receipt['file']
+            original_bundle=destination.read_bytes()
+            original_file=destination.stat().st_ino
+            repeated=api.ResourceClosure({'source':dict(source=str(source),sha256=api.digest(source))},rebase_archive=rebase)
+            with mock.patch.object(api,'load_serialized_bundle',side_effect=load):
+                repeated.collect([('source',key)for key in(10,20,30)])
+                self.assertEqual(repeated.pack('source',output,{'source':dict(file='owned.bundle',cab='packed')}),receipt)
+            self.assertEqual(destination.stat().st_ino,original_file)
             def broken_rebase(environment,name,cab):
                 rebase(environment,name,cab);file=next(iter(environment.file.files.values()))
                 metadata=file.objects[1].read_typetree();metadata['m_Container'][0][1]['preloadSize']=0
@@ -673,7 +710,9 @@ class CharacterResourceContracts(unittest.TestCase):
             with mock.patch.object(api,'load_serialized_bundle',side_effect=load):
                 broken.collect([('source',key)for key in(10,20,30)])
                 with self.assertRaisesRegex(ValueError,'own root closure'):
-                    broken.pack('source',output,{'source':dict(file='broken.bundle',cab='packed')})
+                    broken.pack('source',output,{'source':dict(file='owned.bundle',cab='packed')})
+            self.assertEqual(destination.read_bytes(),original_bundle)
+            self.assertEqual(list(output.iterdir()),[destination])
             self.assertEqual(source.read_bytes(),original)
 
     def test_existing_preloads_are_rebuilt_for_duplicate_addresses_main_assets_and_cross_file_ids(self):
@@ -1266,6 +1305,30 @@ class CharacterResourcePackContracts(unittest.TestCase):
         manifest.write_text(json.dumps(dict(schemaVersion=3,bundles=rows,meshes=[],materials=[],textureRemaps=[])),encoding='utf8')
         return manifest,root/'Packs'
 
+    def test_release_matches_the_installed_catalog_by_content(self):
+        from release_resources import verify_native_catalog
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, _ = self.fixture(root)
+            installed = root / 'Installed' / manifest.name
+            installed.parent.mkdir()
+            installed.write_bytes(manifest.read_bytes())
+            runtime = root / 'Runtime'
+            runtime.mkdir()
+            receipt = root / 'Result.json'
+            receipt.write_text(json.dumps(dict(status='PASS', nativeVerificationStatus='PASS', restored=True,
+                                               runtimeResult=str(runtime / receipt.name))), encoding='utf8')
+            selected = runtime / 'SelectedResourceCatalog.json'
+            selected.write_text(json.dumps(dict(completed=True, optionRestored=True,
+                                               catalog=dict(path=str(installed), sha256=publisher.sha(installed)))),
+                                encoding='utf8')
+
+            verify_native_catalog(receipt, manifest)
+            manifest.write_bytes(b'Changed manifest')
+            with self.assertRaisesRegex(ValueError, 'exact model catalog'):
+                verify_native_catalog(receipt, manifest)
+
     def test_resource_packs_bound_the_archive_size_and_preserve_each_declared_payload(self):
         import zipfile
         with tempfile.TemporaryDirectory()as temporary:
@@ -1288,6 +1351,43 @@ class CharacterResourcePackContracts(unittest.TestCase):
                 (output/result['packs'][0]['file']).write_bytes(b'Corrupted fixture')
                 with self.assertRaisesRegex(ValueError,'pack changed'):
                     publisher.create_resource_packs(manifest,output,'2026.11.07.1',1024)
+
+    def test_local_archive_reuse_keeps_the_new_release_independent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            previous_manifest, cache = self.fixture(root)
+            current = root / 'Current'
+            current.mkdir()
+            manifest, output = self.fixture(current)
+            with mock.patch.object(publisher, 'ROOT', root):
+                previous = publisher.create_resource_packs(previous_manifest, cache, '2026.11.07.1', 1024)
+                probe = root / 'ArchiveLink.zip'
+                try:
+                    probe.hardlink_to(cache / previous['packs'][0]['file'])
+                except OSError:
+                    can_link = False
+                else:
+                    probe.unlink()
+                    can_link = True
+                catalog = publisher.read(manifest)
+                changed = catalog['bundles'][-1]
+                updated = manifest.parent / changed['file']
+                updated.write_bytes(bytes([17]) * 400)
+                changed['sha256'] = publisher.sha(updated)
+                publisher.write(manifest, catalog)
+                result = publisher.create_resource_packs(manifest, output, '2026.11.07.2', 1024,
+                                                         local_pack_cache=cache)
+                self.assertFalse(any('sourceVersion' in pack for pack in result['packs']))
+                for pack in result['packs']:
+                    old = next(prior for prior in previous['packs'] if prior['files'] == pack['files'])
+                    unchanged = changed['file'] not in pack['files']
+                    shared = (output / pack['file']).samefile(cache / old['file'])
+                    self.assertEqual(shared, unchanged and can_link)
+                    self.assertEqual(pack['sha256'] == old['sha256'], unchanged)
+                updated.write_bytes(bytes([18]) * 400)
+                with self.assertRaisesRegex(ValueError, 'resource changed'):
+                    publisher.create_resource_packs(manifest, root / 'Fresh', '2026.11.07.3', 1024,
+                                                     local_pack_cache=output)
 
     def test_resource_release_reuses_complete_archives_and_uploads_changed_files_separately(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -881,6 +881,8 @@ public static class PortraitsContext
         {
             // A newer request owns the transferred callbacks before native work begins.
             // Started requests retain the native abort and resource cleanup path.
+            while (request.IsCurrent() && RacesContext.HasPendingAppearanceEdit(request.Character))
+                yield return null;
             if (!request.IsCurrent()) yield break;
             while (true)
             {

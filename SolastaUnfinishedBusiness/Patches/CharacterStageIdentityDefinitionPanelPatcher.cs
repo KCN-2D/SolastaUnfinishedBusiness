@@ -37,6 +37,22 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
     }
 
     [HarmonyPatch(typeof(CharacterStageIdentityDefinitionPanel),
+        nameof(CharacterStageIdentityDefinitionPanel.OnCustomizationChanged))]
+    [UsedImplicitly]
+    public static class OnCustomizationChanged_Patch
+    {
+        [UsedImplicitly]
+        public static void Prefix(CharacterStageIdentityDefinitionPanel __instance,
+            MorphotypeElementDefinition.ElementCategory __0)
+        {
+            if (__0 is MorphotypeElementDefinition.ElementCategory.FaceShape or
+                MorphotypeElementDefinition.ElementCategory.HairShape or
+                MorphotypeElementDefinition.ElementCategory.BeardShape)
+                RacesContext.NoteAppearanceEdit(__instance.currentHero);
+        }
+    }
+
+    [HarmonyPatch(typeof(CharacterStageIdentityDefinitionPanel),
         nameof(CharacterStageIdentityDefinitionPanel.OnCustomizationAdditionalValueChanged))]
     [UsedImplicitly]
     public static class OnCustomizationAdditionalValueChanged_Patch

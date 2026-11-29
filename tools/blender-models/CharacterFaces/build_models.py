@@ -2626,7 +2626,8 @@ def validate_compiled_groom_atlas(operation):
         raise ValueError('A groom atlas lost its sampler or reference ownership.')
     with tempfile.TemporaryDirectory(prefix='groom-atlas-',dir=Path(operation['target']['path']).parent)as directory:
         replay=resources.replace_compiled_textures(operation['source']['path'],operation['source']['sha256'],
-            Path(directory)/'saved.bundle',operation['compiledSource']['path'],operation['compiledSource']['sha256'])
+            Path(directory)/'saved.bundle',operation['compiledSource']['path'],operation['compiledSource']['sha256'],
+            preserve_uncompiled=operation.get('preserveUncompiledTextures',False))
         if replay['sha256']!=operation['sha256']or replay['textures']!=operation['textures']:
             raise ValueError('A groom atlas encoded mip transaction cannot be reproduced.')
 
@@ -3141,6 +3142,26 @@ def validate_prepared_resource(row,assembly,verified):
                          (operation.get('identity',{}).get('clothContinuityOnly') is not True or operation.get('file')!=row['file']))):
                     raise ValueError('A groom vertex field lost its preceding resource ownership.')
                 validate_groom_vertex_frames(operation)
+                expected=operation['sha256']
+            elif kind in ('groom-beard-head-skin', 'groom-hair-central-skin'):
+                import tempfile
+                import character_resources as resources
+                beard = kind == 'groom-beard-head-skin'
+                option = 'beardSkinOnly' if beard else 'hairSkinOnly'
+                anchors = 'headSkinAnchors' if beard else 'centralSkinAnchors'
+                for reference in operation['authority']['inputs']:pinned(reference)
+                before=pinned(operation['source'])
+                after=pinned(operation['target'])
+                if (operation['source']['sha256']!=expected or operation['target']['sha256']!=operation['sha256']
+                        or operation['file']!=row['file'] or operation['identity'].get(option) is not True):
+                    raise ValueError('A groom skin correction lost its preceding resource owner.')
+                with tempfile.TemporaryDirectory(prefix='groom-skin-',dir=after.parent)as directory:
+                    replay=resources.refine_groom_resource_frames(dict(source=str(before),
+                        target=str(Path(directory)/after.name),receipt=str(Path(directory)/'Replay.json'),
+                        sha256=expected,codeSha256=sha(resources.__file__),**{option:True}))
+                    if (replay['sha256']!=operation['sha256'] or replay['meshes']!=operation['meshes'] or
+                            {str(key):value for key,value in replay[anchors].items()}!=operation[anchors]):
+                        raise ValueError('The groom skin correction cannot be reproduced.')
                 expected=operation['sha256']
             elif kind in ('source-joint-skin-fields','source-skin-field-codec'):
                 import character_resources as resources
@@ -5243,7 +5264,25 @@ def reusable_resource_packs(index, previous_digest, previous_catalog, files, ver
     return reusable
 
 
-def create_resource_packs(manifest_path,output_directory,release_version,maximum_bytes=256*1024*1024,*,configuration=None,previous_manifest=None,previous_packs=None,mesh_authoring=None,consume_pack=None,retired_render_materials=()) -> dict[str, Any]:
+def local_resource_packs(directory, files, version, maximum_bytes, configuration):
+    directory = checked_catalog_path(directory)
+    contract = configuration['files']
+    owner = read(checked_catalog_path(directory, contract['packageInputs']))
+    index = read(checked_catalog_path(directory, contract['packs']))
+    source = checked_source_path(owner['source'])
+    if (owner.get('kind') != 'CharacterResourcePacks' or owner.get('schemaVersion') != 1 or
+            owner['version'] != index['version'] or owner['sourceSha256'] != sha(source)):
+        raise ValueError('The local archive cache differs from its recorded inputs.')
+    local_names = {pack['file'] for pack in index['packs'] if 'sourceVersion' not in pack}
+    candidates = reusable_resource_packs(index, owner['sourceSha256'], catalog_payloads(read(source)),
+                                         files, version, maximum_bytes, configuration)
+    return {tuple(pack['files']): (checked_catalog_path(directory, pack['file']), pack)
+            for pack in candidates if pack['file'] in local_names}
+
+
+def create_resource_packs(manifest_path, output_directory, release_version, maximum_bytes=256*1024*1024, *,
+                          configuration=None, previous_manifest=None, previous_packs=None, mesh_authoring=None,
+                          consume_pack=None, retired_render_materials=(), local_pack_cache=None) -> dict[str, Any]:
     """Stream independent generated resources into bounded release archives."""
     import zipfile
     from character_resources import render_material_files
@@ -5361,34 +5400,60 @@ def create_resource_packs(manifest_path,output_directory,release_version,maximum
             return prior
     elif any(output.iterdir()):raise ValueError('Resource packs need an empty or matching owned directory.')
     else:write(marker,owner)
+    local = {} if local_pack_cache is None else local_resource_packs(
+        local_pack_cache, files, release_version, maximum_bytes, configuration)
     # Seekable ZIP_STORED output uses a 30-byte local header, a 20-byte
     # ZIP64 local extra, a 46-byte central header and both UTF-8 filenames.
     # Every group also owns the 22-byte end-of-central-directory record.
     packs=list(reused)
     for name,group in groups.items():
-        path=checked_catalog_path(output,name);temporary=output/(name+'.writing')
+        path = checked_catalog_path(output, name)
+        temporary = checked_catalog_path(output, name + '.writing')
+        members = tuple(row['file'] for row in group)
+        cached = local.get(members)
+        linked = False
         try:
-            with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_STORED,allowZip64=True)as archive:
+            temporary.unlink(missing_ok=True)
+            if cached and cached[0].is_file():
+                old_path, old_pack = cached
+                if old_path.stat().st_size != old_pack['bytes'] or sha(old_path) != old_pack['sha256']:
+                    raise ValueError('A cached resource archive changed: ' + old_path.name)
+                try:
+                    temporary.hardlink_to(old_path)
+                    linked = True
+                except OSError:
+                    pass
+            if linked:
                 for row in group:
-                    info=zipfile.ZipInfo(row['file'],(2020,1,1,0,0,0));info.create_system=0
-                    hasher=hashlib.sha256()
-                    with (manifest_path.parent/row['file']).open('rb')as source,archive.open(info,'w',force_zip64=True)as destination:
-                        while block:=source.read(1024*1024):hasher.update(block);destination.write(block)
-                    if hasher.hexdigest()!=row['sha256']:raise ValueError('A resource changed during packaging: '+row['file'])
+                    if sha(manifest_path.parent / row['file']) != row['sha256']:
+                        raise ValueError('A resource changed during packaging: ' + row['file'])
+            else:
+                with zipfile.ZipFile(temporary,'w',compression=zipfile.ZIP_STORED,allowZip64=True)as archive:
+                    for row in group:
+                        info=zipfile.ZipInfo(row['file'],(2020,1,1,0,0,0));info.create_system=0
+                        hasher=hashlib.sha256()
+                        with (manifest_path.parent/row['file']).open('rb')as source,archive.open(info,'w',force_zip64=True)as destination:
+                            while block:=source.read(1024*1024):hasher.update(block);destination.write(block)
+                        if hasher.hexdigest()!=row['sha256']:raise ValueError('A resource changed during packaging: '+row['file'])
             with zipfile.ZipFile(temporary)as archive:
+                if tuple(archive.namelist()) != members:
+                    raise ValueError('A resource archive lists unexpected members.')
                 for row in group:
                     with archive.open(row['file'])as source:
                         verified=hashlib.sha256()
                         while block:=source.read(1024*1024):verified.update(block)
                         if verified.hexdigest()!=row['sha256']:raise ValueError('A saved resource pack differs.')
             if temporary.stat().st_size>maximum_bytes:raise ValueError('The saved resource archive exceeds its size limit.')
+            archive_hash = sha(temporary)
+            if linked and archive_hash != cached[1]['sha256']:
+                raise ValueError('The local archive changed after linking.')
             temporary.replace(path)
-            pack=dict(file=name,sha256=sha(path),bytes=path.stat().st_size,files=[row['file']for row in group])
+            pack=dict(file=name,sha256=archive_hash,bytes=path.stat().st_size,files=list(members))
             deliver(pack,path)
             packs.append(pack)
         finally:
             if temporary.exists():temporary.unlink()
-        print('Packaged character resources:',name,flush=True)
+        print('Reused local resource archive:' if linked else 'Packaged character resources:',name,flush=True)
     if sha(manifest_path)!=owner['sourceSha256']:raise ValueError('The resource catalog changed during packaging.')
     result=dict(schemaVersion=1,version=release_version,catalogSha256=owner['sourceSha256'],
         baseUrl=base_url,files=files,packs=packs)
@@ -5402,11 +5467,12 @@ def package_resources():
     parser.add_argument('--output',type=Path,required=True);parser.add_argument('--release-version',required=True)
     parser.add_argument('--previous-manifest',type=Path)
     parser.add_argument('--previous-packs',type=Path)
+    parser.add_argument('--local-pack-cache',type=Path)
     parser.add_argument('--mesh-authoring',type=Path)
     parser.add_argument('--retire-render-material',action='append',default=[])
     args=parser.parse_args();result=create_resource_packs(args.manifest,args.output,args.release_version,
         previous_manifest=args.previous_manifest,previous_packs=args.previous_packs,mesh_authoring=args.mesh_authoring,
-        retired_render_materials=args.retire_render_material)
+        retired_render_materials=args.retire_render_material,local_pack_cache=args.local_pack_cache)
     print(json.dumps(dict(status='PASS_RESOURCE_PACKS',packs=len(result['packs']),bytes=sum(row['bytes']for row in result['packs']))))
 
 
@@ -10944,6 +11010,10 @@ def prepare_groom_frame_resources():
     parser.add_argument('--equipment-profile', type=Path, help='Apply the equipment fits from a groom design.')
     parser.add_argument('--files',nargs='*',default=[])
     parser.add_argument('--shader-only',action='store_true')
+    parser.add_argument('--shared-atlas-only',action='store_true',help='Update the shared atlas textures declared in the build report.')
+    skin_group = parser.add_mutually_exclusive_group()
+    skin_group.add_argument('--beard-skin-only',action='store_true',help='Bind torso-weighted beard roots and tips to the head.')
+    skin_group.add_argument('--hair-skin-only',action='store_true',help='Bind hair influenced by the arms to the central skeleton.')
     parser.add_argument('--preset-only',action='store_true')
     parser.add_argument('--cloth-continuity-only',action='store_true')
     parser.add_argument('--preserve-cloth-attachments',action='store_true')
@@ -10953,6 +11023,13 @@ def prepare_groom_frame_resources():
     args=parser.parse_args()
     if bool(args.shader_report)!=bool(args.shader_validation):raise ValueError('A new groom shader requires both its build report and validation.')
     if args.shader_only and args.shader_report is None:raise ValueError('A shader-only update requires a new shader report and validation.')
+    if args.shared_atlas_only and (args.texture_report is None or args.shader_report or args.files or
+                                  args.before_preset or args.equipment_profile):
+        parser.error('Use --shared-atlas-only with the compiled atlas report and its existing groom catalog.')
+    skin_option = 'beardSkinOnly' if args.beard_skin_only else 'hairSkinOnly' if args.hair_skin_only else None
+    if skin_option and (args.shader_report or args.texture_report or args.preset_only or args.before_preset or
+                        args.cloth_continuity_only or args.equipment_profile):
+        parser.error('Use the skin-only option with an existing groom catalog and optional file selection.')
     if bool(args.before_preset)!=bool(args.after_preset):raise ValueError('Groom preset migration requires both compiled presets.')
     if args.preset_only and (not args.before_preset or args.shader_report or args.texture_report):
         parser.error('Use --preset-only with compiled presets and the existing shader and textures.')
@@ -10972,6 +11049,10 @@ def prepare_groom_frame_resources():
         raise ValueError('The source groom catalog differs from the assembly receipt.')
     prior_frames=assembly.get('groomVertexFrames',{})
     selected={r['bundles'][0]['file']for r in manifest['resources']if any(p.get('set')=='Groom'for p in r.get('parameters',[]))}
+    if skin_option:
+        source_kind = 'beardshape' if args.beard_skin_only else 'hairshape'
+        selected={r['bundles'][0]['file'] for r in manifest['resources']
+                  if source_kind in r['source'].casefold() and any(p.get('set')=='Groom' for p in r.get('parameters',[]))}
     all_grooms=set(selected)
     if args.files:
         if not set(args.files)<=selected:raise ValueError('An unknown groom resource was selected.')
@@ -10982,6 +11063,8 @@ def prepare_groom_frame_resources():
     if args.shader_only:
         if args.files or args.texture_report is not None:raise ValueError('A shader-only update cannot also change groom meshes or textures.')
         selected=set()
+    if args.shared_atlas_only:
+        selected=set()
     profile_design = None
     profiles = {}
     if args.equipment_profile:
@@ -10989,7 +11072,7 @@ def prepare_groom_frame_resources():
         profiles = groom_equipment_profiles(manifest, read(args.equipment_profile))
         selected = set()
     prior_files=set(prior_frames.get('files',[]))
-    if not args.cloth_continuity_only and selected & prior_files:
+    if not (args.cloth_continuity_only or skin_option) and selected & prior_files:
         raise ValueError('Regenerating the same groom requires its original frame catalog.')
     shader=None;shader_path=None;shader_reuse=None
     if args.shader_report is not None:
@@ -11000,9 +11083,17 @@ def prepare_groom_frame_resources():
         validation=read(args.shader_validation)
         if validation.get('status')!='PASS_SHADER_MATERIAL_AND_BRDF_CONTRACTS'or validation['bundle']['sha256']!=shader['bundleSha256']:
             raise ValueError('The compiled groom shader has no matching material and BRDF validation.')
+        baseline=validation['baselineBundle']
+        shader_name=Path(baseline['path']).name
+        if not any(row['file']==shader_name and row['sha256']==baseline['sha256']for row in manifest['bundles']):
+            raise ValueError('The validated baseline shader is absent from the selected groom catalog.')
     else:
-        name=assembly['groomShading']['shader']['file'];bundle=next(row for row in manifest['bundles']if row['file']==name)
-        shader_reuse=resources.verify_groom_shader_reuse(dict(path=str((source/'Catalog'/name).resolve()),sha256=bundle['sha256']),
+        shader_name=assembly.get('groomShading',{}).get('shader',{}).get('file')
+        if not shader_name:
+            shader_name=read(ROOT/'tools/blender-models/CharacterHair/materials.json')['bundleName']
+        bundle=next((row for row in manifest['bundles']if row['file']==shader_name),None)
+        if bundle is None:raise ValueError('The selected groom catalog has no shared shader bundle.')
+        shader_reuse=resources.verify_groom_shader_reuse(dict(path=str((source/'Catalog'/shader_name).resolve()),sha256=bundle['sha256']),
             [dict(path=str((source/'Catalog'/row['file']).resolve()),sha256=row['sha256'])for row in manifest['bundles']if row['file']in selected])
     output.mkdir(parents=True,exist_ok=True)
     producers=[Path(__file__),Path(resources.__file__),Path(resources.__file__).with_name('mesh_recipe_codec.py')]
@@ -11051,6 +11142,10 @@ def prepare_groom_frame_resources():
         marker['preserveClothAttachments']=True
     if args.preset_only:
         marker['presetFiles'] = sorted(preset_files)
+    if args.shared_atlas_only:
+        marker['sharedAtlasOnly'] = True
+    if skin_option:
+        marker[skin_option] = True
     output.mkdir(parents=True,exist_ok=True);catalog=output/'Catalog';catalog.mkdir(exist_ok=True)
     ownership=output/'WorkingDirectory.json'
     if ownership.exists():
@@ -11065,6 +11160,10 @@ def prepare_groom_frame_resources():
         if row['file']in selected:
             job=dict(source=str(original),target=str(target),sha256=row['sha256'],codeSha256=sha(resources.__file__),
                      receipt=str(output/'Receipts'/(row['file']+'.json')),gpuBridge=True)
+            if skin_option:
+                job.update(gpuBridge=False,**{skin_option:True})
+                jobs.append(job)
+                continue
             if args.cloth_continuity_only:
                 job.update(gpuBridge=False,clothContinuityOnly=True)
                 if args.preserve_cloth_attachments:
@@ -11100,14 +11199,18 @@ def prepare_groom_frame_resources():
                 continue
             row=proofs[result['file']]
             if row['sha256']!=result['sha256']:
-                kind='groom-cloth-continuity' if args.cloth_continuity_only else 'groom-vertex-normal-frame'
+                if args.beard_skin_only:
+                    kind='groom-beard-head-skin'
+                elif args.hair_skin_only:
+                    kind='groom-hair-central-skin'
+                else:
+                    kind='groom-cloth-continuity' if args.cloth_continuity_only else 'groom-vertex-normal-frame'
                 row.update(sha256=result['sha256'],bytes=result['bytes'],allRetainedObjectFieldsExactAfterReferenceRebasing=False)
                 row.setdefault('appearanceFinishing',[]).append(dict(kind=kind,beforeSha256=result['identity']['sourceSha256'],authority=dict(inputs=pins),**result))
             completed.append(result);print('Groom resources:',len(completed),'/',len(jobs),result['file'],flush=True)
     if failures:
         write(output/'GroomFailures.json',dict(owner=marker,failures=failures))
         raise ValueError('Groom validation failed for '+str(len(failures))+' resources; see GroomFailures.json.')
-    shader_name=assembly['groomShading']['shader']['file']
     shader_proof=save_compiled_groom_shader(source,catalog,proofs,shader_name,shader_path,shader,args.shader_validation,pins)if shader is not None else None
     for name, (resource, profile) in profiles.items():
         proof = proofs[name]
@@ -11126,13 +11229,27 @@ def prepare_groom_frame_resources():
     texture_receipt=None
     if texture is not None:
         texture_path=Path(texture['bundlePath']);name=texture_path.name
-        texture_output=output/'TextureSources'/name;texture_output.parent.mkdir(exist_ok=True)
-        texture_receipt=resources.replace_compiled_textures(source/'Catalog'/name,proofs[name]['sha256'],
-            texture_output,texture_path,texture['bundleSha256'])
+        texture_output=(catalog if args.shared_atlas_only else output/'TextureSources')/name
+        texture_output.parent.mkdir(exist_ok=True)
+        proof=proofs[name]
+        texture_receipt=resources.replace_compiled_textures(source/'Catalog'/name,proof['sha256'],
+            texture_output,texture_path,texture['bundleSha256'],preserve_uncompiled=args.shared_atlas_only)
         expected={row['name']:row['rawSha256']for row in texture['textures']}
         if {row['name']:row['encodedSha256']for row in texture_receipt['textures']}!=expected:
             raise ValueError('The groom atlas differs from its compiled mip validation.')
-        texture_receipt['dedicatedFineMaterials']=True
+        if args.shared_atlas_only:
+            texture_receipt['preserveUncompiledTextures']=True
+            consumers={resource['bundles'][0]['file'] for resource in manifest['resources']
+                       if any(bundle['file']==name for bundle in resource['bundles'])}
+            consumer_pins=[dict(path=str((source/'Catalog'/file).resolve()),sha256=proofs[file]['sha256'])
+                           for file in sorted(consumers)]
+            texture_receipt['bindingVerification']=resources.verify_groom_texture_replacement(
+                texture_receipt['source'],texture_receipt['target'],consumer_pins)
+            proof.update(sha256=texture_receipt['sha256'],bytes=texture_receipt['bytes'],
+                         allRetainedObjectFieldsExactAfterReferenceRebasing=False)
+            proof.setdefault('appearanceFinishing',[]).append(dict(kind='compiled-groom-strand-atlas',**texture_receipt))
+        else:
+            texture_receipt['dedicatedFineMaterials']=True
     if presets is not None:
         sources=output/'MaterialSources';sources.mkdir(exist_ok=True);material_jobs=[];material_changes=[]
         for name in sorted(preset_files):
@@ -11174,6 +11291,12 @@ def prepare_groom_frame_resources():
     if shader_reuse is not None:finishing['shader']['retainedSource']=shader_reuse
     if texture_receipt is not None:finishing['textures']=texture_receipt
     if args.shader_only:assembly['groomShaderFinishing']=finishing
+    elif args.shared_atlas_only:assembly['groomSharedAtlas']=finishing
+    elif skin_option:
+        anchors = 'headSkinAnchors' if args.beard_skin_only else 'centralSkinAnchors'
+        finishing['changedFiles']=sorted(row['file'] for row in completed if row['meshes'] or row[anchors])
+        finishing['simulations']=sum(len(row[anchors]) for row in completed)
+        assembly['beardHeadSkin' if args.beard_skin_only else 'hairCentralSkin']=finishing
     elif args.cloth_continuity_only:
         finishing['changedFiles']=sorted(row['file'] for row in completed if row['clothContinuity'])
         changes = [change for row in completed for change in row['clothContinuity'].values()]
@@ -11190,6 +11313,12 @@ def prepare_groom_frame_resources():
     write(output/'ResourceAssembly.json',assembly)
     if args.cloth_continuity_only:
         status = 'PREPARED_GROOM_CLOTH_CONTINUITY_REVIEW_PENDING'
+    elif args.shared_atlas_only:
+        status = 'PREPARED_GROOM_ATLAS_REVIEW_PENDING'
+    elif args.beard_skin_only:
+        status = 'PREPARED_BEARD_HEAD_SKIN_REVIEW_PENDING'
+    elif args.hair_skin_only:
+        status = 'PREPARED_HAIR_CENTRAL_SKIN_REVIEW_PENDING'
     else:
         status = 'PREPARED_GROOM_MATERIALS_REVIEW_PENDING' if args.preset_only or profiles else 'PREPARED_GROOM_VERTEX_FRAMES_REVIEW_PENDING'
     write(output/'Preparation.json',dict(status=status,**finishing))

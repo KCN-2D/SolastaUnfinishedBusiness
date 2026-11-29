@@ -240,7 +240,7 @@ $evidence = '.\tools\game-test\artifacts'
 
 終了・復元を確認できた個別Runtime実行も対象です。結果と入力ハッシュを整理レポートへ保存し、所有する検証用データと実行証跡を先に撤去してから、参照されなくなったビルドを整理します。
 
-`Invoke-GameTest.ps1`は`PASS`で終了し復元できた実行の`artifacts/.native/`を解放し、`NativeUserDataRelease.json`に記録します。保存が必要な実行は`-KeepNativeUserData`、制作入力として再利用するパスは`-StorageReferencePath '<参照JSON>'`で指定します。`Saves/Characters`に出力がある場合や、所有・復元・停止を確認できない場合は保持します。
+`Invoke-GameTest.ps1`はゲームの停止と復元を確認できた実行の`artifacts/.native/`を整理し、`NativeUserDataRelease.json`に記録します。新規・変更されたユーザーコンテンツ、セーブ、キャラクターの出力は保持します。保存が必要な実行は`-KeepNativeUserData`、制作入力として再利用するパスは`-StorageReferencePath '<参照JSON>'`で指定します。
 
 復元が完了した検証の終了後に、`artifacts/`全体の古い実行をケースごとに最新2件・合計40 GBを目安に整理します。今回の実行と保持対象の入力を残し、上限を超えた場合は`Result.json`と整理レポートに記録します。容量は`-MaxRetainedEvidenceBytes`で変更でき、0で自動整理を無効にします。
 

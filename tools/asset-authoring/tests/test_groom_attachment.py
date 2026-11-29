@@ -514,8 +514,17 @@ class GroomAttachmentTests(unittest.TestCase):
                 for purpose,key in(('fine','strandAtlas'),('primary','primaryAtlas')):
                     output=root/purpose;args=Arguments(strand_atlas=True,atlas_profile='fixture-profile.json',atlas_purpose=purpose,lod=None)
                     owner.generate_owned(args,output,None)
-                    read.assert_called_with('fixture-profile.json');generate.assert_called_with(output,profiles[key],purpose=purpose)
+                    read.assert_called_with('fixture-profile.json')
+                    generate.assert_called_with(output, profiles[key], purpose=purpose, color_only=False)
                 self.assertEqual(generate.call_count,2)
+                output = root / 'fine-color'
+                args = Arguments(strand_atlas=True, atlas_profile='fixture-profile.json',
+                                 atlas_purpose='fine', atlas_color_only=True, lod=None)
+                owner.generate_owned(args, output, None)
+                generate.assert_called_with(output, profiles['strandAtlas'], purpose='fine', color_only=True)
+                args.atlas_purpose = 'primary'
+                with self.assertRaisesRegex(ValueError, '--atlas-color-only requires a fine strand atlas'):
+                    owner.generate_owned(args, root / 'invalid-color', None)
                 for options in(dict(input='fixture-packet.json'),dict(curved_core=True)):
                     output=root/'rejected';args=Arguments(strand_atlas=True,atlas_profile='fixture-profile.json',atlas_purpose='primary',lod=None,**options)
                     with self.subTest(options=options):
@@ -526,7 +535,7 @@ class GroomAttachmentTests(unittest.TestCase):
                             owner.generate_owned(args,output,parser)
                         self.assertEqual(raised.exception.code,2);self.assertIn(message,stderr.getvalue())
                         self.assertFalse(output.exists())
-                self.assertEqual(generate.call_count,2);self.assertEqual(read.call_count,2)
+                self.assertEqual(generate.call_count,3);self.assertEqual(read.call_count,3)
 
     def test_mid_lod_failure_and_interruption_save_completed_rows_partial_outputs_and_the_original_error(self):
         class Arguments(SimpleNamespace):
@@ -567,11 +576,11 @@ class GroomAttachmentTests(unittest.TestCase):
         owner=self.generator_owner()
         with tempfile.TemporaryDirectory()as folder:
             root=Path(folder);output=root/'generated';args=Arguments(input='unused.json',atlas_purpose='invalid')
-            with self.assertRaisesRegex(ValueError,'atlas profile/purpose'):
+            with self.assertRaisesRegex(ValueError,'Atlas options require --strand-atlas'):
                 owner.generate_owned(args,output,None)
             parser=SimpleNamespace(error=mock.Mock(side_effect=SystemExit('CLI input error')))
             with self.assertRaisesRegex(SystemExit,'CLI input error'):owner.generate_owned(args,output,parser)
-            parser.error.assert_called_once_with('An atlas profile/purpose belongs to --strand-atlas.')
+            parser.error.assert_called_once_with('Atlas options require --strand-atlas.')
             self.assertFalse(output.exists())
 
     def test_proof_and_receipt_failures_preserve_their_terminal_stage_and_completed_payloads(self):
@@ -645,8 +654,9 @@ class GroomAttachmentTests(unittest.TestCase):
         changes = owner.limit_groom_cloth_displacement(trees, None, {10}, preserve_attachments=True)
         self.assertEqual(set(changes), {1})
         self.assertEqual(changes[1]['movingPoints'], 1)
-        self.assertEqual(changes[1]['after']['curve']['startValue'], .003)
-        self.assertEqual(changes[1]['after']['curve']['endValue'], .013)
+        self.assertEqual(changes[1]['after']['curve']['startValue'], float(np.float32(.003)))
+        self.assertEqual(changes[1]['after']['curve']['endValue'], float(np.float32(.013)))
+        self.assertEqual(owner.limit_groom_cloth_displacement(trees, None, {10}, preserve_attachments=True), {})
         for identifier in (2, 3, 4, 5):
             self.assertEqual(trees[identifier], before[identifier])
         cloth['clothParams']['clampPositionLength'].update(startValue=.002, endValue=.010)
@@ -1950,17 +1960,20 @@ class GroomAttachmentTests(unittest.TestCase):
         self.assertFalse(result['trueFreeEnd']);self.assertEqual(result['reason'],'retained-native-five-support-region')
         self.assertEqual(native,before)
 
-    def test_primary_atlas_refactor_preserves_existing_fine_rgba_and_normal_bytes(self):
+    def test_fine_atlas_changes_pigment_and_preserves_coverage_and_normals(self):
         import hashlib
         owner=self.generator_owner()
-        cases=[(None,'a95d3d5811b09aeeeb723bb18abb5193689f5f77bd27612a3774655a1cc26b29',
+        cases=[(None,'5fed334c86dbf4eb46544b06ce8d37815552ea5fd61f1c4c4fae1840d9b19020',
+            'f624650c55a9d690217c65e2eae9d6452c77b70e1f54d57fde18be7f776d7f6e',
             '2d13c11eec10d73c343e50507f3dab6758ed9c9b4dd0d68a499a36262b1c73e4'),
             (dict(strandsPerTile=1,halfWidthPixels=[50.,54.],startRange=[.005,.025],endRange=[.975,.995],rootTaper=.02,tipTaper=.04),
-            '8f983f44a6f2f2f31ff07dfd167d97d879d9359aafcf59df51fbb31999ff6c4a',
+            '998b8bec4b73da99a6c5b81728780ebd8eff8b3c92c718c35e0c02ded32b54ae',
+            'c98a45b25c858e872a791ef5771c3517f45edba775aeb2074564722b6f829a71',
             'd635b2945adf9970a0e22d1731c82af5974dbac8b33564bee00d7fa75c971750')]
-        for settings,rgba_digest,normal_digest in cases:
+        for settings,rgba_digest,alpha_digest,normal_digest in cases:
             rgba,normal,rows,_=owner.strand_atlas_arrays(settings)
             self.assertEqual(hashlib.sha256(rgba.tobytes()).hexdigest(),rgba_digest)
+            self.assertEqual(hashlib.sha256(rgba[:,:,3].tobytes()).hexdigest(),alpha_digest)
             self.assertEqual(hashlib.sha256(normal.tobytes()).hexdigest(),normal_digest)
             self.assertEqual((rgba.shape,normal.shape),((1024,512,4),(1024,512,3)))
             self.assertEqual(len(rows),16)

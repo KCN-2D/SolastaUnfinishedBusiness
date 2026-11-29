@@ -62,11 +62,18 @@ try{
     if($Apply){$arguments+='--apply'}
     if($pythonAvailable){
         Invoke-ResourceStorageStage 'ResourceStorage.log' $arguments
-        $lifecycle=Read-GtObject (Join-Path $operation 'ResourceLifecycle.json')
+        $lifecyclePath=Join-Path $operation 'ResourceLifecycle.json'
+        $lifecycle=Read-GtObject $lifecyclePath
+        $report.resourceLifecycle=[ordered]@{
+            status=$lifecycle.status;path=$lifecyclePath;sha256=Get-GtHash $lifecyclePath
+        }
+        if($lifecycle.PSObject.Properties['adoptedManifestSha256']){
+            $report.resourceLifecycle.adoptedManifestSha256=$lifecycle.adoptedManifestSha256
+        }
     }else{
         $lifecycle=[pscustomobject]@{status='retained-no-authoring-environment';reason='The optional authoring Python environment is not installed.';plans=@()}
+        $report.resourceLifecycle=$lifecycle
     }
-    $report.resourceLifecycle=$lifecycle
     $cleanup=Join-Path $PSScriptRoot 'game-test/Clear-GameTestArtifacts.ps1'
     $operationReferences=@(if(Test-Path -LiteralPath (Join-Path $operation 'RetainedInputs.json') -PathType Leaf){Join-Path $operation 'RetainedInputs.json'})
     function Invoke-ResourceRetirement($Plans) {

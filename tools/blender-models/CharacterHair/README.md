@@ -20,6 +20,7 @@ shader/includeを変更したら、`materials.json`の`assets[].sha256`を更新
 ```
 
 `validate_material.py`で、生成reportと実bundleのshader、property、passを元のbundle・入力recipeと照合します。
+カスタムの髪用プロパティを廃止する場合は、採用元bundleの制作時に生成した検証結果を`--baseline-validation`に指定します。
 
 ```powershell
 & <UnityPy入りPython> .\tools\blender-models\CharacterHair\validate_material.py `
@@ -35,7 +36,7 @@ shader/includeを変更したら、`materials.json`の`assets[].sha256`を更新
 
 schema 3の資源では、`CharacterFaces/build_models.py`の`refine-groom-frames --shader-only`で、共有shaderだけを更新します。`--source`に採用元の資源ディレクトリ、`--output`に比較用の出力先、`--shader-report`と`--shader-validation`に生成・検査結果を指定します。CAB名とobject IDを保ち、既存の髪型、材質、画像の参照を引き継ぎます。
 
-`refine-groom-frames --equipment-profile groom-designs.json`で、髪型ごとの装備への沿わせ方を材質に反映します。`equipmentProfiles`には共有メッシュのbundle名か個別のprefabアドレスを指定し、同じ部品には個別設定を優先します。`drape`は肩にかかる毛束の曲がり、`shoulderLift`は肩当てに乗る毛束の高さを調整します。`napeTuck`と`napeInset`は後ろ髪を高い襟に収める範囲と深さを調整します。
+`refine-groom-frames --equipment-profile groom-designs.json`で、髪型ごとの装備への収め方を材質に反映します。`equipmentProfiles`には共有メッシュのbundle名か個別のprefabアドレスを指定し、同じ部品には個別設定を優先します。`drape`と`shoulderLift`は装備時の毛先側の長さを調整します。`napeTuck`と`napeInset`は後ろ髪を高い襟に収める範囲と深さを調整します。
 
 geometryと法線だけを仕上げる場合は、shaderの引数を省略します。採用元のshader bundleのSHA256と、対象rendererの材質slotにあるCAB・object IDを照合し、既存のshaderを引き継ぎます。
 
@@ -58,7 +59,7 @@ geometryと法線だけを仕上げる場合は、shaderの引数を省略しま
 `GenerateFlowCoverageSweptProfile.py`がnative source表面から髪・ヒゲのgeometry、全physical frames、skinと明示的なsource triangle/barycentric bindingを生成します。`PrepareGroup.py`が既存のprefix/winding検証と共通`mesh_recipe_codec.py`を使ってUnity入力へ渡します。
 
 細毛用の毛束画像は、同じgeneratorへ`--workspace <作業先> --output <新しい出力先> --strand-atlas --atlas-profile <groom-designs.json>`を渡して作成します。主束用は`--workspace <作業先> --output <別の新しい出力先> --strand-atlas --atlas-purpose primary`で生成します。1枚のカードが担う連続した束の透過・法線・明暗を16タイルへ収め、それぞれの`MeshRecipe.json`を[共通のUnity制作入口](../../asset-authoring/README.md#骨格付きfbxのunity資産への変換)の`-MeshRecipePath`へ渡します。画像は無彩色に保ち、髪色はゲームの色選択で決まります。
-`refine-groom-frames`へ`--texture-report <細毛用の生成report>`を渡すと、元のsamplerと照合した毛束画像を制作入力へ収めます。元の共有画像は保持します。
+`refine-groom-frames --texture-report <細毛用の生成report>`で、毛束画像を制作入力へ収めます。`--shared-atlas-only`を加えると、既存の材質参照とsamplerを照合して、カタログの共有画像を更新します。色だけを更新する場合は、生成時に`--strand-atlas --atlas-color-only`を指定します。
 
 入力にはnative packet・材質・profileを持つ`Input`/`CompletedGroup`を指定し、新しい作業先へ生成します。
 
@@ -83,6 +84,8 @@ geometryと法線だけを仕上げる場合は、shaderの引数を省略しま
 材質の既定値も更新する場合は、`refine-groom-frames`へ`--before-preset <変更前の材質bundle> --after-preset <変更後の材質bundle>`を渡します。過去の既定値が混在している場合は`--before-preset`を繰り返し指定できます。対象の既定値と一致する値を更新し、各原本の個別設定を保持します。
 
 揺れで毛束が裂けて見える髪・髭は、`refine-groom-frames --cloth-continuity-only --source <制作済み資源> --output <候補の作業先>`で生え際から毛先までの振れ幅を調整します。プレイヤーとNPCで毛束の揺れと輪郭を確認します。
+
+`refine-groom-frames --beard-skin-only --source <制作済み資源> --output <候補の作業先>`で、胴体に割り当てられたひげのスキンと物理制御点を頭の骨へ移します。`--hair-skin-only`では、肩や腕に割り当てられた髪のウェイトと物理制御点を、全LODで共有する首・胴体の上部・頭のいずれかの骨へ移します。
 
 身体や装備を貫く髪・髭は、着用時の姿勢を記録して`fit-garments --groom-contact`へ渡します。元の生え際に近い部分と物理上の固定点を基準に、装備に触れる毛束を調整します。
 

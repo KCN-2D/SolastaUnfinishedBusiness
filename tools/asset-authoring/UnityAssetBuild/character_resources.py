@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import struct
+import tempfile
 import UnityPy
 from UnityPy.files.SerializedFile import FileIdentifier
 from UnityPy.streams import EndianBinaryReader
@@ -1027,7 +1028,7 @@ def limit_groom_cloth_displacement(trees, file, groom_meshes, *, preserve_attach
     changes = {}
     children = {}
     anchor_sets = {}
-    maximum_at_root, maximum_at_tip = .003, .013
+    maximum_at_root, maximum_at_tip = struct.unpack('<2f', struct.pack('<2f', .003, .013))
     for key, cloth in trees.items():
         if not cloth.get('m_Enabled') or 'virtualDeformer' not in cloth or 'clothParams' not in cloth:
             continue
@@ -1250,6 +1251,185 @@ def cohere_simulated_groom_edges(positions, proxies, weights, attachment_radii, 
     return changed
 
 
+def groom_limb_bone(name):
+    return any(name.startswith(f'Bip001 {side} {part}')
+               for side in ('L', 'R') for part in ('Clavicle', 'UpperArm', 'Forearm', 'Hand'))
+
+
+def retarget_groom_skin(file, trees, groom_meshes, *, beard):
+    """Move groom weights to the central skeleton and keep their rest frames."""
+    from itertools import product
+    from functools import lru_cache
+    import numpy as np
+    from UnityPy.helpers.MeshHelper import MeshHandler
+
+    def local_id(pointer):
+        return None if pointer['m_FileID'] else pointer['m_PathID']
+
+    @lru_cache(maxsize=None)
+    def bone_name(bone):
+        transform = file.objects[bone].read_typetree()
+        return file.objects[local_id(transform['m_GameObject'])].peek_name()
+
+    def moves_with_equipment(name):
+        if beard:
+            return name.startswith('Bip001 Spine') or name == 'Bip001 Neck'
+        return groom_limb_bone(name)
+
+    def xyz(vector):
+        return np.array([vector[axis] for axis in 'xyz'])
+
+    def vector(point):
+        return dict(zip('xyz', map(float, point)))
+
+    palettes = {}
+    for obj in file.objects.values():
+        if obj.type.name != 'SkinnedMeshRenderer':
+            continue
+        renderer = obj.read_typetree()
+        mesh_id = local_id(renderer['m_Mesh'])
+        if mesh_id not in groom_meshes:
+            continue
+        bones = tuple(local_id(pointer) for pointer in renderer['m_Bones'])
+        if not bones or any(bone not in file.objects for bone in bones):
+            raise ValueError('A groom renderer has an incomplete native bone palette.')
+        previous = palettes.setdefault(mesh_id, bones)
+        if previous != bones:
+            raise ValueError('A shared groom mesh has conflicting renderer palettes.')
+
+    names_by_mesh = {mesh_id: [bone_name(bone) for bone in bones] for mesh_id, bones in palettes.items()}
+    drivers = {mesh_id: [index for index, name in enumerate(names) if moves_with_equipment(name)]
+               for mesh_id, names in names_by_mesh.items()}
+    drivers = {mesh_id: indices for mesh_id, indices in drivers.items() if indices}
+    if not drivers:
+        return [], {}
+
+    # All detail levels and their shared simulation must use the same skeleton role.
+    receivers = {'Bip001 Head'} if beard else {'Bip001 Neck', 'Bip001 Spine2', 'Bip001 Head'}
+    for mesh_id in drivers:
+        names = names_by_mesh[mesh_id]
+        receivers.intersection_update(name for name in names if names.count(name) == 1)
+    deformers = []
+    driver_bones = {palettes[mesh_id][i] for mesh_id, indices in drivers.items() for i in indices}
+    for tree in trees.values():
+        deformer = tree.get('deformer')
+        if not isinstance(deformer, dict) or 'renderDeformerList' not in deformer:
+            continue
+        child_ids = [local_id(pointer) for pointer in deformer['renderDeformerList'] if pointer['m_PathID']]
+        children = [trees[key]['deformer'] for key in child_ids if key in trees]
+        mesh_ids = [local_id(child['sharedMesh']) for child in children]
+        if not any(mesh_id in drivers for mesh_id in mesh_ids):
+            continue
+        if len(children) != len(child_ids) or not set(mesh_ids) <= groom_meshes:
+            raise ValueError('A groom and an unrelated renderer share one simulation owner.')
+        bones = [local_id(pointer) for pointer in deformer['boneList']]
+        if not driver_bones.intersection(bones):
+            continue
+        names = [bone_name(bone) for bone in bones if bone in file.objects]
+        receivers.intersection_update(name for name in names if names.count(name) == 1)
+        deformers.append((local_id(deformer['meshData']), mesh_ids, bones))
+    receiver = next((name for name in ('Bip001 Neck', 'Bip001 Spine2', 'Bip001 Head') if name in receivers), None)
+    if receiver is None:
+        raise ValueError('Groom detail levels and simulation have no common central bone.')
+
+    transforms = {}
+    meshes = []
+    for mesh_id, source_indices in drivers.items():
+        bones = palettes[mesh_id]
+        destination = names_by_mesh[mesh_id].index(receiver)
+        obj = file.objects[mesh_id]
+        tree = obj.read_typetree()
+        bind = tree['m_BindPose']
+        if len(bind) != len(bones):
+            raise ValueError('A groom skin and its bind poses use different palettes.')
+        poses = np.array([[[row[f'e{r}{c}'] for c in range(4)] for r in range(4)] for row in bind])
+        transfers = {i: poses[destination] @ np.linalg.inv(poses[i]) for i in source_indices}
+        transforms[mesh_id] = {bones[i]: (bones[destination], frame) for i, frame in transfers.items()}
+
+        data = tree['m_VertexData']
+        count = data['m_VertexCount']
+        if [(c['format'], c['dimension']) for c in data['m_Channels'][12:14]] != [(0, 4), (10, 4)]:
+            raise ValueError('A retargeted groom requires four inline skin influences.')
+        if tree['m_VariableBoneCountWeights']['m_Data'] or tree['m_StreamData']['size']:
+            raise ValueError('A groom has another serialized skin stream owner.')
+        helper = MeshHandler(obj.read())
+        helper.process()
+        streams = helper.get_streams(helper.src.m_VertexData.m_Channels, count)
+        raw = bytearray(data['m_DataSize'])
+
+        def channel(index, dtype):
+            layout = data['m_Channels'][index]
+            stream = streams[layout['stream']]
+            return np.ndarray((count, 4), dtype=dtype, buffer=raw,
+                              offset=stream.offset + layout['offset'], strides=(stream.stride, 4))
+
+        weights = channel(12, '<f4')
+        indices = channel(13, '<u4')
+        changed = np.flatnonzero((np.isin(indices, source_indices) & (weights > 0)).any(axis=1))
+        if not len(changed):
+            continue
+        for vertex in changed:
+            merged = defaultdict(float)
+            for bone, value in zip(indices[vertex], weights[vertex], strict=True):
+                if value > 0:
+                    merged[destination if bone in source_indices else int(bone)] += float(value)
+            total = sum(merged.values())
+            if not np.isclose(total, 1, atol=1e-5, rtol=0):
+                raise ValueError('A groom has non-normalized skin weights.')
+            order = sorted(merged, key=lambda bone: (-merged[bone], bone))
+            indices[vertex] = order + [0] * (4 - len(order))
+            weights[vertex] = [merged[bone] / total for bone in order] + [0.] * (4 - len(order))
+        data['m_DataSize'] = bytes(raw)
+
+        bounds = tree['m_BonesAABB']
+        if bounds:
+            if len(bounds) != len(bones):
+                raise ValueError('A groom skin has an incomplete per-bone bounds palette.')
+            low, high = xyz(bounds[destination]['m_Min']), xyz(bounds[destination]['m_Max'])
+            for index, frame in transfers.items():
+                corners = np.array(list(product(*zip(xyz(bounds[index]['m_Min']), xyz(bounds[index]['m_Max'])))))
+                moved = corners @ frame[:3, :3].T + frame[:3, 3]
+                low = np.minimum(low, moved.min(axis=0))
+                high = np.maximum(high, moved.max(axis=0))
+            bounds[destination] = dict(m_Min=vector(low), m_Max=vector(high))
+        obj.save_typetree(tree)
+        row = dict(object=mesh_id, mesh=tree['m_Name'], changedVertices=int(len(changed)))
+        if not beard:
+            row['receiver'] = receiver
+        meshes.append(row)
+
+    virtuals = {}
+    for data_id, mesh_ids, bones in deformers:
+        by_bone = {}
+        for mesh_id in mesh_ids:
+            for bone, (destination, frame) in transforms.get(mesh_id, {}).items():
+                previous = by_bone.setdefault(bone, (destination, frame))
+                if previous[0] != destination or not np.allclose(previous[1], frame, rtol=0, atol=1e-4):
+                    raise ValueError('A shared groom simulation has conflicting bind frames.')
+        transfers = {}
+        for index, bone in enumerate(bones):
+            if bone not in by_bone:
+                continue
+            destination, frame = by_bone[bone]
+            transfers[index] = (bones.index(destination), frame, np.linalg.inv(frame[:3, :3]).T)
+        if data_id in virtuals:
+            raise ValueError('A retargeted groom simulation has duplicate virtual owners.')
+        moves = 0
+        for weight in trees[data_id]['vertexWeightList']:
+            transfer = transfers.get(weight['parentIndex'])
+            if transfer is None:
+                continue
+            destination, frame, normal = transfer
+            weight['localPos'] = vector(frame[:3, :3] @ xyz(weight['localPos']) + frame[:3, 3])
+            weight['localNor'] = vector(normal @ xyz(weight['localNor']))
+            weight['localTan'] = vector(frame[:3, :3] @ xyz(weight['localTan']))
+            weight['parentIndex'] = destination
+            moves += 1
+        if moves:
+            virtuals[data_id] = moves
+    return meshes, virtuals
+
+
 def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     """Save one bounded, resumable groom frame update without re-encoding textures."""
     from UnityPy.helpers.MeshHelper import MeshHandler
@@ -1257,6 +1437,12 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     identity=dict(sourceSha256=job['sha256'],codeSha256=job['codeSha256'])
     cloth_only=job.get('clothContinuityOnly',False)
     if cloth_only:identity['clothContinuityOnly']=True
+    beard_skin_only=job.get('beardSkinOnly',False)
+    if beard_skin_only:identity['beardSkinOnly']=True
+    hair_skin_only=job.get('hairSkinOnly',False)
+    if hair_skin_only:identity['hairSkinOnly']=True
+    skin_only = beard_skin_only or hair_skin_only
+    reuses_surface=cloth_only or skin_only
     preserve_attachments=job.get('preserveClothAttachments',False)
     if preserve_attachments:identity['preserveClothAttachments']=True
     flow_only=job.get('flowOnly',False)
@@ -1280,7 +1466,7 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     streams={name:hashlib.sha256(member.bytes).hexdigest()for name,member in env.file.files.items()if name!=file.name}
     before={key:hashlib.sha256(serialized_object_bytes(obj)).hexdigest()for key,obj in file.objects.items()}
     material_copies=job.get('materialSources',[])
-    if cloth_only and (material_copies or flow_only or missing_only or gpu_bridge or declared_flows):
+    if reuses_surface and (material_copies or flow_only or missing_only or gpu_bridge or declared_flows):
         raise ValueError('Cloth continuity preparation preserves mesh and material frames.')
     if missing_only:
         import copy
@@ -1294,13 +1480,13 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     if set(declared_flows)-groom_ids:raise ValueError('A declared groom flow has no renderer-owned mesh.')
     material_ids=groom_material_identifiers(file)
     source_formats={dict(file.objects[key].read_typetree()['m_SavedProperties']['m_Floats']).get('_FlowInVertexFrame',0)for key in material_ids}
-    if not cloth_only and len(source_formats)!=1:raise ValueError('A groom resource has conflicting source flow formats.')
+    if not reuses_surface and len(source_formats)!=1:raise ValueError('A groom resource has conflicting source flow formats.')
     source_format=int(next(iter(source_formats),0))
     material_ids|={row['object']for row in material_copies}
     if flow_only and(groom_ids!=groom_mesh_identifiers(file,1)or source_format not in (1,2)):
         raise ValueError('A fiber-only update requires an existing owned groom frame and flow field.')
     changed={row['object']:file.objects[row['object']].data for row in material_copies};bindings={};meshes=[];materials=[]
-    for key,obj in (() if cloth_only else file.objects.items()):
+    for key,obj in (() if reuses_surface else file.objects.items()):
         if obj.type.name=='Mesh'and key in groom_ids:
             tree=obj.read_typetree();channels=tree['m_VertexData']['m_Channels']
             if missing_only and channels[6]['dimension']==4:continue
@@ -1334,7 +1520,7 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
             if not flow_only and floats.get('_SupportInVertexFrame',0)!=0:raise ValueError('The source groom is already transported.')
             floats['_SupportInVertexFrame']=1.;floats['_FlowInVertexFrame']=2. if gpu_bridge else 1.;properties['m_Floats']=list(floats.items())
             obj.save_typetree(tree);changed[key]=obj.data;materials.append(tree['m_Name'])
-    if not cloth_only and (not meshes or(not flow_only and not missing_only and not materials)):
+    if not reuses_surface and (not meshes or(not flow_only and not missing_only and not materials)):
         raise ValueError('A declared groom resource has no source support or owning material.')
     if missing_only and{row['object']for row in meshes}!=set(coordinates):raise ValueError('The missing groom domains do not cover every declared LOD.')
     trees={key:obj.read_typetree()for key,obj in file.objects.items()if obj.type.name=='MonoBehaviour'}
@@ -1343,10 +1529,16 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
         groom_meshes = groom_mesh_identifiers(file, include_native_lods=True)
         continuity = limit_groom_cloth_displacement(trees, file, groom_meshes,
                                                    preserve_attachments=preserve_attachments)
-    cloth=sorted(continuity) if cloth_only else transport_groom_cloth_frames(trees,bindings)
+    if skin_only:
+        meshes, virtuals = retarget_groom_skin(file, trees, groom_mesh_identifiers(file, include_native_lods=True),
+                                              beard=beard_skin_only)
+        changed.update({row['object']: file.objects[row['object']].data for row in meshes})
+        cloth = sorted(virtuals)
+    else:
+        cloth=sorted(continuity) if cloth_only else transport_groom_cloth_frames(trees,bindings)
     for key in cloth:file.objects[key].save_typetree(trees[key]);changed[key]=file.objects[key].data
     temporary=target.with_suffix('.writing')
-    if cloth_only and not cloth:
+    if reuses_surface and not changed:
         temporary.hardlink_to(source)
     else:
         temporary.write_bytes(env.file.save(packer='lz4'))
@@ -1371,6 +1563,8 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     if gpu_bridge:result['gpuBridge']=True
     if preserve_normals:result['preserveSupportNormals']=True
     if cloth_only:result['clothContinuity']=continuity
+    if beard_skin_only:result['headSkinAnchors']=virtuals
+    if hair_skin_only:result['centralSkinAnchors']=virtuals
     receipt.parent.mkdir(parents=True,exist_ok=True)
     receipt.write_text(json.dumps(result,separators=(',',':'))+'\n',encoding='utf-8')
     return result
@@ -1844,7 +2038,8 @@ def load_serialized_bundle(path, *, in_memory=False) -> tuple[Any, Any]:
         raise ValueError('A character resource bundle must contain one serialized file.')
     return environment, files[0]
 
-def replace_compiled_textures(source_path, source_sha256, target_path, compiled_path, compiled_sha256) -> dict[str, Any]:
+def replace_compiled_textures(source_path, source_sha256, target_path, compiled_path, compiled_sha256, *,
+                              preserve_uncompiled=False) -> dict[str, Any]:
     """Retain resource identities and samplers while replacing compiled texels."""
     import copy
     source_path,compiled_path,target_path=map(Path,(source_path,compiled_path,target_path))
@@ -1858,11 +2053,13 @@ def replace_compiled_textures(source_path, source_sha256, target_path, compiled_
     old_items=[obj for obj in file.objects.values() if obj.type.name=='Texture2D']
     new_items=[obj for obj in compiled.objects.values() if obj.type.name=='Texture2D']
     old={obj.peek_name():obj for obj in old_items};new={obj.peek_name():obj for obj in new_items}
-    if not new or len(old)!=len(old_items)or len(new)!=len(new_items)or old.keys()!=new.keys():
-        raise ValueError('Texture replacements must own the same complete named texture set.')
+    if (not new or len(old)!=len(old_items)or len(new)!=len(new_items)or new.keys()-old.keys()
+            or not preserve_uncompiled and old.keys()!=new.keys()):
+        raise ValueError('Texture replacements must own the declared names in the source texture set.')
     allowed=COMPILED_TEXTURE_DATA_FIELDS
     expected={};rows=[]
     for name,obj in old.items():
+        if name not in new:continue
         original=obj.read_typetree();replacement=new[name].read_typetree()
         if set(original)!=set(replacement):raise ValueError('Compiled texture serialization versions differ.')
         payload=bytes(new[name].read().get_image_data())
@@ -2498,21 +2695,32 @@ class ResourceClosure:
             reader=EndianBinaryReader(bytes(stream_payload));setattr(reader,'flags',0)
             archive.files[cab+'.resS']=reader
         self.rebase_archive(environment,outputs[cab]['file'],outputs[cab]['cab'])
-        destination=target_directory/outputs[cab]['file'];destination.write_bytes(archive.save(packer='lz4'))
-        saved,saved_file=load_serialized_bundle(destination,in_memory=True)
-        assert saved_file.name==outputs[cab]['cab']and set(saved_file.objects)==keep
-        saved_metadata=saved_file.objects[metadata.path_id].read_typetree()
-        if saved_metadata['m_PreloadTable']!=preload or [(name,entry)for name,entry in saved_metadata['m_Container']]!=container_records:
-            raise ValueError('A packed asset preload differs from its own root closure.')
-        for identifier,expected in expected_trees.items():
-            actual=canonical_tree(saved_file.objects[identifier].read_typetree(),saved_file,True)
-            assert actual==expected,('An object changed beyond its resource references.',source['source'],identifier)
-        for proof in payload_proofs:
-            stream=saved_file.objects[proof['id']].read_typetree()['m_StreamData'];member=stream['path'].rsplit('/',1)[-1]
-            raw=saved.file.files[member].bytes
-            assert hashlib.sha256(raw[stream['offset']:stream['offset']+stream['size']]).hexdigest()==proof['sha256']
-        for external in saved_file.externals:assert external.name in {value['cab']for value in outputs.values()}
-        return dict(file=destination.name,sha256=digest(destination),bytes=destination.stat().st_size,
+        destination=target_directory/outputs[cab]['file']
+        staging=tempfile.NamedTemporaryFile(dir=target_directory,suffix='.writing',delete=False)
+        temporary=Path(staging.name)
+        try:
+            with staging:
+                staging.write(archive.save(packer='lz4'))
+            saved,saved_file=load_serialized_bundle(temporary,in_memory=True)
+            assert saved_file.name==outputs[cab]['cab']and set(saved_file.objects)==keep
+            saved_metadata=saved_file.objects[metadata.path_id].read_typetree()
+            if saved_metadata['m_PreloadTable']!=preload or [(name,entry)for name,entry in saved_metadata['m_Container']]!=container_records:
+                raise ValueError('A packed asset preload differs from its own root closure.')
+            for identifier,expected in expected_trees.items():
+                actual=canonical_tree(saved_file.objects[identifier].read_typetree(),saved_file,True)
+                assert actual==expected,('An object changed beyond its resource references.',source['source'],identifier)
+            for proof in payload_proofs:
+                stream=saved_file.objects[proof['id']].read_typetree()['m_StreamData'];member=stream['path'].rsplit('/',1)[-1]
+                raw=saved.file.files[member].bytes
+                assert hashlib.sha256(raw[stream['offset']:stream['offset']+stream['size']]).hexdigest()==proof['sha256']
+            for external in saved_file.externals:assert external.name in {value['cab']for value in outputs.values()}
+            fingerprint=digest(temporary)
+            size=temporary.stat().st_size
+            if not destination.is_file() or destination.stat().st_size!=size or digest(destination)!=fingerprint:
+                temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return dict(file=destination.name,sha256=fingerprint,bytes=size,
                     source=source['source'],sourceSha256=source['sha256'],oldCab=cab,newCab=saved_file.name,
                     objects=len(keep),removedObjects=original_count-len(keep),retainedStreamSpans=payload_proofs,
                     assetRootPreloadsExact=True,assetRoots=len(container_records),
@@ -2624,7 +2832,7 @@ def assemble_character_resources(prepared_path, native_index_path, native_catalo
         manifest['renderMaterials'] = baseline['renderMaterials']
     target=output_directory/'CharacterModels.manifest.json';temporary=target.with_suffix('.writing')
     temporary.write_text(json.dumps(manifest,separators=(',',':'))+'\n',encoding='utf-8');temporary.replace(target)
-    result=dict(status='PASS_STANDALONE_CHARACTER_RESOURCES',resources=len(resources),bundles=len(proofs),bytes=sum(row['bytes']for row in proofs),proofs=proofs,
+    result=dict(status='PASS_STANDALONE_CHARACTER_RESOURCES',catalogSha256=digest(target),resources=len(resources),bundles=len(proofs),bytes=sum(row['bytes']for row in proofs),proofs=proofs,
         inputs=[dict(path=str(Path(path).resolve()),sha256=digest(path))for path in (prepared_path,native_index_path,native_catalog_path)],originalModelDependenciesInherited=False)
     return result
 
