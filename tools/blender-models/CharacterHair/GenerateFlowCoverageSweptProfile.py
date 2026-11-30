@@ -6561,9 +6561,16 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
             intensity=float(pigment_random.uniform(.65,1.))
             pigment_phase=float(pigment_random.uniform(0,2*math.pi))
             across=np.clip(distance/strand_width,-1,1)
-            length_variation=.025*np.sin(2*math.pi*v+pigment_phase)
-            fiber_variation=.032*np.sin(2*math.pi*(3.5*v+.55*across)+pigment_phase)
-            strand_pigment=np.clip(intensity+length_variation+fiber_variation*(1-.5*np.abs(across)),.6,1.)
+            if purpose=='fine':
+                length_variation=.016*np.sin(2*math.pi*v+pigment_phase)
+                fiber_variation=.032*np.sin(2*math.pi*(5.5*v+.30*across)+pigment_phase)
+                fiber_cross_section=.022*(1-2*np.abs(across))
+            else:
+                length_variation=.025*np.sin(2*math.pi*v+pigment_phase)
+                fiber_variation=.032*np.sin(2*math.pi*(3.5*v+.55*across)+pigment_phase)
+                fiber_cross_section=0.
+            strand_pigment=np.clip(intensity+length_variation+fiber_variation*(1-.5*np.abs(across))+
+                fiber_cross_section,.6,1.)
             closer=np.abs(distance)<nearest
             pigment[closer]=strand_pigment[closer]
             nearest=np.minimum(nearest,np.abs(distance))

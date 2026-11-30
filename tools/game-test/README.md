@@ -256,4 +256,4 @@ $evidence = '.\tools\game-test\artifacts'
 
 ## Gitの追跡範囲
 
-実行スクリプト、共通実装、`Probes/SaveSmokeProbe.cs`、環境自身の契約テストとREADMEを追跡します。`Scenarios/`のコード・期待値・テスト用データ、`Cases/`のセーブ・固定設定、`artifacts/`のログ・画像・レポート、一時ファイルは追跡しません。依存する実行基盤は[Runtime verification](../runtime-verification/README.md#gitの追跡範囲)に従います。
+実行スクリプト、共通実装、`Probes/SaveSmokeProbe.cs`、`Probes/CharacterModelRecoveryProbe.cs`、環境自身の契約テストとREADMEを追跡します。`Scenarios/`のコード・期待値・テスト用データ、`Cases/`のセーブ・固定設定、`artifacts/`のログ・画像・レポート、一時ファイルは追跡しません。依存する実行基盤は[Runtime verification](../runtime-verification/README.md#gitの追跡範囲)に従います。

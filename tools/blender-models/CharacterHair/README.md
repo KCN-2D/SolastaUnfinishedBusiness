@@ -59,7 +59,7 @@ geometryと法線だけを仕上げる場合は、shaderの引数を省略しま
 `GenerateFlowCoverageSweptProfile.py`がnative source表面から髪・ヒゲのgeometry、全physical frames、skinと明示的なsource triangle/barycentric bindingを生成します。`PrepareGroup.py`が既存のprefix/winding検証と共通`mesh_recipe_codec.py`を使ってUnity入力へ渡します。
 
 細毛用の毛束画像は、同じgeneratorへ`--workspace <作業先> --output <新しい出力先> --strand-atlas --atlas-profile <groom-designs.json>`を渡して作成します。主束用は`--workspace <作業先> --output <別の新しい出力先> --strand-atlas --atlas-purpose primary`で生成します。1枚のカードが担う連続した束の透過・法線・明暗を16タイルへ収め、それぞれの`MeshRecipe.json`を[共通のUnity制作入口](../../asset-authoring/README.md#骨格付きfbxのunity資産への変換)の`-MeshRecipePath`へ渡します。画像は無彩色に保ち、髪色はゲームの色選択で決まります。
-`refine-groom-frames --texture-report <細毛用の生成report>`で、毛束画像を制作入力へ収めます。`--shared-atlas-only`を加えると、既存の材質参照とsamplerを照合して、カタログの共有画像を更新します。色だけを更新する場合は、生成時に`--strand-atlas --atlas-color-only`を指定します。
+`refine-groom-frames --texture-report <細毛用の生成report>`で、毛束画像を制作入力へ収めます。`--shared-atlas-only`を加えると、既存の材質参照とsamplerを照合して、カタログの共有画像を更新します。同じ工程で共有シェーダーも更新する場合は、`--shader-report`と`--shader-validation`を併せて指定します。色だけを更新する場合は、生成時に`--strand-atlas --atlas-color-only`を指定します。
 
 入力にはnative packet・材質・profileを持つ`Input`/`CompletedGroup`を指定し、新しい作業先へ生成します。
 
@@ -86,6 +86,8 @@ geometryと法線だけを仕上げる場合は、shaderの引数を省略しま
 揺れで毛束が裂けて見える髪・髭は、`refine-groom-frames --cloth-continuity-only --source <制作済み資源> --output <候補の作業先>`で生え際から毛先までの振れ幅を調整します。プレイヤーとNPCで毛束の揺れと輪郭を確認します。
 
 `refine-groom-frames --beard-skin-only --source <制作済み資源> --output <候補の作業先>`で、胴体に割り当てられたひげのスキンと物理制御点を頭の骨へ移します。`--hair-skin-only`では、肩や腕に割り当てられた髪のウェイトと物理制御点を、全LODで共有する首・胴体の上部・頭のいずれかの骨へ移します。
+
+`--hair-scalp-only`では、頭皮を覆う髪とその物理制御点を頭の骨へ割り当て、うなじへ向かうにつれて首の骨のウェイトを戻します。
 
 身体や装備を貫く髪・髭は、着用時の姿勢を記録して`fit-garments --groom-contact`へ渡します。元の生え際に近い部分と物理上の固定点を基準に、装備に触れる毛束を調整します。
 

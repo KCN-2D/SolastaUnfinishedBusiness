@@ -1963,11 +1963,11 @@ class GroomAttachmentTests(unittest.TestCase):
     def test_fine_atlas_changes_pigment_and_preserves_coverage_and_normals(self):
         import hashlib
         owner=self.generator_owner()
-        cases=[(None,'5fed334c86dbf4eb46544b06ce8d37815552ea5fd61f1c4c4fae1840d9b19020',
+        cases=[(None,'4e5c11d288727502acb5d0192572060af37a4e643fc8107af0de6910f3b9663a',
             'f624650c55a9d690217c65e2eae9d6452c77b70e1f54d57fde18be7f776d7f6e',
             '2d13c11eec10d73c343e50507f3dab6758ed9c9b4dd0d68a499a36262b1c73e4'),
             (dict(strandsPerTile=1,halfWidthPixels=[50.,54.],startRange=[.005,.025],endRange=[.975,.995],rootTaper=.02,tipTaper=.04),
-            '998b8bec4b73da99a6c5b81728780ebd8eff8b3c92c718c35e0c02ded32b54ae',
+            '17ba47dedf779334d5e1d52ddddcf86ff756736d2e09a65eaff1b64265486bea',
             'c98a45b25c858e872a791ef5771c3517f45edba775aeb2074564722b6f829a71',
             'd635b2945adf9970a0e22d1731c82af5974dbac8b33564bee00d7fa75c971750')]
         for settings,rgba_digest,alpha_digest,normal_digest in cases:

@@ -887,6 +887,11 @@ public static class PortraitsContext
             while (true)
             {
                 if (!request.IsCurrent() && request.TryAbortObsoleteFactoryRequest()) yield break;
+                if (request.IsCurrent() && request.IsWardrobeFitPending)
+                {
+                    yield return null;
+                    continue;
+                }
                 if (!values.MoveNext()) break;
                 yield return values.Current;
             }
@@ -1076,6 +1081,9 @@ public static class PortraitsContext
         internal RulesetCharacter Character { get; } = character;
         internal RenderTexture Texture { get; } = texture;
         internal bool Active { get; } = active;
+        internal bool IsWardrobeFitPending => _factory && _factoryRequest >= 0 &&
+            _factory.characterPerRequestId.TryGetValue(_factoryRequest, out var graphics) &&
+            RacesContext.HasPendingWardrobeFit(graphics);
 
         internal void AttachFactory(IGraphicsCharacterFactoryService factory, int requestId)
         {

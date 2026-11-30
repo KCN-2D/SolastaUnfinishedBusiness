@@ -109,8 +109,9 @@
             specular=lerp(specular,0.03+0.02*saturate(_Spec_Color.rgb),_CoreResponse);
             diffuse=EnergyConservationBetweenDiffuseAndSpecular(s.Albedo,specular,oneMinusReflectivity);
             UnityGI indirect=gi;indirect.light.color=0;
-            // Only the core-owned Standard/environment reflection is isolated.
-            // The ambient diffuse and independent dielectric F0 remain intact.
+            // The environment's isotropic lobe covers whole cards. Let directional
+            // fiber reflections carry the shine where the groom has measured flow.
+            indirect.indirect.specular*=lerp(1,0.53,saturate(_CoreResponse*s.FiberAnisotropy));
 
 
             SurfaceOutputStandardSpecular environmentSurface;
@@ -424,7 +425,7 @@
                 // The opaque support represents strand bundles. Its normal
                 // bands stay resolvable at portrait size; separate transparent
                 // fibers retain the atlas's individual-strand coordinates.
-                float normalFrequency=nativeCore ? .82 : (role<0.5 ? .45 : 1);
+                float normalFrequency=nativeCore ? 1.06 : (role<0.5 ? .45 : 1);
                 float2 normalScale=normalFrequency;
                 float2 normalCoordinates=atlasCard?groomCoordinates:frac(i.sourceAndGroom.zw*normalScale);
                 float2 normalUV=origin+float2(0.04,0.025)*0.25+normalCoordinates*groomSampleScale;

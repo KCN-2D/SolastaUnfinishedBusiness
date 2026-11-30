@@ -7,6 +7,7 @@
 !/Probes/
 /Probes/*
 !/Probes/SaveSmokeProbe.cs
+!/Probes/CharacterModelRecoveryProbe.cs
 /Scenarios/
 /Cases/
 /artifacts/

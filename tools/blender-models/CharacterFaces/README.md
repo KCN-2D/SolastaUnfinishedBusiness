@@ -235,6 +235,8 @@ HeadはLOD0を先に生成し、その`Coefficient.json`のpath/SHAをLOD1/2の�
 
 候補の再ビルドでは、`--local-pack-cache <前回の分割ZIPのフォルダ>`で入力と全収録ファイルを照合し、同じZIPをハードリンクで共有します。再利用したZIPは今回の配布先に登録されます。
 
+分割ZIPを共有フォルダーへ移した後は、`stage --archived-packs <ZIPの保存先>`を使います。既存の配布パック一覧と各ZIPのSHA-256を照合し、保存先から直接アップロードします。
+
 配布ファイル名、タグ、配布先、リリース名と説明は、[resource-package.json](resource-package.json)で管理します。公開には生成した公開設定を使い、`validate_resource_release`でこの設定との一致を検査します。
 
 

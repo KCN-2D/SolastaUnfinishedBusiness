@@ -271,7 +271,7 @@ function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$Publ
         }
         $receiptPath = Join-Path $script:AssetAuthoringWorkspace "ModelReleaseReceipts/$tag.json"
         if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
-            throw 'Publish and verify the model release referenced by this branch before pushing it.'
+            throw "Publish and verify the model release referenced by this branch: $tag."
         }
         $receipt = Read-GtObject $receiptPath
         if ($receipt.status -cne 'PASS_PUBLISHED_MODEL_RESOURCES' -or $receipt.tag -cne $tag -or
@@ -281,7 +281,7 @@ function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$Publ
         foreach ($path in $catalog, $packs) {
             $name = [IO.Path]::GetFileName($path)
             if ($receipt.metadataBlobs.$name -cne [string](Invoke-GtGit @('rev-parse', "${PublishedCommit}:$path"))) {
-                throw "The published model metadata differs from the pushing commit: $name"
+                throw "The published model metadata differs from the distribution commit: $name"
             }
         }
     }

@@ -189,6 +189,12 @@ def stage(api, workspace, args, expected, receipt_path):
     def consume(pack, path):
         ensure_draft()
         row = dict(name=pack['file'], bytes=pack['bytes'], sha256=pack['sha256'])
+        saved = live_assets.get(row['name'])
+        if path is None and args.archived_packs is not None and (saved is None or saved['state'] != 'uploaded'):
+            # The package index already identifies the archive. Keep the retained copy in place.
+            path = args.archived_packs / row['name']
+            if path.is_symlink() or not path.is_file() or asset_record(path) != row:
+                raise ValueError('The archived model pack differs from the verified package: ' + row['name'])
         upload_asset(api, release['id'], row, path, live_assets)
         print('Verified draft pack', row['name'], flush=True)
 
@@ -294,6 +300,8 @@ def main():
     draft.add_argument('--previous-packs', type=Path)
     draft.add_argument('--mesh-authoring', type=Path)
     draft.add_argument('--retire-render-material', action='append', default=[])
+    draft.add_argument('--archived-packs', type=Path,
+                       help='Read missing ZIPs from an archive using the existing workspace pack index.')
     final = commands.add_parser('publish')
     final.add_argument('--commit', required=True)
     args = parser.parse_args()

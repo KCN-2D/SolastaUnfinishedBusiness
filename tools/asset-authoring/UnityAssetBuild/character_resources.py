@@ -1256,7 +1256,7 @@ def groom_limb_bone(name):
                for side in ('L', 'R') for part in ('Clavicle', 'UpperArm', 'Forearm', 'Hand'))
 
 
-def retarget_groom_skin(file, trees, groom_meshes, *, beard):
+def retarget_groom_skin(file, trees, groom_meshes, *, beard, scalp=False):
     """Move groom weights to the central skeleton and keep their rest frames."""
     from itertools import product
     from functools import lru_cache
@@ -1272,6 +1272,8 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
         return file.objects[local_id(transform['m_GameObject'])].peek_name()
 
     def moves_with_equipment(name):
+        if scalp:
+            return name == 'Bip001 Neck'
         if beard:
             return name.startswith('Bip001 Spine') or name == 'Bip001 Neck'
         return groom_limb_bone(name)
@@ -1281,6 +1283,60 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
 
     def vector(point):
         return dict(zip('xyz', map(float, point)))
+
+    def scalp_amount(position, axis):
+        # The head pivot is near the jaw. Ease the skull onto the head bone
+        # while retaining the neck influence on the hair that hangs below it.
+        amount = float(np.clip((np.dot(position, axis) + .23) / .28, 0, 1))
+        return amount * amount * (3 - 2 * amount)
+
+    def move_weight(weight, destination, frame, normal):
+        return dict(weight=weight['weight'], parentIndex=destination,
+            localPos=vector(frame[:3, :3] @ xyz(weight['localPos']) + frame[:3, 3]),
+            localNor=vector(normal @ xyz(weight['localNor'])),
+            localTan=vector(frame[:3, :3] @ xyz(weight['localTan'])))
+
+    def scalp_axis(frame):
+        neck = frame[:3, 3]
+        square = float(neck @ neck)
+        if not np.isfinite(square) or square < 1e-8:
+            raise ValueError('A scalp groom has no separate head and neck pivot.')
+        return -neck / square
+
+    def retarget_virtual_scalp(data, transfers):
+        axes = {parent: scalp_axis(frame) for parent, (_, frame, _) in transfers.items()}
+        original = data['vertexWeightList']
+        info, weights, moved = [], [], 0
+        for packed in data['vertexInfoList']:
+            count, start = packed >> 28, packed & 0x0fffffff
+            if count == 0 or start + count > len(original):
+                raise ValueError('A scalp groom has an incomplete virtual weight packet.')
+            packet = []
+            for weight in original[start:start + count]:
+                parent = weight['parentIndex']
+                if parent not in transfers or weight['weight'] <= 0:
+                    packet.append(weight)
+                    continue
+                destination, frame, normal = transfers[parent]
+                head = move_weight(weight, destination, frame, normal)
+                amount = scalp_amount(xyz(head['localPos']), axes[parent])
+                if amount == 0:
+                    packet.append(weight)
+                    continue
+                if amount < 1:
+                    packet.append(dict(weight, weight=weight['weight'] * (1 - amount)))
+                head['weight'] *= amount
+                packet.append(head)
+                moved += 1
+            if len(packet) > 15 or len(weights) >= 1 << 28:
+                raise ValueError('A scalp correction exceeds a virtual weight packet.')
+            info.append((len(packet) << 28) | len(weights))
+            weights.extend(packet)
+        if moved:
+            data['vertexInfoList'] = info
+            data['vertexWeightList'] = weights
+        return moved
+
 
     palettes = {}
     for obj in file.objects.values():
@@ -1300,12 +1356,13 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
     names_by_mesh = {mesh_id: [bone_name(bone) for bone in bones] for mesh_id, bones in palettes.items()}
     drivers = {mesh_id: [index for index, name in enumerate(names) if moves_with_equipment(name)]
                for mesh_id, names in names_by_mesh.items()}
-    drivers = {mesh_id: indices for mesh_id, indices in drivers.items() if indices}
+    drivers = {mesh_id: indices for mesh_id, indices in drivers.items()
+               if indices and (not scalp or names_by_mesh[mesh_id].count('Bip001 Head') == 1)}
     if not drivers:
         return [], {}
 
     # All detail levels and their shared simulation must use the same skeleton role.
-    receivers = {'Bip001 Head'} if beard else {'Bip001 Neck', 'Bip001 Spine2', 'Bip001 Head'}
+    receivers = {'Bip001 Head'} if beard or scalp else {'Bip001 Neck', 'Bip001 Spine2', 'Bip001 Head'}
     for mesh_id in drivers:
         names = names_by_mesh[mesh_id]
         receivers.intersection_update(name for name in names if names.count(name) == 1)
@@ -1345,6 +1402,10 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
         poses = np.array([[[row[f'e{r}{c}'] for c in range(4)] for r in range(4)] for row in bind])
         transfers = {i: poses[destination] @ np.linalg.inv(poses[i]) for i in source_indices}
         transforms[mesh_id] = {bones[i]: (bones[destination], frame) for i, frame in transfers.items()}
+        if scalp:
+            if len(transfers) != 1:
+                raise ValueError('A scalp groom must use one neck pivot.')
+            axis = scalp_axis(next(iter(transfers.values())))
 
         data = tree['m_VertexData']
         count = data['m_VertexCount']
@@ -1368,17 +1429,36 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
         changed = np.flatnonzero((np.isin(indices, source_indices) & (weights > 0)).any(axis=1))
         if not len(changed):
             continue
-        for vertex in changed:
+        if scalp:
+            positions = np.asarray(helper.m_Vertices)
+            points = positions[changed] @ poses[destination, :3, :3].T + poses[destination, :3, 3]
+            influence = [scalp_amount(point, axis) for point in points]
+        else:
+            influence = [1.] * len(changed)
+        moved = 0
+        for vertex, amount in zip(changed, influence, strict=True):
+            if amount == 0:
+                continue
             merged = defaultdict(float)
             for bone, value in zip(indices[vertex], weights[vertex], strict=True):
                 if value > 0:
-                    merged[destination if bone in source_indices else int(bone)] += float(value)
+                    if bone in source_indices:
+                        merged[destination] += float(value) * amount
+                        if amount < 1:
+                            merged[int(bone)] += float(value) * (1 - amount)
+                    else:
+                        merged[int(bone)] += float(value)
             total = sum(merged.values())
             if not np.isclose(total, 1, atol=1e-5, rtol=0):
                 raise ValueError('A groom has non-normalized skin weights.')
             order = sorted(merged, key=lambda bone: (-merged[bone], bone))
+            if len(order) > 4:
+                raise ValueError('A groom exceeds its four inline skin influences.')
             indices[vertex] = order + [0] * (4 - len(order))
             weights[vertex] = [merged[bone] / total for bone in order] + [0.] * (4 - len(order))
+            moved += 1
+        if not moved:
+            continue
         data['m_DataSize'] = bytes(raw)
 
         bounds = tree['m_BonesAABB']
@@ -1388,12 +1468,12 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
             low, high = xyz(bounds[destination]['m_Min']), xyz(bounds[destination]['m_Max'])
             for index, frame in transfers.items():
                 corners = np.array(list(product(*zip(xyz(bounds[index]['m_Min']), xyz(bounds[index]['m_Max'])))))
-                moved = corners @ frame[:3, :3].T + frame[:3, 3]
-                low = np.minimum(low, moved.min(axis=0))
-                high = np.maximum(high, moved.max(axis=0))
+                transformed = corners @ frame[:3, :3].T + frame[:3, 3]
+                low = np.minimum(low, transformed.min(axis=0))
+                high = np.maximum(high, transformed.max(axis=0))
             bounds[destination] = dict(m_Min=vector(low), m_Max=vector(high))
         obj.save_typetree(tree)
-        row = dict(object=mesh_id, mesh=tree['m_Name'], changedVertices=int(len(changed)))
+        row = dict(object=mesh_id, mesh=tree['m_Name'], changedVertices=moved)
         if not beard:
             row['receiver'] = receiver
         meshes.append(row)
@@ -1414,21 +1494,22 @@ def retarget_groom_skin(file, trees, groom_meshes, *, beard):
             transfers[index] = (bones.index(destination), frame, np.linalg.inv(frame[:3, :3]).T)
         if data_id in virtuals:
             raise ValueError('A retargeted groom simulation has duplicate virtual owners.')
+        if scalp:
+            moves = retarget_virtual_scalp(trees[data_id], transfers)
+            if moves:
+                virtuals[data_id] = moves
+            continue
         moves = 0
         for weight in trees[data_id]['vertexWeightList']:
             transfer = transfers.get(weight['parentIndex'])
             if transfer is None:
                 continue
             destination, frame, normal = transfer
-            weight['localPos'] = vector(frame[:3, :3] @ xyz(weight['localPos']) + frame[:3, 3])
-            weight['localNor'] = vector(normal @ xyz(weight['localNor']))
-            weight['localTan'] = vector(frame[:3, :3] @ xyz(weight['localTan']))
-            weight['parentIndex'] = destination
+            weight.update(move_weight(weight, destination, frame, normal))
             moves += 1
         if moves:
             virtuals[data_id] = moves
     return meshes, virtuals
-
 
 def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     """Save one bounded, resumable groom frame update without re-encoding textures."""
@@ -1441,7 +1522,9 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     if beard_skin_only:identity['beardSkinOnly']=True
     hair_skin_only=job.get('hairSkinOnly',False)
     if hair_skin_only:identity['hairSkinOnly']=True
-    skin_only = beard_skin_only or hair_skin_only
+    scalp_skin_only=job.get('scalpSkinOnly',False)
+    if scalp_skin_only:identity['scalpSkinOnly']=True
+    skin_only = beard_skin_only or hair_skin_only or scalp_skin_only
     reuses_surface=cloth_only or skin_only
     preserve_attachments=job.get('preserveClothAttachments',False)
     if preserve_attachments:identity['preserveClothAttachments']=True
@@ -1531,7 +1614,7 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
                                                    preserve_attachments=preserve_attachments)
     if skin_only:
         meshes, virtuals = retarget_groom_skin(file, trees, groom_mesh_identifiers(file, include_native_lods=True),
-                                              beard=beard_skin_only)
+                                              beard=beard_skin_only, scalp=scalp_skin_only)
         changed.update({row['object']: file.objects[row['object']].data for row in meshes})
         cloth = sorted(virtuals)
     else:
@@ -1565,6 +1648,7 @@ def refine_groom_resource_frames(job: dict[str, Any]) -> dict[str, Any]:
     if cloth_only:result['clothContinuity']=continuity
     if beard_skin_only:result['headSkinAnchors']=virtuals
     if hair_skin_only:result['centralSkinAnchors']=virtuals
+    if scalp_skin_only:result['scalpSkinAnchors']=virtuals
     receipt.parent.mkdir(parents=True,exist_ok=True)
     receipt.write_text(json.dumps(result,separators=(',',':'))+'\n',encoding='utf-8')
     return result

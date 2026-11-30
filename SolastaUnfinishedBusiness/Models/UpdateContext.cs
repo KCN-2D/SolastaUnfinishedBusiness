@@ -67,7 +67,7 @@ internal static class UpdateContext
     private static string _characterModelModalLanguage;
 
     private static bool OwnsCharacterModelModal => _characterModelModal &&
-        _characterModelModal.MessageCancelled == UseStandardCharacterModels;
+        _characterModelModal.MessageCancelled == SettingsContext.UseStandardCharacterModels;
 
     internal static bool IsCharacterModelModal(MessageModal modal) =>
         modal && modal == _characterModelModal && OwnsCharacterModelModal;
@@ -81,14 +81,11 @@ internal static class UpdateContext
         }
         else
         {
-            UseStandardCharacterModels();
+            SettingsContext.UseStandardCharacterModels();
             CloseCharacterModelModal();
         }
         return true;
     }
-
-    private static void UseStandardCharacterModels() =>
-        SettingsContext.GuiModManagerInstance.EnableCustomFaces = false;
 
     private static void RetryCharacterModels() => RacesContext.RetryCharacterModels();
 
@@ -128,9 +125,8 @@ internal static class UpdateContext
             modal.Show(failed ? MessageModal.Severity.Serious3 : MessageModal.Severity.Informative1,
                 "Setting/&EnableCustomFacesTitle", RacesContext.CharacterModelPreparationStatus,
                 failed ? "ModUi/&CharacterModelsRetryTitle" : string.Empty,
-                "ModUi/&CharacterModelsUseStandard", RetryCharacterModels, UseStandardCharacterModels,
+                "ModUi/&CharacterModelsUseStandard", RetryCharacterModels, SettingsContext.UseStandardCharacterModels,
                 true, true, false, false);
-            ((GuiPanel)modal).Show(true);
             _characterModelModalProgress = -2;
         }
         if (_characterModelModalProgress == progress && _characterModelModalFailed == failed &&

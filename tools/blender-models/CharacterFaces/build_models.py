@@ -3143,12 +3143,14 @@ def validate_prepared_resource(row,assembly,verified):
                     raise ValueError('A groom vertex field lost its preceding resource ownership.')
                 validate_groom_vertex_frames(operation)
                 expected=operation['sha256']
-            elif kind in ('groom-beard-head-skin', 'groom-hair-central-skin'):
+            elif kind in ('groom-beard-head-skin', 'groom-hair-central-skin', 'groom-hair-scalp-skin'):
                 import tempfile
                 import character_resources as resources
-                beard = kind == 'groom-beard-head-skin'
-                option = 'beardSkinOnly' if beard else 'hairSkinOnly'
-                anchors = 'headSkinAnchors' if beard else 'centralSkinAnchors'
+                option, anchors = {
+                    'groom-beard-head-skin': ('beardSkinOnly', 'headSkinAnchors'),
+                    'groom-hair-central-skin': ('hairSkinOnly', 'centralSkinAnchors'),
+                    'groom-hair-scalp-skin': ('scalpSkinOnly', 'scalpSkinAnchors'),
+                }[kind]
                 for reference in operation['authority']['inputs']:pinned(reference)
                 before=pinned(operation['source'])
                 after=pinned(operation['target'])
@@ -11009,11 +11011,14 @@ def prepare_groom_frame_resources():
     parser.add_argument('--texture-report',type=Path)
     parser.add_argument('--equipment-profile', type=Path, help='Apply the equipment fits from a groom design.')
     parser.add_argument('--files',nargs='*',default=[])
-    parser.add_argument('--shader-only',action='store_true')
-    parser.add_argument('--shared-atlas-only',action='store_true',help='Update the shared atlas textures declared in the build report.')
+    shared_parts = parser.add_mutually_exclusive_group()
+    shared_parts.add_argument('--shader-only',action='store_true')
+    shared_parts.add_argument('--shared-atlas-only',action='store_true',
+        help='Update the shared atlas and, if supplied, the validated shader.')
     skin_group = parser.add_mutually_exclusive_group()
     skin_group.add_argument('--beard-skin-only',action='store_true',help='Bind torso-weighted beard roots and tips to the head.')
     skin_group.add_argument('--hair-skin-only',action='store_true',help='Bind hair influenced by the arms to the central skeleton.')
+    skin_group.add_argument('--hair-scalp-only',action='store_true',help='Bind the scalp and its cloth anchors to the head.')
     parser.add_argument('--preset-only',action='store_true')
     parser.add_argument('--cloth-continuity-only',action='store_true')
     parser.add_argument('--preserve-cloth-attachments',action='store_true')
@@ -11023,10 +11028,11 @@ def prepare_groom_frame_resources():
     args=parser.parse_args()
     if bool(args.shader_report)!=bool(args.shader_validation):raise ValueError('A new groom shader requires both its build report and validation.')
     if args.shader_only and args.shader_report is None:raise ValueError('A shader-only update requires a new shader report and validation.')
-    if args.shared_atlas_only and (args.texture_report is None or args.shader_report or args.files or
+    if args.shared_atlas_only and (args.texture_report is None or args.files or
                                   args.before_preset or args.equipment_profile):
         parser.error('Use --shared-atlas-only with the compiled atlas report and its existing groom catalog.')
-    skin_option = 'beardSkinOnly' if args.beard_skin_only else 'hairSkinOnly' if args.hair_skin_only else None
+    skin_option = ('beardSkinOnly' if args.beard_skin_only else 'hairSkinOnly' if args.hair_skin_only else
+                   'scalpSkinOnly' if args.hair_scalp_only else None)
     if skin_option and (args.shader_report or args.texture_report or args.preset_only or args.before_preset or
                         args.cloth_continuity_only or args.equipment_profile):
         parser.error('Use the skin-only option with an existing groom catalog and optional file selection.')
@@ -11203,6 +11209,8 @@ def prepare_groom_frame_resources():
                     kind='groom-beard-head-skin'
                 elif args.hair_skin_only:
                     kind='groom-hair-central-skin'
+                elif args.hair_scalp_only:
+                    kind='groom-hair-scalp-skin'
                 else:
                     kind='groom-cloth-continuity' if args.cloth_continuity_only else 'groom-vertex-normal-frame'
                 row.update(sha256=result['sha256'],bytes=result['bytes'],allRetainedObjectFieldsExactAfterReferenceRebasing=False)
@@ -11289,14 +11297,19 @@ def prepare_groom_frame_resources():
         shader=dict(file=shader_name,sha256=proofs[shader_name]['sha256']),review='pending')
     if shader_proof is not None:finishing['shader']['changedObject']=shader_proof['changedObject']
     if shader_reuse is not None:finishing['shader']['retainedSource']=shader_reuse
+    if args.shader_only or (args.shared_atlas_only and shader_proof is not None):
+        assembly['groomShaderFinishing']=dict(finishing)
     if texture_receipt is not None:finishing['textures']=texture_receipt
-    if args.shader_only:assembly['groomShaderFinishing']=finishing
-    elif args.shared_atlas_only:assembly['groomSharedAtlas']=finishing
+    if args.shared_atlas_only:assembly['groomSharedAtlas']=finishing
     elif skin_option:
-        anchors = 'headSkinAnchors' if args.beard_skin_only else 'centralSkinAnchors'
+        anchors, owner = {
+            'beardSkinOnly': ('headSkinAnchors', 'beardHeadSkin'),
+            'hairSkinOnly': ('centralSkinAnchors', 'hairCentralSkin'),
+            'scalpSkinOnly': ('scalpSkinAnchors', 'hairScalpSkin'),
+        }[skin_option]
         finishing['changedFiles']=sorted(row['file'] for row in completed if row['meshes'] or row[anchors])
         finishing['simulations']=sum(len(row[anchors]) for row in completed)
-        assembly['beardHeadSkin' if args.beard_skin_only else 'hairCentralSkin']=finishing
+        assembly[owner]=finishing
     elif args.cloth_continuity_only:
         finishing['changedFiles']=sorted(row['file'] for row in completed if row['clothContinuity'])
         changes = [change for row in completed for change in row['clothContinuity'].values()]
@@ -11304,7 +11317,7 @@ def prepare_groom_frame_resources():
         finishing['attachmentBoundaries'] = sum(len(change.get('attachmentBoundaries', ())) for change in changes)
         finishing['fixedAnchorFrames'] = sum(len(change.get('fixedAnchorFrames', ())) for change in changes)
         assembly['groomClothContinuity']=finishing
-    elif not args.preset_only and not profiles:
+    elif not args.shader_only and not args.preset_only and not profiles:
         assembly['groomVertexFrames']=dict(prior_frames,**finishing)
         assembly['groomVertexFrames'].update(files=sorted(prior_files|selected),meshes=prior_frames.get('meshes',0)+finishing['meshes'])
     if profiles:
@@ -11319,6 +11332,8 @@ def prepare_groom_frame_resources():
         status = 'PREPARED_BEARD_HEAD_SKIN_REVIEW_PENDING'
     elif args.hair_skin_only:
         status = 'PREPARED_HAIR_CENTRAL_SKIN_REVIEW_PENDING'
+    elif args.hair_scalp_only:
+        status = 'PREPARED_HAIR_SCALP_SKIN_REVIEW_PENDING'
     else:
         status = 'PREPARED_GROOM_MATERIALS_REVIEW_PENDING' if args.preset_only or profiles else 'PREPARED_GROOM_VERTEX_FRAMES_REVIEW_PENDING'
     write(output/'Preparation.json',dict(status=status,**finishing))

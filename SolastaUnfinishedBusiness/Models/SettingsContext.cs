@@ -10,6 +10,17 @@ public static class SettingsContext
     internal static GuiModManager GuiModManagerInstance { get; } = new();
     internal static InputModManager InputModManagerInstance { get; } = new();
 
+    internal static void UseStandardCharacterModels()
+    {
+        GuiModManagerInstance.EnableCustomFaces = false;
+        foreach (var checkbox in UnityEngine.Object.FindObjectsOfType<SettingCheckboxItem>())
+        {
+            if (checkbox.Setting is { PropertyName: nameof(GuiModManager.EnableCustomFaces) } setting &&
+                ReferenceEquals(setting.Provider, GuiModManagerInstance))
+                checkbox.Refresh();
+        }
+    }
+
     internal static Setting[] GetExtendedSettingList(IService serviceProvider, Setting[] __result, bool sortByPriority)
     {
         return serviceProvider switch

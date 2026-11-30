@@ -10,6 +10,8 @@ namespace SolastaUnfinishedBusiness.Models;
 
 internal static partial class RacesContext
 {
+    private static readonly SemaphoreSlim SurfaceContactWorkers = new(2, 2);
+
     private static int[] SurfaceTriangles(Mesh mesh, SkinnedMeshRenderer renderer, bool skin) =>
         ReadSurfaceTriangles(mesh, SurfaceSubMeshes(mesh, renderer, skin));
 
@@ -54,7 +56,7 @@ internal static partial class RacesContext
         private readonly List<Triangle> _triangles = [];
 
         private readonly struct Triangle(Vector3 origin, Vector3 first, Vector3 second, Vector3 normal,
-            Vector3Int vertices)
+            Vector3 minimum, Vector3 maximum, Vector3Int vertices)
         {
             internal readonly Vector3 Origin = origin;
             internal readonly Vector3 First = first;
@@ -63,6 +65,8 @@ internal static partial class RacesContext
             internal readonly float FirstSquared = first.sqrMagnitude;
             internal readonly float SecondSquared = second.sqrMagnitude;
             internal readonly float Product = Vector3.Dot(first, second);
+            internal readonly Vector3 Minimum = minimum;
+            internal readonly Vector3 Maximum = maximum;
             internal readonly Vector3Int Vertices = vertices;
         }
 
@@ -75,21 +79,28 @@ internal static partial class RacesContext
                 var a = points[indices[index]];
                 var b = points[indices[index + 1]];
                 var c = points[indices[index + 2]];
-                var minimum = Vector3.Min(a, Vector3.Min(b, c)) - margin;
-                var maximum = Vector3.Max(a, Vector3.Max(b, c)) + margin;
+                var triangleMinimum = Vector3.Min(a, Vector3.Min(b, c));
+                var triangleMaximum = Vector3.Max(a, Vector3.Max(b, c));
+                var minimum = triangleMinimum - margin;
+                var maximum = triangleMaximum + margin;
                 if (region is { } bounds)
                 {
                     minimum = Vector3.Max(minimum, bounds.min);
                     maximum = Vector3.Min(maximum, bounds.max);
                     if (minimum.x > maximum.x || minimum.y > maximum.y || minimum.z > maximum.z) continue;
                 }
-                var cross = Vector3.Cross(b - a, c - a);
+                var first = b - a;
+                var second = c - a;
+                var cross = Vector3.Cross(first, second);
                 var area = cross.magnitude;
                 if (area < 1e-9f) continue;
                 var low = Cell(minimum);
                 var high = Cell(maximum);
                 var ordinal = _triangles.Count;
-                _triangles.Add(new Triangle(a, b - a, c - a, cross / area,
+                // Barycentric edge tolerance also permits a small extension past these bounds.
+                var padding = Vector3.one * (1e-6f + (first.magnitude + second.magnitude) * .000025f);
+                _triangles.Add(new Triangle(a, first, second, cross / area,
+                    triangleMinimum - padding, triangleMaximum + padding,
                     new Vector3Int(indices[index], indices[index + 1], indices[index + 2])));
                 for (var x = low.x; x <= high.x; x++)
                 for (var y = low.y; y <= high.y; y++)
@@ -126,9 +137,18 @@ internal static partial class RacesContext
             anchor = default;
             if (!_cells.TryGetValue(Cell(point), out var candidates)) return false;
             var useDirection = direction.sqrMagnitude > 0f;
+            var extent = Vector3.one * (outermost ? outermostReach : _reach);
+            if (useDirection)
+                extent = new Vector3(Mathf.Abs(direction.x) * extent.x, Mathf.Abs(direction.y) * extent.y,
+                    Mathf.Abs(direction.z) * extent.z);
+            var lower = point - extent;
+            var upper = point + extent;
             foreach (var index in candidates)
             {
                 var triangle = _triangles[index];
+                if (triangle.Minimum.x > upper.x || triangle.Maximum.x < lower.x ||
+                    triangle.Minimum.y > upper.y || triangle.Maximum.y < lower.y ||
+                    triangle.Minimum.z > upper.z || triangle.Maximum.z < lower.z) continue;
                 var ray = useDirection ? direction : triangle.Normal;
                 var alignment = Vector3.Dot(triangle.Normal, ray);
                 if (alignment < (outermost ? .35f : .55f)) continue;
@@ -160,42 +180,73 @@ internal static partial class RacesContext
     private const float WardrobeReach = .024f;
     private const float CollarMotionClearance = .010f;
 
-    private static (Vector3[] Positive, Vector3[] Negative) WardrobeClearanceFrames(
-        BodyShapeRenderer skin, Mesh mesh, IReadOnlyList<(BodyShapeRenderer Row, Mesh Mesh)> wardrobe, float neutral)
+    private sealed class WardrobeSurface(int[] triangles, Vector3[] neutral, Vector3[] upper, Vector3[] lower)
+    {
+        internal readonly int[] Triangles = triangles;
+        internal readonly Vector3[] Neutral = neutral, Upper = upper, Lower = lower;
+    }
+
+    private sealed class WardrobeContactInput(WardrobeSurface skin, Vector3[] vertices, Vector3[] normals,
+        bool headAttachment, List<WardrobeSurface> garments)
+    {
+        internal readonly WardrobeSurface Skin = skin;
+        internal readonly Vector3[] Vertices = vertices, Normals = normals;
+        internal readonly bool HeadAttachment = headAttachment;
+        internal readonly List<WardrobeSurface> Garments = garments;
+    }
+
+    private static WardrobeContactInput CaptureWardrobeContact(
+        BodyShapeRenderer skin, Mesh mesh, IReadOnlyList<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> wardrobe,
+        float neutral)
     {
         var triangles = SurfaceTriangles(mesh, skin.Renderer, true);
-        if (triangles.Length == 0) return default;
         var rest = ReadBodyShapeRest(mesh);
-        var neutralSkin = BodySurfaceAt(mesh, rest, skin.UseNativeFrame, neutral, neutral);
-        var region = new Bounds(neutralSkin[triangles[0]], Vector3.zero);
-        foreach (var index in triangles) region.Encapsulate(neutralSkin[index]);
-        region.Expand(WardrobeReach * 2f);
-        var neutralNormals = rest.Normals;
-        var upperSkin = neutral < 100f ? BodySurfaceAt(mesh, rest, skin.UseNativeFrame, 100f, neutral) : null;
-        var lowerSkin = neutral > 0f ? BodySurfaceAt(mesh, rest, skin.UseNativeFrame, 0f, neutral) : null;
-        var upperCorrection = new float[rest.Vertices.Length];
-        var lowerCorrection = new float[rest.Vertices.Length];
-        foreach (var (row, garment) in wardrobe)
+        var skinSurface = new WardrobeSurface(triangles, BodySurfaceAt(mesh, rest, skin.UseNativeFrame, neutral, neutral),
+            neutral < 100f ? BodySurfaceAt(mesh, rest, skin.UseNativeFrame, 100f, neutral) : null,
+            neutral > 0f ? BodySurfaceAt(mesh, rest, skin.UseNativeFrame, 0f, neutral) : null);
+        var garments = new List<WardrobeSurface>();
+        foreach (var (row, garment, toSkin) in wardrobe)
         {
             var garmentTriangles = SurfaceTriangles(garment, row.Renderer, false);
             if (garmentTriangles.Length == 0) continue;
             var garmentRest = ReadBodyShapeRest(garment);
-            if (!TryWardrobeFrame(row.Renderer, garmentRest, skin, rest, out var toSkin)) continue;
             Vector3[] GarmentAt(float value) => BodySurfaceAt(garment, garmentRest, row.UseNativeFrame, value, neutral)
                 .Select(toSkin.MultiplyPoint3x4).ToArray();
-            var neutralGarment = new ContactSurface(GarmentAt(neutral), garmentTriangles, WardrobeReach, region);
-            if (neutralGarment.IsEmpty) continue;
-            Check(upperSkin, 100f, upperCorrection);
-            Check(lowerSkin, 0f, lowerCorrection);
+            garments.Add(new WardrobeSurface(garmentTriangles, GarmentAt(neutral),
+                skinSurface.Upper != null ? GarmentAt(100f) : null, skinSurface.Lower != null ? GarmentAt(0f) : null));
+        }
+        return new WardrobeContactInput(skinSurface, rest.Vertices, rest.Normals, skin.HeadAttachment, garments);
+    }
 
-            void Check(Vector3[] posed, float endpoint, float[] correction)
+    private static (Vector3[] Positive, Vector3[] Negative) WardrobeClearanceFrames(
+        WardrobeContactInput input, CancellationToken cancellation)
+    {
+        var triangles = input.Skin.Triangles;
+        if (triangles.Length == 0) return default;
+        var neutralSkin = input.Skin.Neutral;
+        var region = new Bounds(neutralSkin[triangles[0]], Vector3.zero);
+        foreach (var index in triangles) region.Encapsulate(neutralSkin[index]);
+        region.Expand(WardrobeReach * 2f);
+        var neutralNormals = input.Normals;
+        var upperCorrection = new float[input.Vertices.Length];
+        var lowerCorrection = new float[input.Vertices.Length];
+        foreach (var garment in input.Garments)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var neutralGarment = new ContactSurface(garment.Neutral, garment.Triangles, WardrobeReach, region);
+            if (neutralGarment.IsEmpty) continue;
+            Check(input.Skin.Upper, garment.Upper, upperCorrection);
+            Check(input.Skin.Lower, garment.Lower, lowerCorrection);
+
+            void Check(Vector3[] posed, Vector3[] posedGarment, float[] correction)
             {
                 if (posed == null) return;
-                var endpointGarment = new ContactSurface(GarmentAt(endpoint), garmentTriangles, WardrobeReach, region);
+                var endpointGarment = new ContactSurface(posedGarment, garment.Triangles, WardrobeReach, region);
                 if (endpointGarment.IsEmpty) return;
-                var sampled = new bool[rest.Vertices.Length];
+                var sampled = new bool[input.Vertices.Length];
                 for (var index = 0; index < triangles.Length; index += 3)
                 {
+                    if ((index & 255) == 0) cancellation.ThrowIfCancellationRequested();
                     var a = triangles[index];
                     var b = triangles[index + 1];
                     var c = triangles[index + 2];
@@ -237,7 +288,7 @@ internal static partial class RacesContext
 
                 float Clearance(Vector3 from, Vector3 to, Vector3 direction)
                 {
-                    var clearance = WardrobeClearance + (skin.HeadAttachment ? CollarMotionClearance : 0f);
+                    var clearance = WardrobeClearance + (input.HeadAttachment ? CollarMotionClearance : 0f);
                     if (!endpointGarment.Project(to, direction, out var current, out _) ||
                         current < -clearance + .0003f ||
                         !neutralGarment.Project(from, direction, out var previous, out _) || previous > -.0003f ||
@@ -255,7 +306,7 @@ internal static partial class RacesContext
         {
             if (!correction.Any(value => value > 0f)) return null;
             var welded = new Dictionary<Vector3, int>();
-            var groups = rest.Vertices.Select((point, index) =>
+            var groups = input.Vertices.Select((point, index) =>
             {
                 if (!welded.TryGetValue(point, out var primary)) welded.Add(point, primary = index);
                 correction[primary] = Mathf.Max(correction[primary], correction[index]);
@@ -264,11 +315,11 @@ internal static partial class RacesContext
             var eased = (float[])correction.Clone();
             foreach (var (first, last) in BodyShapeEdges(triangles, groups).Keys)
             {
-                var fade = Vector3.Distance(rest.Vertices[first], rest.Vertices[last]) * .8f;
+                var fade = Vector3.Distance(input.Vertices[first], input.Vertices[last]) * .8f;
                 eased[first] = Mathf.Max(eased[first], correction[last] - fade);
                 eased[last] = Mathf.Max(eased[last], correction[first] - fade);
             }
-            return rest.Vertices.Select((_, index) =>
+            return input.Vertices.Select((_, index) =>
                 -neutralNormals[groups[index]].normalized * eased[groups[index]]).ToArray();
         }
     }
@@ -1321,8 +1372,12 @@ internal static partial class RacesContext
         var exterior = new float[points.Length];
         var upperLip = beard ? new float[points.Length] : null;
         var beardRim = beard ? new bool[points.Length] : null;
+        var scalpRim = beard ? null : new bool[points.Length];
+        var scalpSupport = beard ? null : new float[points.Length];
         var chinInset = beard ? new float[points.Length] : null;
         var chinRegion = beard ? new float[points.Length] : null;
+        var across = ((Vector3)anatomy.GetRow(0)).normalized;
+        var up = ((Vector3)anatomy.GetRow(1)).normalized;
         var forward = ((Vector3)anatomy.GetRow(2)).normalized;
         var inverse = toSkin.inverse;
         var toSkinNormals = inverse.transpose;
@@ -1347,7 +1402,24 @@ internal static partial class RacesContext
             }
             if (!surface.Project(points[vertex], Vector3.zero, out var gap, out var normal)) continue;
             var local = anatomy.MultiplyPoint3x4(points[vertex] - normal * gap);
-            if (!beard && local.y <= .32f && (local.y <= -.38f || local.z >= -.42f)) continue;
+            if (!beard)
+            {
+                var scalp = ScalpInfluence(local);
+                if (scalp == 0f && local.y <= .32f && (local.y <= -.38f || local.z >= -.42f)) continue;
+                if (scalp > 0f)
+                {
+                    var outward = ScalpOutward(points[vertex]);
+                    if (Vector3.Dot(normal, outward) >= .5f &&
+                        surface.ProjectOutermost(points[vertex], outward, .016f, out var shellGap))
+                    {
+                        directions[vertex] = outward;
+                        scalpSupport[vertex] = scalp;
+                        skinNormals[vertex] = normal;
+                        gaps[vertex] = shellGap;
+                        continue;
+                    }
+                }
+            }
             directions[vertex] = normal;
             skinNormals[vertex] = normal;
             gaps[vertex] = gap;
@@ -1373,8 +1445,10 @@ internal static partial class RacesContext
                 Vector3.Dot(skinNormals[first], skinNormals[last]) < .5f) continue;
             // Closed hair caps can use the near-scalp band of their shell as an attachment.
             var scalp = !beard && Mathf.Max(Mathf.Abs(gaps[first]), Mathf.Abs(gaps[last])) < .006f;
+            var rim = !beard && edge.Value == 1 && SeatsScalpRim(first) && SeatsScalpRim(last);
+            if (rim) scalpRim[first] = scalpRim[last] = true;
             if (edge.Value != 1 && !scalp ||
-                Mathf.Min(Mathf.Abs(gaps[first]), Mathf.Abs(gaps[last])) > (beard ? .011f : .008f)) continue;
+                !rim && Mathf.Min(Mathf.Abs(gaps[first]), Mathf.Abs(gaps[last])) > (beard ? .011f : .008f)) continue;
             distance[first] = distance[last] = 0f;
         }
         var attachedEdges = edges.Keys.Where(edge => directions[edge.Item1] != Vector3.zero &&
@@ -1405,7 +1479,8 @@ internal static partial class RacesContext
         {
             var lip = upperLip?[index] ?? 0f;
             var chin = chinInset?[index] ?? 0f;
-            if (distance[index] >= reach && lip == 0f && chin == 0f) continue;
+            var scalp = scalpSupport?[index] ?? 0f;
+            if (distance[index] >= reach && lip == 0f && chin == 0f && scalp == 0f) continue;
             var falloff = Mathf.SmoothStep(0f, 1f, distance[index] / reach);
             var outside = exterior[index];
             // Seat the inner edge while giving the outward-facing strands room above the skin.
@@ -1418,6 +1493,18 @@ internal static partial class RacesContext
                 ? Mathf.Min(minimum - gap, .006f) * outside
                 : -Mathf.Clamp(gap - maximum, 0f, beard ? .009f : .006f);
             amount *= 1f - falloff;
+            if (scalp > 0f)
+            {
+                // The cap keeps its thickness. Seat its open rim while allowing
+                // the outer surface enough room for skinning and animation.
+                var rim = scalpRim[index];
+                var capClearance = ScalpCoverClearance(anatomy.MultiplyPoint3x4(points[index]));
+                var lower = Mathf.Lerp(-.0007f, rim ? .0004f : capClearance, outside);
+                var upper = Mathf.Lerp(.0005f, .0015f, outside);
+                var target = rim ? Mathf.Clamp(gap, lower, upper) : Mathf.Max(gap, lower);
+                var adjustment = Mathf.Clamp(target - gap, -.008f, .006f);
+                amount = Mathf.Lerp(amount, adjustment, scalp);
+            }
             if (lip > 0f)
             {
                 // Tuck the open rim into the upper-lip skin. Leave enough depth for
@@ -1435,8 +1522,8 @@ internal static partial class RacesContext
         LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
             cancellation: cancellation, original: beforeInheritedFit);
         var repairedCards = beard
-            ? LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, forward,
-                point => UpperLipCardClearance(point, surface, anatomy, landmarks, forward), cancellation)
+            ? LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, _ => forward,
+                (point, direction) => UpperLipCardClearance(point, surface, anatomy, landmarks, direction), cancellation)
             : LiftHairCards();
         if (repairedCards)
             LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
@@ -1470,6 +1557,10 @@ internal static partial class RacesContext
         bool IsAttachment(int index) => directions[index] != Vector3.zero &&
             gaps[index] >= -.010f && gaps[index] <= (beard ? .018f : .014f);
 
+        // Rear-facing card borders can be visible coverage rather than the root.
+        bool SeatsScalpRim(int index) => scalpSupport[index] >= .35f &&
+            (exterior[index] < .45f || anatomy.MultiplyPoint3x4(points[index]).y > .75f);
+
         void SeatChinRim(int index)
         {
             var gap = gaps[index];
@@ -1497,32 +1588,37 @@ internal static partial class RacesContext
 
         bool LiftHairCards()
         {
-            var across = ((Vector3)anatomy.GetRow(0)).normalized;
-            var up = ((Vector3)anatomy.GetRow(1)).normalized;
             return LiftSide(across) | LiftSide(-across) |
-                   LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, up,
-                       point => ScalpCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), up), cancellation,
-                       point => ScalpLiftLimit(point, up));
+                   LiftGroomCards(points, triangles, groups, offsets, movable, toSkin, ScalpOutward,
+                       (point, direction) => ScalpCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), direction),
+                       cancellation, ScalpLiftLimit);
 
             bool LiftSide(Vector3 outward) => LiftGroomCards(points, triangles, groups, offsets, movable,
-                toSkin, outward, point =>
-                {
-                    var local = anatomy.MultiplyPoint3x4(point);
-                    return Mathf.Max(SideburnCardClearance(point, surface, local, outward),
-                        ScalpCardClearance(point, surface, local, outward));
-                }, cancellation, point => ScalpLiftLimit(point, outward));
+                toSkin, _ => outward, (point, direction) =>
+                    SideburnCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), direction), cancellation,
+                ScalpLiftLimit);
 
             float ScalpLiftLimit(Vector3 point, Vector3 outward)
             {
                 const float maximumLift = .0065f;
-                var scalp = ContactFade(.50f, .95f, anatomy.MultiplyPoint3x4(point).y);
+                var local = anatomy.MultiplyPoint3x4(point);
+                var scalp = ScalpInfluence(local);
                 if (scalp == 0f) return maximumLift;
                 // A buried midpoint can need clearance while the same card's rim is already seated.
                 var limit = surface.ProjectOutermost(point, outward, .017f, out var depth)
-                    ? Mathf.Clamp(.0025f - depth, 0f, maximumLift)
-                    : .0012f;
+                    ? Mathf.Clamp(ScalpCoverClearance(local) + .0018f - depth, 0f, maximumLift)
+                    : .0025f;
                 return Mathf.Lerp(maximumLift, limit, scalp);
             }
+        }
+
+        Vector3 ScalpOutward(Vector3 point)
+        {
+            var local = anatomy.MultiplyPoint3x4(point);
+            // The eye midpoint is in front of the scalp. Project outward from the skull,
+            // including rearward across the bun and nape instead of projecting toward the crown.
+            return (across * local.x + up * (local.y - .75f) +
+                    forward * (local.z + 2.3f)).normalized;
         }
     }
 
@@ -1613,12 +1709,21 @@ internal static partial class RacesContext
         return Mathf.Min(.006f, .0008f - depth) * ContactFade(.2f, .75f, lip);
     }
 
+    private static float RearScalpInfluence(Vector3 local) =>
+        ContactFade(-2.7f, -4.3f, local.z) * ContactFade(-2.5f, -1.55f, local.y);
+
+    private static float ScalpInfluence(Vector3 local) =>
+        Mathf.Max(ContactFade(.50f, 1.25f, local.y), RearScalpInfluence(local));
+
+    private static float ScalpCoverClearance(Vector3 local) => Mathf.Lerp(.0022f, .0032f, RearScalpInfluence(local));
+
     private static float ScalpCardClearance(Vector3 point, ContactSurface surface, Vector3 local, Vector3 outward)
     {
-        var scalp = ContactFade(.65f, 1.5f, local.y);
-        if (scalp == 0f || !surface.ProjectOutermost(point, outward, .010f, out var depth) || depth >= 0f)
+        var scalp = ScalpInfluence(local);
+        var clearance = ScalpCoverClearance(local) - .0007f;
+        if (scalp == 0f || !surface.ProjectOutermost(point, outward, .016f, out var depth) || depth >= clearance)
             return 0f;
-        return Mathf.Min(.0007f - depth, .006f) * scalp;
+        return Mathf.Min(clearance - depth, .006f) * scalp;
     }
 
     private static float SideburnCardClearance(Vector3 point, ContactSurface surface, Vector3 local, Vector3 outward)
@@ -1635,8 +1740,8 @@ internal static partial class RacesContext
     }
 
     private static bool LiftGroomCards(Vector3[] points, int[] triangles, int[] groups, Vector3[] offsets, bool[] movable,
-        Matrix4x4 toSkin, Vector3 outward, Func<Vector3, float> clearance, CancellationToken cancellation,
-        Func<Vector3, float> limit = null)
+        Matrix4x4 toSkin, Func<Vector3, Vector3> outwardAt, Func<Vector3, Vector3, float> clearance,
+        CancellationToken cancellation, Func<Vector3, Vector3, float> limit = null)
     {
         var fitted = points.Select((point, index) => point + toSkin.MultiplyVector(offsets[groups[index]])).ToArray();
         var correction = new float[points.Length];
@@ -1649,28 +1754,31 @@ internal static partial class RacesContext
             var first = fitted[a];
             var second = fitted[b];
             var third = fitted[c];
+            var center = (first + second + third) / 3f;
+            var outward = outwardAt(center);
             var normal = Vector3.Cross(second - first, third - first).normalized;
             if (Vector3.Dot(normal, outward) <= .2f) continue;
 
             // Between the vertices of a coarse card, the face can still cut through the visible strands.
-            var lift = clearance((first + second + third) / 3f);
-            lift = Mathf.Max(lift, clearance((first + second) * .5f));
-            lift = Mathf.Max(lift, clearance((second + third) * .5f));
-            lift = Mathf.Max(lift, clearance((third + first) * .5f));
+            var lift = clearance(center, outward);
+            lift = Mathf.Max(lift, clearance((first + second) * .5f, outward));
+            lift = Mathf.Max(lift, clearance((second + third) * .5f, outward));
+            lift = Mathf.Max(lift, clearance((third + first) * .5f, outward));
             if (lift == 0f) continue;
             correction[groups[a]] = Mathf.Max(correction[groups[a]], lift);
             correction[groups[b]] = Mathf.Max(correction[groups[b]], lift);
             correction[groups[c]] = Mathf.Max(correction[groups[c]], lift);
         }
 
-        var outwardInGroom = toSkin.inverse.MultiplyVector(outward);
+        var fromSkin = toSkin.inverse;
         var changed = false;
         for (var index = 0; index < correction.Length; index++)
         {
             if (correction[index] == 0f || movable != null && !movable[index]) continue;
-            var lift = limit == null ? correction[index] : Mathf.Min(correction[index], limit(fitted[index]));
-            if (lift == 0f) continue;
-            offsets[index] += outwardInGroom * lift;
+            var outward = outwardAt(fitted[index]);
+            var lift = limit == null ? correction[index] : Mathf.Min(correction[index], limit(fitted[index], outward));
+            if (lift == 0f || outward == Vector3.zero) continue;
+            offsets[index] += fromSkin.MultiplyVector(outward) * lift;
             changed = true;
         }
         return changed;

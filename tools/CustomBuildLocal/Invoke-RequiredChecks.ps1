@@ -119,8 +119,8 @@ try {
             $comparison = if ($gitWrite.amend) { 'HEAD^' } else { 'HEAD' }
             Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--cached','--name-only',$comparison,'--')) `
                 -PackageInputs @(Invoke-GtGit @('diff','--cached','--name-only','--diff-filter=ACMRT',$comparison,'--','SolastaUnfinishedBusiness/'))
-        } elseif ($gitWrite -and $gitWrite.action -eq 'push') {
-            $publishedCommit = if (-not $gitWrite.tagOnly) { $head } else { '' }
+        } elseif (($gitWrite -and $gitWrite.action -eq 'push') -or $eventName -eq 'Stop') {
+            $publishedCommit = if (-not $gitWrite -or -not $gitWrite.tagOnly) { $head } else { '' }
             Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--name-only',$base,$head,'--')) $publishedCommit `
                 -PackageInputs @(Invoke-GtGit @('diff','--name-only','--diff-filter=ACMRT',$base,$head,'--','SolastaUnfinishedBusiness/'))
         }

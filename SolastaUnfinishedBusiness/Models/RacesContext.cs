@@ -331,6 +331,7 @@ internal static partial class RacesContext
         if (!TryGetBodyShapeSelection(graphics, out var selection)) return true;
         var previous = graphics.GetComponent<BodyShapePresentation>();
         previous?.RestorePreview();
+        if (previous?.TryResumeWardrobeFit(graphics, selection) == true) return false;
         if (previous?.KeepsBodyShape(graphics, selection) == true)
         {
             if (previous.IsPending || previous.NeedsPreviewPreparation)
@@ -352,6 +353,9 @@ internal static partial class RacesContext
         ApplySupplementalBodyShape(graphics, selection);
         return false;
     }
+
+    internal static bool HasPendingWardrobeFit(GraphicsCharacter graphics) =>
+        graphics && graphics.GetComponent<BodyShapePresentation>() is { IsWardrobeFitPending: true };
 
     private static bool HasNativeBodyShape(RacePresentation presentation) =>
         presentation != null && (!OriginalBodyShapeCategories.TryGetValue(presentation, out var available) || available);
@@ -5192,7 +5196,8 @@ internal static partial class RacesContext
         private bool _materialRefreshPending, _materialRefreshFailed;
         private int _initializationDepth;
         internal bool IsInitializing => _initializationDepth != 0;
-        internal bool IsPending => _refreshPending || _groomContactWork.Count != 0;
+        internal bool HasPendingGroomFit => _groomContactWork.Count != 0;
+        internal bool IsPending => _refreshPending || HasPendingGroomFit;
         internal bool HasSources => _skins.Count != 0 || _materials.Count != 0 || _packs.Count != 0 || _nativeSources.Count != 0;
         internal bool HasCatalogSources => _catalog != null && HasSources || _preparedSources != null || _sourcePreparation != null;
         private bool OnlySourceSnapshots => _graphics && _catalog == null && _sourceGraph == null &&
@@ -5812,7 +5817,6 @@ internal static partial class RacesContext
         private readonly HashSet<Material> _activeFaceAgeMaterials = [];
         private readonly List<Material> _faceAgeSlots = [];
         private readonly GroomWardrobe _groomWardrobe = new();
-        private static readonly SemaphoreSlim GroomContactWorkers = new(2, 2);
         private static readonly Dictionary<string, GroomContactOperation> SharedGroomContactWork = new(StringComparer.Ordinal);
         private static readonly HashSet<string> PreparedGroomContact = new(StringComparer.Ordinal);
         private static int _groomContactPreparationFrame = -1;
@@ -6057,7 +6061,7 @@ internal static partial class RacesContext
                 var palette = beard && clothRoots == null
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
-                const int revision = 23;
+                const int revision = 26;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"groom-contact:{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
@@ -6105,14 +6109,14 @@ internal static partial class RacesContext
                     // Mesh and texture access stays on the main thread. Workers receive the copied geometry.
                     var operation = Task.Run(async () =>
                     {
-                        await GroomContactWorkers.WaitAsync(cancellation).ConfigureAwait(false);
+                        await SurfaceContactWorkers.WaitAsync(cancellation).ConfigureAwait(false);
                         try
                         {
                             cancellation.ThrowIfCancellationRequested();
                             return FitGroomContact(geometry, toSkin, surface.Value, anatomy, landmarks, beard,
                                 clothRoots, cutout, contactRig, cancellation);
                         }
-                        finally { GroomContactWorkers.Release(); }
+                        finally { SurfaceContactWorkers.Release(); }
                     }, cancellation);
                     _ = operation.ContinueWith(faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
                     var pending = new GroomContactOperation(source, originalCloth, operation, cancellationSource);
@@ -8576,6 +8580,7 @@ internal static partial class RacesContext
         private bool _busy, _refreshPending;
         private bool _wardrobeFitPrepared;
         private readonly HashSet<string> _wardrobeFitKeys = new(StringComparer.Ordinal);
+        private WardrobeFitWork _wardrobeFitWork;
         private const float PreviewIdleSeconds = .18f;
         private readonly List<PreviewChannel> _previewChannels = [];
         private bool _interactivePreview;
@@ -8584,6 +8589,20 @@ internal static partial class RacesContext
         private Slider _previewSlider;
         private static readonly Func<Selectable, bool> SliderIsPressed =
             AccessTools.MethodDelegate<Func<Selectable, bool>>(AccessTools.DeclaredMethod(typeof(Selectable), "IsPressed"));
+
+        private sealed class WardrobeFitWork(
+            Task<Dictionary<string, (Vector3[] Positive, Vector3[] Negative)>> result,
+            CancellationTokenSource cancellation, HashSet<CustomModels.SkinMeshSource> sources)
+        {
+            internal readonly Task<Dictionary<string, (Vector3[] Positive, Vector3[] Negative)>> Result = result;
+            internal readonly CancellationTokenSource Cancellation = cancellation;
+            internal readonly HashSet<CustomModels.SkinMeshSource> Sources = sources;
+        }
+
+        private bool WaitsForGroomFit => _graphics && _value != _default && UsesBodyShapeAppearance(_graphics.RulesetCharacter) &&
+            _graphics.GetComponent<CharacterModelPresentation>() is { HasPendingGroomFit: true };
+        internal bool IsWardrobeFitPending => _wardrobeFitWork != null ||
+            _refreshPending && !_wardrobeFitPrepared && _value != _default;
 
         private sealed class PreviewChannel(SkinnedMeshRenderer renderer, CustomModels.SkinMeshSource source,
             int index, float baked, int direction)
@@ -8609,6 +8628,7 @@ internal static partial class RacesContext
         {
             if (_busy || _refreshPending || !isActiveAndEnabled ||
                 !UsesCurrentField(graphics, selection.Field, selection.DefaultValue, selection.Supplemental) ||
+                (selection.Value != selection.DefaultValue && !_wardrobeFitPrepared) ||
                 !_previewHasSupplementalTargets || _previewChannels.Count == 0 ||
                 _previewChannels.Any(channel => !channel.IsCurrent)) return false;
 
@@ -8716,6 +8736,7 @@ internal static partial class RacesContext
         {
             if (!_refreshPending) return;
             if (!_graphics || _graphics.RulesetCharacter == null || !_graphics.Animator) { Release(false); return; }
+            if (_wardrobeFitWork is { Result.IsCompleted: false } || WaitsForGroomFit) return;
             RefreshBodyShape(_graphics);
             if (_refreshPending) _characterModelRefreshPending = true;
         }
@@ -8747,6 +8768,16 @@ internal static partial class RacesContext
             _value == selection.Value && UsesCurrentField(graphics, selection.Field, selection.DefaultValue, selection.Supplemental) &&
             (_sourceGraph == null || _sourceGraph.KeepsPhysicalRest()) &&
             _pieces.All(piece => piece.KeepsCurrent(_sourceGraph));
+
+        internal bool TryResumeWardrobeFit(GraphicsCharacter graphics, BodyShapeSelection selection)
+        {
+            if (_wardrobeFitWork == null || _value != selection.Value ||
+                !UsesCurrentField(graphics, selection.Field, selection.DefaultValue, selection.Supplemental) ||
+                _wardrobeFitWork.Sources.Any(source => !source.AcceptsCurrentMesh())) return false;
+            if (_wardrobeFitWork.Result.IsCompleted)
+                Refresh(graphics, selection.Field, selection.Value, selection.DefaultValue, selection.Supplemental);
+            return true;
+        }
 
         internal bool TryReuseBodyShape(GraphicsCharacter graphics, BodyShapeSelection selection)
         {
@@ -8938,6 +8969,11 @@ internal static partial class RacesContext
                 _graphics = graphics;
                 _value = value;
                 _default = defaultValue;
+                if (supplemental && WaitsForGroomFit)
+                {
+                    DeferRefresh();
+                    return;
+                }
                 var rows = CaptureBodyShapeRenderers(graphics, supplemental);
                 var supplementalWeight = value - defaultValue;
                 bool NativeChannels(BodyShapeRenderer row) => NativeBodyShapeFrame(row.Original) >= 0 &&
@@ -9081,8 +9117,14 @@ internal static partial class RacesContext
                         ReportBodyShapeError(row.Original.name, exception);
                     }
                 }
-                if (supplemental && UsesBodyShapeAppearance(graphics.RulesetCharacter) && !_wardrobeFitPrepared)
-                    PrepareWardrobeFit(graphics, rows, defaultValue);
+                // Wardrobe clearance only affects supplemental channels away from neutral.
+                // The first actual slider change takes the full path before enabling preview.
+                if (supplementalWeight != 0f && supplemental && UsesBodyShapeAppearance(graphics.RulesetCharacter) &&
+                    !_wardrobeFitPrepared && !TryPrepareWardrobeFit(graphics, rows, defaultValue))
+                {
+                    DeferRefresh();
+                    return;
+                }
                 if (_sourceGraph == null)
                 {
                     var fallback = PhysicalBodyRows(graphics, rows);
@@ -9186,8 +9228,14 @@ internal static partial class RacesContext
             finally { _busy = false; SynchronizeCharacterModelRefreshPending(); }
         }
 
-        private void PrepareWardrobeFit(GraphicsCharacter graphics, List<BodyShapeRenderer> rows, float neutral)
+        private bool TryPrepareWardrobeFit(GraphicsCharacter graphics, List<BodyShapeRenderer> rows, float neutral)
         {
+            if (_wardrobeFitWork is { Result.IsCompleted: false }) return false;
+            var completed = _wardrobeFitWork?.Result.GetAwaiter().GetResult();
+            CancelWardrobeFit();
+            var pending = new Dictionary<string, WardrobeContactInput>(StringComparer.Ordinal);
+            var dependencies = new HashSet<CustomModels.SkinMeshSource>();
+            var replacements = new List<(BodyShapeRenderer Skin, BodyShapePiece Current, Mesh Fitted)>();
             var wardrobe = rows.Where(row => row.Wardrobe && !row.Identity && row.Renderer.enabled).ToArray();
             var levels = SkinJointLods(graphics);
             foreach (var skin in rows)
@@ -9196,24 +9244,66 @@ internal static partial class RacesContext
                     !skin.Renderer.enabled || !IsJointSkin(skin.Renderer)) continue;
                 var current = _pieces.FirstOrDefault(piece => piece.Renderer == skin.Renderer);
                 if (!skin.UseNativeFrame && current == null) continue;
-                var matching = wardrobe.Where(row => row != skin &&
-                        SharesDetailLevel(levels, skin.Renderer, row.Renderer))
-                    .Select(row => (Row: row, Mesh: _pieces.FirstOrDefault(piece => piece.Renderer == row.Renderer)?.Owned ?? row.Original))
-                    .ToArray();
-                if (matching.Length == 0) continue;
                 var source = current?.Owned ?? skin.Original;
-                var key = "wardrobe-clearance:2:" + new JArray(neutral, Identity(skin, source),
-                    new JArray(matching.Select(entry => Identity(entry.Row, entry.Mesh)))).ToString(Formatting.None);
-                var fitted = CharacterModelPresentation.RetainSourceData(_wardrobeFitKeys, key, () =>
+                var skinRest = ReadBodyShapeRest(source);
+                var matching = new List<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)>();
+                foreach (var row in wardrobe)
+                {
+                    if (row == skin || !SharesDetailLevel(levels, skin.Renderer, row.Renderer)) continue;
+                    var garment = _pieces.FirstOrDefault(piece => piece.Renderer == row.Renderer)?.Owned ?? row.Original;
+                    if (TryWardrobeFrame(row.Renderer, ReadBodyShapeRest(garment), skin, skinRest, out var toSkin))
+                        matching.Add((row, garment, toSkin));
+                }
+                if (matching.Count == 0) continue;
+                // The game recreates identical meshes while refreshing appearance. Reuse the
+                // clearance for the same geometry, material slots and relative bind transforms.
+                var bounds = source.bounds;
+                var key = "wardrobe-clearance:3:" + new JArray(neutral, skin.HeadAttachment, source.name,
+                    bounds.center.x, bounds.center.y, bounds.center.z, bounds.size.x, bounds.size.y, bounds.size.z,
+                    Identity(skin, source, true), new JArray(matching.Select(entry =>
+                        new JArray(Identity(entry.Row, entry.Mesh, false),
+                            new JArray(Enumerable.Range(0, 16).Select(index => entry.ToSkin[index]))))))
+                    .ToString(Formatting.None);
+                var data = CharacterModelPresentation.ExistingSourceData(_wardrobeFitKeys, key);
+                if (data == null)
                 {
                     var rebuildFrames = !source.isReadable || source.GetBlendShapeIndex(BodyVolumePositive) >= 0 ||
                                         source.GetBlendShapeIndex(BodyVolumeNegative) >= 0;
-                    if (rebuildFrames && !CanCopyBlendShapeFrames(source)) return [new TextAsset("null")];
-                    var fit = WardrobeClearanceFrames(skin, source, matching, neutral);
-                    if (fit.Positive == null && fit.Negative == null) return [new TextAsset("null")];
-                    return [BuildWardrobeClearanceMesh(source, fit, neutral)];
-                }, null)[0] as Mesh;
-                if (!fitted) continue;
+                    if (rebuildFrames && !CanCopyBlendShapeFrames(source)) continue;
+                    if (completed == null || !completed.TryGetValue(key, out var fit))
+                    {
+                        if (!pending.ContainsKey(key)) pending.Add(key, CaptureWardrobeContact(skin, source, matching, neutral));
+                        dependencies.Add(skin.Source);
+                        foreach (var entry in matching) dependencies.Add(entry.Row.Source);
+                        continue;
+                    }
+                    data = CharacterModelPresentation.RetainSourceData(_wardrobeFitKeys, key, () =>
+                        fit.Positive == null && fit.Negative == null ? [new TextAsset("null")] :
+                            [BuildWardrobeClearanceMesh(source, fit, neutral)], null);
+                }
+                if (data[0] is Mesh fitted && fitted) replacements.Add((skin, current, fitted));
+            }
+            if (pending.Count != 0)
+            {
+                var cancellation = new CancellationTokenSource();
+                var token = cancellation.Token;
+                // Mesh buffers and bind transforms are captured on the owner thread.
+                // Only the completed clearance frames enter the renderer transaction.
+                var job = Task.Run(async () =>
+                {
+                    await SurfaceContactWorkers.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        return pending.ToDictionary(entry => entry.Key,
+                            entry => WardrobeClearanceFrames(entry.Value, token), StringComparer.Ordinal);
+                    }
+                    finally { SurfaceContactWorkers.Release(); }
+                }, token);
+                _wardrobeFitWork = new WardrobeFitWork(job, cancellation, dependencies);
+                return false;
+            }
+            foreach (var (skin, current, fitted) in replacements)
+            {
                 if (current != null)
                 {
                     current.Release(false);
@@ -9224,13 +9314,24 @@ internal static partial class RacesContext
                 _pieces.Add(replacement);
             }
             _wardrobeFitPrepared = true;
+            return true;
 
-            static JArray Identity(BodyShapeRenderer row, Mesh mesh) => new(
-                BodyShapeMeshIdentities.GetValue(mesh, _ => Guid.NewGuid().ToString("N")), row.UseNativeFrame,
-                new JArray(row.Renderer.sharedMaterials.Select(material =>
-                    !material ? 0 : IsJointSkinMaterial(material) ? 1 :
-                    material.renderQueue < (int)UnityEngine.Rendering.RenderQueue.Transparent ? 2 : 3)),
-                new JArray(row.Renderer.bones.Select(bone => bone ? bone.name : string.Empty)));
+            static JArray Identity(BodyShapeRenderer row, Mesh mesh, bool skin) => new(
+                CharacterModelFingerprint(mesh), row.UseNativeFrame,
+                new JArray(SurfaceSubMeshes(mesh, row.Renderer, skin)));
+        }
+
+        private void CancelWardrobeFit()
+        {
+            var work = _wardrobeFitWork;
+            _wardrobeFitWork = null;
+            if (work == null) return;
+            work.Cancellation.Cancel();
+            _ = work.Result.ContinueWith(task =>
+            {
+                _ = task.Exception;
+                work.Cancellation.Dispose();
+            }, TaskContinuationOptions.ExecuteSynchronously);
         }
 
         internal void Release(bool destroying) => ReleaseCore(destroying, null);
@@ -9257,6 +9358,7 @@ internal static partial class RacesContext
             _previewHasSupplementalTargets = false;
             _refreshPending = false;
             _wardrobeFitPrepared = false;
+            CancelWardrobeFit();
             void ReleasePieces()
             {
                 foreach (var piece in _pieces) piece.Release(!destroying && restartNative);
