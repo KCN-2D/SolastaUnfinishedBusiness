@@ -45,12 +45,16 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         public static void Prefix(CharacterStageIdentityDefinitionPanel __instance,
             MorphotypeElementDefinition.ElementCategory __0)
         {
-            if (__0 is MorphotypeElementDefinition.ElementCategory.FaceShape or
-                MorphotypeElementDefinition.ElementCategory.HairShape or
-                MorphotypeElementDefinition.ElementCategory.BeardShape)
-                RacesContext.NoteAppearanceEdit(__instance.currentHero);
+            if (IsHeadShape(__0))
+                RacesContext.NoteAppearanceEdit(__instance.currentHero,
+                    __instance.CommonData.CharacterViewportCustomization.GraphicsCharacter);
         }
     }
+
+    private static bool IsHeadShape(MorphotypeElementDefinition.ElementCategory category) =>
+        category is MorphotypeElementDefinition.ElementCategory.FaceShape or
+            MorphotypeElementDefinition.ElementCategory.HairShape or
+            MorphotypeElementDefinition.ElementCategory.BeardShape;
 
     [HarmonyPatch(typeof(CharacterStageIdentityDefinitionPanel),
         nameof(CharacterStageIdentityDefinitionPanel.OnCustomizationAdditionalValueChanged))]
@@ -101,12 +105,15 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             CharacterStageIdentityDefinitionPanel __instance,
             MorphotypeElementDefinition.ElementCategory elementCategory)
         {
+            var viewport = __instance.CommonData.CharacterViewportCustomization;
             if (elementCategory != MorphotypeElementDefinition.ElementCategory.Musculature)
             {
-                return true;
+                // Reopening the same close-up would sample the animated head again
+                // and move the framing on every selection.
+                return !IsHeadShape(elementCategory) ||
+                       !viewport.CanBeRotated || viewport.target != CharacterViewport.Target.HeadSlowLerp ||
+                       !viewport.virtualCamera || viewport.virtualCamera.Priority <= 0;
             }
-
-            var viewport = __instance.CommonData.CharacterViewportCustomization;
 
             viewport.ActivateCamera(1, CharacterViewport.Target.Center);
             viewport.ReturnsToInitialPosition = false;

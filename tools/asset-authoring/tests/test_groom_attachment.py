@@ -1960,16 +1960,16 @@ class GroomAttachmentTests(unittest.TestCase):
         self.assertFalse(result['trueFreeEnd']);self.assertEqual(result['reason'],'retained-native-five-support-region')
         self.assertEqual(native,before)
 
-    def test_fine_atlas_changes_pigment_and_preserves_coverage_and_normals(self):
+    def test_fine_atlas_resolves_strand_shading_without_changing_coverage(self):
         import hashlib
         owner=self.generator_owner()
-        cases=[(None,'4e5c11d288727502acb5d0192572060af37a4e643fc8107af0de6910f3b9663a',
+        cases=[(None,'3a13dd7864152c9fa3a958c238eea935a10b0671cf569671cb71aef3d86e8d85',
             'f624650c55a9d690217c65e2eae9d6452c77b70e1f54d57fde18be7f776d7f6e',
-            '2d13c11eec10d73c343e50507f3dab6758ed9c9b4dd0d68a499a36262b1c73e4'),
+            '5c53fd24933be32e81009b909f7c41156df5b34494c5ceae61272c653d65265c'),
             (dict(strandsPerTile=1,halfWidthPixels=[50.,54.],startRange=[.005,.025],endRange=[.975,.995],rootTaper=.02,tipTaper=.04),
-            '17ba47dedf779334d5e1d52ddddcf86ff756736d2e09a65eaff1b64265486bea',
+            '6a139939fba496e8adb87053fb28a073c8e6f75062ccdde9905b8838b0591700',
             'c98a45b25c858e872a791ef5771c3517f45edba775aeb2074564722b6f829a71',
-            'd635b2945adf9970a0e22d1731c82af5974dbac8b33564bee00d7fa75c971750')]
+            '9f6863527a87896a892c15c2f93842c1bcfbd8233386e8998f974b77e5393871')]
         for settings,rgba_digest,alpha_digest,normal_digest in cases:
             rgba,normal,rows,_=owner.strand_atlas_arrays(settings)
             self.assertEqual(hashlib.sha256(rgba.tobytes()).hexdigest(),rgba_digest)

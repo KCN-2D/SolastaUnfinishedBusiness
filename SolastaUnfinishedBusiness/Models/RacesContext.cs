@@ -726,16 +726,36 @@ internal static partial class RacesContext
     private sealed class AppearanceEdit
     {
         internal int Frame;
+        internal GraphicsCharacter Preview;
     }
 
-    internal static void NoteAppearanceEdit(RulesetCharacter character)
+    internal static void NoteAppearanceEdit(RulesetCharacter character, GraphicsCharacter preview)
     {
-        if (character != null && SettingsContext.GuiModManagerInstance.EnableCustomFaces)
-            AppearanceEdits.GetOrCreateValue(character).Frame = Time.frameCount;
+        if (character == null || !SettingsContext.GuiModManagerInstance.EnableCustomFaces) return;
+        var edit = AppearanceEdits.GetOrCreateValue(character);
+        edit.Frame = Time.frameCount;
+        edit.Preview = preview;
     }
 
     internal static bool HasPendingAppearanceEdit(RulesetCharacter character) =>
         character != null && AppearanceEdits.TryGetValue(character, out var edit) && Time.frameCount - edit.Frame < 3;
+
+    internal static bool HasPendingAppearancePreview(RulesetCharacter character)
+    {
+        if (character == null || !AppearanceEdits.TryGetValue(character, out var edit)) return false;
+        if (Time.frameCount - edit.Frame < 3) return true;
+        var preview = edit.Preview;
+        if (preview && preview.isActiveAndEnabled && ReferenceEquals(preview.RulesetCharacter, character))
+        {
+            var factory = ServiceRepository.GetService<IGraphicsCharacterFactoryService>() as GraphicsCharacterFactoryManager;
+            if (CharacterModelCreations.ContainsKey(preview) ||
+                factory && factory.pendingRefreshRequests.Contains(factory.GetGraphicsCharacterRequestId(preview)) ||
+                preview.GetComponent<CharacterModelPresentation>() is { IsPending: true })
+                return true;
+        }
+        AppearanceEdits.Remove(character);
+        return false;
+    }
 
     internal static void RefreshCharacterModels(GraphicsCharacter graphics)
     {
@@ -6061,7 +6081,7 @@ internal static partial class RacesContext
                 var palette = beard && clothRoots == null
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
-                const int revision = 26;
+                const int revision = 31;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"groom-contact:{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +

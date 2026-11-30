@@ -6561,10 +6561,21 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
             intensity=float(pigment_random.uniform(.65,1.))
             pigment_phase=float(pigment_random.uniform(0,2*math.pi))
             across=np.clip(distance/strand_width,-1,1)
+            fiber_slope=0.
+            fiber_drift=0.
             if purpose=='fine':
+                # Broad opacity cards cover several fibers. Resolve their interior
+                # shading independently of the authored coverage and fade.
+                curl=2*math.pi*v+pigment_phase
+                fiber=(distance+.63*np.sin(curl)+.27*np.sin(2*curl))/3.4
+                bundle=(distance+1.2*np.sin(.5*curl))/9.5
+                bundle_tone=.04*np.cos(2*math.pi*bundle+.3*np.sin(curl))
+                filament_tone=.046*np.cos(2*math.pi*fiber+.22*np.sin(2*math.pi*bundle))
                 length_variation=.016*np.sin(2*math.pi*v+pigment_phase)
-                fiber_variation=.032*np.sin(2*math.pi*(5.5*v+.30*across)+pigment_phase)
-                fiber_cross_section=.022*(1-2*np.abs(across))
+                fiber_variation=bundle_tone+filament_tone
+                fiber_cross_section=.012*(1-2*np.abs(across))
+                fiber_slope=.16*np.sin(2*math.pi*fiber)
+                fiber_drift=(.63*np.cos(curl)+.54*np.cos(2*curl))*2*math.pi/tile_height
             else:
                 length_variation=.025*np.sin(2*math.pi*v+pigment_phase)
                 fiber_variation=.032*np.sin(2*math.pi*(3.5*v+.55*across)+pigment_phase)
@@ -6578,8 +6589,10 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
             if purpose=='fine':coverage*=np.clip((v-start)*tile_height+.5,0,1)*np.clip((end-v)*tile_height+.5,0,1)
             elif tile>=8:coverage*=np.clip((end-v)*tile_height+.5,0,1)
             selected=(coverage>alpha)|((coverage==alpha)&closer)
-            slope=np.clip(distance/np.maximum(half_width,.01),-.95,.95)*.4
-            along=-slope*(amplitude*2*math.pi/tile_height)*np.cos(2*math.pi*v+phase)
+            shell_slope=np.clip(distance/np.maximum(half_width,.01),-.95,.95)*(.22 if purpose=='fine' else .4)
+            center_drift=(amplitude*2*math.pi/tile_height)*np.cos(2*math.pi*v+phase)
+            slope=shell_slope+fiber_slope
+            along=-slope*center_drift+fiber_slope*fiber_drift
             vector=unit(np.stack((slope,along,np.ones_like(slope)),axis=2))
             normal[selected]=vector[selected]
             alpha=np.maximum(alpha,coverage)

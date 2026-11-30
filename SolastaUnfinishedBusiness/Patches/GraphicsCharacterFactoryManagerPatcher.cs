@@ -44,7 +44,8 @@ public static class GraphicsCharacterFactoryManagerPatcher
     public static class CreateGraphicsCharacter_Patch
     {
         [UsedImplicitly]
-        public static IEnumerable<MethodBase> TargetMethods() => CharacterRootCreationMethods();
+        public static IEnumerable<MethodBase> TargetMethods() => CharacterRootCreationMethods()
+            .Append(AccessTools.Method(typeof(GraphicsCharacterFactoryManager), "RefreshFromInventoryAsync"));
 
         [UsedImplicitly]
         public static void Postfix(GraphicsCharacterFactoryManager __instance, object[] __args, ref IEnumerator __result)
