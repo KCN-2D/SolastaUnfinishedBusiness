@@ -7,6 +7,7 @@ using JetBrains.Annotations;
 using SolastaUnfinishedBusiness.Api.Helpers;
 using SolastaUnfinishedBusiness.Behaviors.Specific;
 using SolastaUnfinishedBusiness.CustomUI;
+using SolastaUnfinishedBusiness.Models;
 
 namespace SolastaUnfinishedBusiness.Patches;
 
@@ -20,6 +21,10 @@ public static class GraphicsCharacterHeroPatcher
         private static void RefreshParts(IGraphicsCharacterFactoryService service, GraphicsCharacterHero graphics,
             bool forceClean, MorphotypeElementDefinition.ElementCategory category)
         {
+            if (RacesContext.IsFaceOrGroomShape(category) &&
+                service is GraphicsCharacterFactoryManager factory && RacesContext.QueueAppearanceEdit(factory, graphics))
+                return;
+
             // The native loader compares source keys and the helmet crown mask.
             // A face change can retain matching clothes, hair and wielded items.
             service.RefreshGraphicsCharacter(graphics,

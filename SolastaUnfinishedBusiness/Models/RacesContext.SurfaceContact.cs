@@ -1345,7 +1345,7 @@ internal static partial class RacesContext
 
     private static GroomContactGeometry FitGroomContact(GroomContactGeometry geometry, Matrix4x4 toSkin,
         ContactSurface surface, Matrix4x4 anatomy, Vector4 landmarks, bool beard, HashSet<int> clothRoots,
-        GroomCutout cutout, BeardContactRig contactRig, CancellationToken cancellation)
+        GroomCutout cutout, BeardContactRig contactRig, bool shapeHairEnds, CancellationToken cancellation)
     {
         if (surface.IsEmpty) return null;
         cancellation.ThrowIfCancellationRequested();
@@ -1508,8 +1508,9 @@ internal static partial class RacesContext
                 var rim = scalpRim[index];
                 var capClearance = ScalpCoverClearance(anatomy.MultiplyPoint3x4(points[index]));
                 var lower = Mathf.Lerp(-.0007f, rim ? .0004f : capClearance, outside);
-                var upper = Mathf.Lerp(.0005f, .0015f, outside);
-                var target = rim ? Mathf.Clamp(gap, lower, upper) : Mathf.Max(gap, lower);
+                var upper = rim ? Mathf.Lerp(.0005f, .0015f, outside) : Mathf.Lerp(.0012f, .0045f, outside);
+                var attachment = rim ? 1f : (1f - falloff) * ContactFade(.011f, .006f, gap);
+                var target = Mathf.Max(gap, lower) - attachment * Mathf.Max(0f, gap - upper);
                 var adjustment = Mathf.Clamp(target - gap, -.008f, .006f);
                 amount = Mathf.Lerp(amount, adjustment, scalp);
             }
@@ -1533,6 +1534,9 @@ internal static partial class RacesContext
             ? AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, _ => forward,
                 (point, direction) => UpperLipCardClearance(point, surface, anatomy, landmarks, direction), cancellation)
             : LiftHairCards();
+        if (shapeHairEnds)
+            repairedCards |= TaperLooseHairEnds(points, primary.Values, edges.Keys, offsets, directions, scalpSupport,
+                gaps, inverse, cancellation);
         if (repairedCards)
             LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
                 cancellation: cancellation, original: beforeInheritedFit);
@@ -1576,7 +1580,7 @@ internal static partial class RacesContext
             var alignment = Vector3.Dot(skinNormals[index], forward);
             if (chinRegion[index] <= 0f || alignment < .42f) return;
             // The visible ends of the open chin seam need some overlap with the moving jaw.
-            var overlap = Mathf.Lerp(.0012f, .0057f, exterior[index]);
+            var overlap = Mathf.Lerp(.0007f, .0024f, exterior[index]);
             var inset = (gap + overlap) / alignment;
             if (gap >= .009f)
             {
@@ -1666,6 +1670,79 @@ internal static partial class RacesContext
             // including rearward across the bun and nape instead of projecting toward the crown.
             return (across * local.x + up * (local.y - .75f) +
                     forward * (local.z + 2.3f)).normalized;
+        }
+    }
+
+    private static bool TaperLooseHairEnds(Vector3[] points, IEnumerable<int> vertices,
+        IEnumerable<(int First, int Last)> edges, Vector3[] offsets, Vector3[] directions,
+        float[] scalp, float[] gaps, Matrix4x4 fromSkin, CancellationToken cancellation)
+    {
+        var parents = Enumerable.Range(0, points.Length).ToArray();
+        foreach (var (first, last) in edges)
+            parents[Root(first)] = Root(last);
+        var components = vertices.GroupBy(Root).Select(group => group.ToArray())
+            .OrderByDescending(group => group.Length).ToArray();
+        if (components.Length < 5 || components[0].Length < 64 || components[0].Count(SeatsOnScalp) < 4) return false;
+
+        var moved = false;
+        foreach (var strand in components.Skip(1))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (strand.Length < 8 || strand.Length * 3 > components[0].Length) continue;
+            var seated = strand.Where(SeatsOnScalp).ToArray();
+            if (seated.Length < 2 || seated.Length * 2 >= strand.Length) continue;
+            var root = Center(seated);
+            var tip = strand.OrderByDescending(vertex => (points[vertex] - root).sqrMagnitude).First();
+            var axis = (points[tip] - root).normalized;
+            var length = Vector3.Dot(points[tip] - root, axis);
+            if (length is < .019f or > .115f) continue;
+            var terminal = strand.Where(vertex => Vector3.Dot(points[vertex] - root, axis) > length * .73f).ToArray();
+            if (terminal.Length < 2) continue;
+
+            // The centre between the terminal vertices keeps the natural bend
+            // of the lock as the cross-section narrows.
+            var head = Center(terminal);
+            axis = (head - root).normalized;
+            Vector3 Across(Vector3 point)
+            {
+                var relative = point - root;
+                return relative - axis * Vector3.Dot(relative, axis);
+            }
+            var width = terminal.Max(vertex => Across(points[vertex]).magnitude);
+            if (width < .0013f || width > length * .32f) continue;
+            length = strand.Max(vertex => Vector3.Dot(points[vertex] - root, axis));
+            foreach (var vertex in strand)
+            {
+                if (directions[vertex] != Vector3.zero && gaps[vertex] < .010f) continue;
+                var point = points[vertex];
+                var taper = ContactFade(.58f, .98f, Vector3.Dot(point - root, axis) / length);
+                if (taper == 0f) continue;
+                var across = Across(point);
+                var round = Mathf.Clamp01(across.magnitude / width);
+                var displacement = (-.62f * across - Mathf.Min(.0034f, length * .06f) * round * axis) * taper;
+                offsets[vertex] += fromSkin.MultiplyVector(Vector3.ClampMagnitude(displacement, .0055f));
+                moved = true;
+            }
+        }
+        return moved;
+
+        bool SeatsOnScalp(int vertex) => scalp[vertex] > .15f && Mathf.Abs(gaps[vertex]) <= .012f;
+
+        Vector3 Center(IReadOnlyCollection<int> indices)
+        {
+            var sum = Vector3.zero;
+            foreach (var index in indices) sum += points[index];
+            return sum / indices.Count;
+        }
+
+        int Root(int vertex)
+        {
+            while (parents[vertex] != vertex)
+            {
+                parents[vertex] = parents[parents[vertex]];
+                vertex = parents[vertex];
+            }
+            return vertex;
         }
     }
 

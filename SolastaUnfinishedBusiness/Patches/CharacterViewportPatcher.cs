@@ -77,6 +77,8 @@ public static class CharacterViewportPatcher
         [UsedImplicitly]
         public static void Prefix(CharacterViewport __instance)
         {
+            if (__instance.GraphicsCharacter is GraphicsCharacterHero hero && hero)
+                RacesContext.CancelAppearanceEdit(__instance);
             PortraitsContext.ReleaseViewportLighting(__instance);
             PortraitsContext.ReleaseViewportFraming(__instance);
             PortraitsContext.ReleaseViewportCloth(__instance.GraphicsCharacter);

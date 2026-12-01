@@ -2647,7 +2647,7 @@ def validate_groom_material_defaults(receipt):
             raise ValueError('A groom material changed beyond its matching previous defaults.')
 
 
-def prepared_resource_closure(catalog,manifest,assembly):
+def prepared_resource_closure(catalog,manifest,assembly,*,verify_payloads=False):
     """Use a complete prepared catalog's declared CAB owners for typed traversal."""
     import character_resources as resources
     payloads=catalog_payloads(manifest);rows=assembly.get('proofs',[])
@@ -2659,11 +2659,11 @@ def prepared_resource_closure(catalog,manifest,assembly):
     for row in rows:
         cab=row.get('newCab')
         path=checked_catalog_path(catalog,row['file'])
+        if (verify_payloads or cab is None) and sha(path)!=row['sha256']:
+            raise ValueError('A prepared reference bundle differs from its catalog: '+row['file'])
         if cab is None:
-            # A catalog recovered from the installed distribution has content
-            # digests, while the serialized CAB names live in the bundles.
-            if sha(path)!=row['sha256']:
-                raise ValueError('A prepared reference bundle differs from its catalog: '+row['file'])
+            # Public catalogs carry the content digest. Read the CAB name from
+            # the serialized file and keep it with the verified source path.
             _,serialized=resources.load_serialized_bundle(path)
             cab=serialized.name
         if not isinstance(cab,str)or not cab or cab in sources:
@@ -6126,12 +6126,11 @@ def prepare_resource_faces(source,index_path,output,census_path,*,selected_asset
     else:owner.write(marker,expected)
     by_file={row['file']:row for row in read(index_path)['bundles']};native_cabs={row['cab']:row for row in by_file.values()}
     if any(name not in by_file for name in names):raise ValueError('Unknown native resource file: '+str(set(names)-by_file.keys()))
-    current_cabs={cab:row['file'] for cab,row in prepared_resource_closure(catalog,manifest,assembly).sources.items()}
+    prepared_sources=prepared_resource_closure(catalog,manifest,assembly,verify_payloads=True).sources
+    current_cabs={cab:row['file'] for cab,row in prepared_sources.items()}
     old_proofs={row['file']:row for row in assembly['proofs']}
-    for row in manifest['bundles']:
-        path=catalog/row['file']
-        if sha(path)!=row['sha256']:raise ValueError('A candidate source changed: '+str(path))
-        (target/row['file']).hardlink_to(path)
+    for row in prepared_sources.values():
+        (target/row['file']).hardlink_to(row['source'])
     @lru_cache(maxsize=32)
     def native(cab):
         row=native_cabs[cab]

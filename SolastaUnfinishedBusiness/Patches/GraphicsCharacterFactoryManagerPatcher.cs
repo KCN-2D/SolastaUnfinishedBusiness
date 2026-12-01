@@ -155,6 +155,12 @@ public static class GraphicsCharacterFactoryManagerPatcher
     public static class InstantiateBodyPart_Patch
     {
         [UsedImplicitly]
+        public static void Prefix([HarmonyArgument(0)] GraphicsCharacter graphicsCharacter)
+        {
+            RacesContext.HoldAppearancePreview(graphicsCharacter);
+        }
+
+        [UsedImplicitly]
         public static void Postfix(GraphicsCharacterFactoryManager __instance,
             [HarmonyArgument(0)] GraphicsCharacter graphicsCharacter,
             [HarmonyArgument(1)] GameObject source,

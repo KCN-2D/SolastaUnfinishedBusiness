@@ -2224,18 +2224,33 @@ def surface_normals(positions, triangles, groups, source_positions=None, native_
 
 
 def preserve_surface_orientation(reference, candidate, triangles, transform, *, groups=None, group_falloff=0.,
-                                 anchor=None, edge_limits=None):
+                                 anchor=None, edge_limits=None, additional_poses=()):
     if anchor is None:
         anchor = reference
-    source = art.points(reference.ravel().tolist(), transform)
-    source_edges = np.stack((source[triangles[:, 1]] - source[triangles[:, 0]],
-                             source[triangles[:, 2]] - source[triangles[:, 0]]), axis=1)
-    source_area = np.cross(source_edges[:, 0], source_edges[:, 1])
-    squared = np.sum(source_area * source_area, axis=1)
-    edge_length = np.max(np.linalg.norm(source_edges, axis=2), axis=1)
-    coordinate = np.max(np.abs(source[triangles]), axis=(1, 2))
-    representable_area = np.finfo(np.float32).eps * 16 * (coordinate * edge_length + edge_length ** 2)
-    supported = np.sqrt(squared) > representable_area
+
+    def facing_data(source):
+        corners = source[triangles]
+        first = corners[:, 1] - corners[:, 0]
+        last = corners[:, 2] - corners[:, 0]
+        area = np.cross(first, last)
+        squared = np.sum(area * area, axis=1)
+        edge_length = np.maximum(np.linalg.norm(first, axis=1), np.linalg.norm(last, axis=1))
+        coordinate = np.max(np.abs(corners), axis=(1, 2))
+        representable = np.finfo(np.float32).eps * 16 * (coordinate * edge_length + edge_length ** 2)
+        return area, squared, np.sqrt(squared) > representable
+
+    def facing_failures(points, data):
+        source_area, squared, supported = data
+        corners = points[triangles]
+        area = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+        projection = np.sum(source_area * area, axis=1)
+        return supported & (projection < squared * .05)
+
+    source = art.points(reference, transform)
+    rest = facing_data(source)
+    pose_domains = [(pose + (anchor - reference), facing_data(art.points(pose, transform)))
+                    for pose in additional_poses]
+    supported = rest[2]
     initial_bad = None
     factors = np.ones(groups.max() + 1) if groups is not None else None
     if factors is not None and group_falloff > 0:
@@ -2247,12 +2262,12 @@ def preserve_surface_orientation(reference, candidate, triangles, transform, *, 
         slope = np.linalg.norm(points[first] - points[last], axis=1) / group_falloff
     for attempt in range(12):
         factor = (2.0 ** -attempt if attempt < 9 else 0.) if factors is None else factors[groups, None]
-        local = (anchor + (candidate - anchor) * factor).astype(np.float32)
-        points = art.points(local.ravel().tolist(), transform)
-        area = np.cross(points[triangles[:, 1]] - points[triangles[:, 0]],
-                        points[triangles[:, 2]] - points[triangles[:, 0]])
-        projection = np.sum(source_area * area, axis=1)
-        bad = supported & (projection < squared * .05)
+        displacement = (candidate - anchor) * factor
+        local = (anchor + displacement).astype(np.float32)
+        points = art.points(local, transform)
+        bad = facing_failures(points, rest)
+        for pose_anchor, pose_data in pose_domains:
+            bad |= facing_failures(art.points((pose_anchor + displacement).astype(np.float32), transform), pose_data)
         if initial_bad is None:
             initial_bad = int(np.count_nonzero(bad))
         restrained_edges = []
@@ -2284,7 +2299,8 @@ def preserve_surface_orientation(reference, candidate, triangles, transform, *, 
         # Keep the local restraints when the remaining surface needs a smaller bend.
         restrained = anchor + (candidate - anchor) * factors[groups, None]
         result, proof = preserve_surface_orientation(reference, restrained, triangles, transform,
-                                                     anchor=anchor, edge_limits=edge_limits)
+                                                     anchor=anchor, edge_limits=edge_limits,
+                                                     additional_poses=additional_poses)
         proof['initialFacingFailures'] = initial_bad
         proof['surfaceScaleFactor'] *= float(factors.min())
         return result, proof
@@ -7272,50 +7288,67 @@ def lower_face_region(points, eyes, mouth, height):
     return np.maximum(lateral, below_lip) * below_eye * above_neck * in_front
 
 
-def fair_mandibular_contours(points, topology, groups, mobility, eyes, mouth, height, limit):
-    """Reduce short dents and protrusions along the lower face in several views."""
-    vertices, _, edges, boundary = topology
-    surface = points[vertices]
-    ownership = facial_surface_mobility(groups, mobility, len(surface), boundary)
-    edges = edges[np.max(ownership[edges], axis=1) > 0.]
-    if not len(edges):
-        return points
-    first, second = surface[edges].transpose(1, 0, 2)
+def mandibular_profile(points, edges, heights, directions, eyes, mouth, height):
+    first, second = points[edges].transpose(1, 0, 2)
     rise = second[:, 2] - first[:, 2]
-    yaw = np.linspace(-np.pi / 2., np.pi / 2., 5)
-    directions = np.column_stack((np.sin(yaw), -np.cos(yaw)))
-    # Sampling in anatomical units keeps the same contour filter across head sizes.
-    heights = mouth[2] + height * np.linspace(-1.25, .7, 49)
     envelope = np.full((len(heights), len(directions)), np.nan)
     for index, level in enumerate(heights):
         crossing = (rise != 0.) & ((first[:, 2] <= level) != (second[:, 2] <= level))
         at = (level - first[crossing, 2]) / rise[crossing]
         cut = first[crossing] + at[:, None] * (second[crossing] - first[crossing])
-        cut_weight = np.sum(ownership[edges[crossing]] * np.column_stack((1. - at, at)), axis=1)
-        visible = lower_face_region(cut, eyes, mouth, height) * cut_weight > .2
+        visible = lower_face_region(cut, eyes, mouth, height) > .04
         if np.any(visible):
             envelope[index] = np.max(cut[visible, :2] @ directions.T, axis=0)
+    return envelope
 
-    # This filter preserves quadratic profiles and damps isolated changes in slope.
-    # Leave the ends of each continuous section anchored at the original contour.
-    windows = np.lib.stride_tricks.sliding_window_view(envelope, 5, axis=0)
-    complete = np.all(np.isfinite(windows), axis=2)
-    kernel = np.array([-3., 12., 17., 12., -3.]) / 35.
+
+def fair_mandibular_contours(points, topology, groups, mobility, native_points, native_edges,
+                            eyes, mouth, height, limit):
+    """Smooth local profile changes while preserving the native jaw and chin."""
+    vertices, _, edges, boundary = topology
+    surface = points[vertices]
+    ownership = facial_surface_mobility(groups, mobility, len(surface), boundary)
+    yaw = np.linspace(-np.pi / 2., np.pi / 2., 9)
+    directions = np.column_stack((np.sin(yaw), -np.cos(yaw)))
+    heights = mouth[2] + height * np.linspace(-1.25, .7, 99)
+    envelope = mandibular_profile(surface, edges, heights, directions, eyes, mouth, height)
+    reference = mandibular_profile(native_points, native_edges, heights, directions, eyes, mouth, height)
+
+    # Fit the sculpted depth relative to the source profile. Use available cuts
+    # at the edge of each section so a bump near the underside is still covered.
     correction = np.zeros_like(envelope)
-    correction[2:-2] = np.where(complete, windows @ kernel - envelope[2:-2], 0.)
-    correction = np.clip(correction, -limit, limit)
+    spacing = (heights[None, :] - heights[:, None]) / (height * .095)
+    kernel = np.exp(-.5 * spacing ** 2) * (np.abs(spacing) <= 2.5)
+    for axis, depth in enumerate((envelope - reference).T):
+        valid = np.flatnonzero(np.isfinite(depth))
+        for section in np.split(valid, np.flatnonzero(np.diff(valid) > 1) + 1):
+            if len(section) < 4:
+                continue
+            delta = depth[section]
+            x = spacing[np.ix_(section, section)]
+            weight = kernel[np.ix_(section, section)]
+            sx = np.sum(weight * x, axis=1)
+            sxx = np.sum(weight * x ** 2, axis=1)
+            determinant = np.sum(weight, axis=1) * sxx - sx ** 2
+            fitted = (sxx * (weight @ delta) - sx * ((weight * x) @ delta)) / determinant
+            correction[section, axis] = np.clip(fitted - delta, -limit, limit)
 
+    # Each view constrains one projection of the same displacement field.
     projected = surface[:, :2] @ directions.T
-    delta = np.zeros_like(surface)
-    support = np.zeros(len(surface))
+    coefficients = np.zeros((len(surface), 2, 2))
+    coefficients[:, 0, 0] = coefficients[:, 1, 1] = .2
+    residuals = np.zeros((len(surface), 2))
     for axis, direction in enumerate(directions):
         contour = np.interp(surface[:, 2], heights, envelope[:, axis], left=np.nan, right=np.nan)
         adjustment = np.interp(surface[:, 2], heights, correction[:, axis], left=0., right=0.)
-        proximity = np.where(np.isfinite(contour), art.smooth(1. - (contour - projected[:, axis]) / (height * .22)), 0.)
-        delta[:, :2] += (proximity * adjustment)[:, None] * direction
-        support += proximity
-    region = lower_face_region(surface, eyes, mouth, height)
-    delta *= (region * ownership / np.maximum(support, 1.))[:, None]
+        proximity = np.where(np.isfinite(contour), art.smooth(1. - (contour - projected[:, axis]) / (height * .19)), 0.)
+        coefficients += proximity[:, None, None] * np.outer(direction, direction)
+        residuals += (proximity * adjustment)[:, None] * direction
+    delta = np.zeros_like(surface)
+    delta[:, :2] = np.linalg.solve(coefficients, residuals[..., None])[..., 0]
+    length = np.linalg.norm(delta[:, :2], axis=1)
+    delta *= (lower_face_region(surface, eyes, mouth, height) * ownership *
+              np.minimum(1., limit / np.maximum(length, 1e-16)))[:, None]
     return points + delta[groups]
 
 
@@ -7339,6 +7372,7 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
                                      humanoid_face_contact_regions(native, skin))
     mobility *= 1. - socket_skin
     lower_face = np.zeros(len(reference))
+    height = None
     if mouth is not None and all(eye is not None for eye in eyes):
         height = max(abs(((eyes[0] + eyes[1]) * .5 - mouth)[2]), 1e-6)
         lower_face = lower_face_region(points, eyes, mouth, height)
@@ -7362,29 +7396,24 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     target = fair_facial_surface(points, topology, groups, mobility, limit, (.52, -.54, .52, -.54))
     if np.any(lower_face * mobility):
         jaw_limit = min(limit, height * .055)
-        target = fair_facial_surface(target, topology, groups, mobility * lower_face, jaw_limit,
-                                     (.62, .62, .54, -.28))
-        target = fair_mandibular_contours(target, topology, groups, mobility, eyes, mouth, height, jaw_limit)
+        native_points = art.points(native['vertices'], transform)
+        native_triangles = np.concatenate([np.asarray(slot, dtype=np.int64).reshape(-1, 3)
+                                           for slot in native['subMeshes']])
+        native_indices, _, native_edges, _ = facial_surface_topology(native_triangles, art.weld_groups(native_points))
+        target = fair_mandibular_contours(target, topology, groups, mobility, native_points[native_indices],
+                                         native_edges, eyes, mouth, height, jaw_limit)
     offset = (target - points) @ np.linalg.inv(transform[:3, :3]).T
     # A single displacement field is shared by the rest and every authored
     # expression. Limit individual welded groups against the whole pose set.
-    poses = [reference]
+    poses = []
     for shape in assembled['shapes']:
         for frame in shape['frames']:
             delta = np.asarray(frame['vertices'], dtype=float).reshape(-1, 3)
             if np.any(delta):
                 poses.append(reference + delta)
-    while True:
-        rejected = np.zeros(len(reference), dtype=bool)
-        for pose in poses:
-            fitted, proof = preserve_surface_orientation(pose, pose + offset, triangles, transform, groups=groups)
-            if proof['surfaceScaleFactor'] < 1.:
-                rejected |= np.any(fitted != (pose + offset).astype(np.float32), axis=1)
-        if not np.any(rejected):
-            break
-        offset[np.isin(groups, np.unique(groups[rejected]))] = 0.
-
-    position = (reference + offset).astype(np.float32)
+    position, facing = preserve_surface_orientation(reference, reference + offset, triangles, transform,
+        groups=groups, group_falloff=height * .14 if height else limit * 2., additional_poses=poses)
+    offset = position - reference
     changed_groups = np.unique(groups[np.any(position != reference, axis=1)])
     changed = np.isin(groups, changed_groups)
     if not np.any(changed):
@@ -7405,7 +7434,7 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     result['sourceFingerprint'] = fingerprint(result)[0]
     result['bounds'] = physical_mesh_bounds(result)
     return result, dict(fairedVertices=int(changed.sum()), lowerFaceVertices=int(np.count_nonzero(changed & (lower_face > .5))),
-        preservedMorphPositionDeltas=True, authoredPoses=len(poses),
+        preservedMorphPositionDeltas=True, authoredPoses=1 + len(poses), orientation=facing,
         maximumDisplacementMm=float(np.max(np.linalg.norm(offset @ transform[:3, :3].T, axis=1)) * 1000))
 
 
