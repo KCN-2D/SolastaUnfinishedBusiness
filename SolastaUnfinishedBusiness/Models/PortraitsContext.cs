@@ -881,17 +881,20 @@ public static class PortraitsContext
         {
             // A newer request owns the transferred callbacks before native work begins.
             // Started requests retain the native abort and resource cleanup path.
-            while (request.IsCurrent() && RacesContext.HasPendingAppearancePreview(request.Character))
+            // The portrait can load its native parts while the editor's groom
+            // work is on a worker. Both renders wait for their complete fit.
+            while (request.IsCurrent() && RacesContext.ShouldDelayAppearancePortrait(request.Character))
                 yield return null;
             if (!request.IsCurrent()) yield break;
             while (true)
             {
                 if (!request.IsCurrent() && request.TryAbortObsoleteFactoryRequest()) yield break;
-                if (request.IsCurrent() && request.IsWardrobeFitPending)
+                if (request.IsCurrent() && request.IsAppearanceFitPending)
                 {
                     yield return null;
                     continue;
                 }
+                if (request.IsCurrent()) request.PrepareCaptureDetail();
                 if (!values.MoveNext()) break;
                 yield return values.Current;
             }
@@ -907,6 +910,7 @@ public static class PortraitsContext
             }
             finally
             {
+                request.RestoreCaptureDetail();
                 if (request.IsCurrent())
                 {
                     PhotoServices.GetValue(request.Manager, _ => new PhotoServiceState()).Requests
@@ -1074,6 +1078,7 @@ public static class PortraitsContext
         private GraphicsCharacterFactoryManager _factory;
         private int _factoryRequest = -1;
         private bool _factoryStopped;
+        private LODGroup _captureLod;
         internal readonly List<Action<Texture>> Responses = [];
         internal readonly List<Action<Texture>> NativeResponses = [];
         internal bool NativeResponseAllowed;
@@ -1081,9 +1086,24 @@ public static class PortraitsContext
         internal RulesetCharacter Character { get; } = character;
         internal RenderTexture Texture { get; } = texture;
         internal bool Active { get; } = active;
-        internal bool IsWardrobeFitPending => _factory && _factoryRequest >= 0 &&
-            _factory.characterPerRequestId.TryGetValue(_factoryRequest, out var graphics) &&
-            RacesContext.HasPendingWardrobeFit(graphics);
+        private GraphicsCharacter Graphics => _factory && _factoryRequest >= 0 &&
+            _factory.characterPerRequestId.TryGetValue(_factoryRequest, out var graphics) ? graphics : null;
+        internal bool IsAppearanceFitPending => RacesContext.HasPendingAppearanceFit(Graphics);
+
+        internal void PrepareCaptureDetail()
+        {
+            var group = RacesContext.CompleteModelPortraitLod(Graphics);
+            if (!group || !group.enabled || !group.gameObject.activeInHierarchy) return;
+            if (_captureLod && _captureLod != group) RestoreCaptureDetail();
+            _captureLod = group;
+            group.ForceLOD(0);
+        }
+
+        internal void RestoreCaptureDetail()
+        {
+            if (_captureLod && _captureLod.enabled && _captureLod.gameObject.activeInHierarchy) _captureLod.ForceLOD(-1);
+            _captureLod = null;
+        }
 
         internal void AttachFactory(IGraphicsCharacterFactoryService factory, int requestId)
         {

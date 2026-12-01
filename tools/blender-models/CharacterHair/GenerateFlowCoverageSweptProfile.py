@@ -6569,12 +6569,12 @@ def strand_atlas_arrays(settings=None,*,purpose='fine'):
                 curl=2*math.pi*v+pigment_phase
                 fiber=(distance+.63*np.sin(curl)+.27*np.sin(2*curl))/3.4
                 bundle=(distance+1.2*np.sin(.5*curl))/9.5
-                bundle_tone=.04*np.cos(2*math.pi*bundle+.3*np.sin(curl))
-                filament_tone=.046*np.cos(2*math.pi*fiber+.22*np.sin(2*math.pi*bundle))
+                bundle_tone=.053*np.cos(2*math.pi*bundle+.3*np.sin(curl))
+                filament_tone=.062*np.cos(2*math.pi*fiber+.22*np.sin(2*math.pi*bundle))
                 length_variation=.016*np.sin(2*math.pi*v+pigment_phase)
                 fiber_variation=bundle_tone+filament_tone
                 fiber_cross_section=.012*(1-2*np.abs(across))
-                fiber_slope=.16*np.sin(2*math.pi*fiber)
+                fiber_slope=.24*np.sin(2*math.pi*fiber)
                 fiber_drift=(.63*np.cos(curl)+.54*np.cos(2*curl))*2*math.pi/tile_height
             else:
                 length_variation=.025*np.sin(2*math.pi*v+pigment_phase)

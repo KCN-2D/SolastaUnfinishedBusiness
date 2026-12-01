@@ -414,7 +414,7 @@
             bool fineCoordinates=role>=0.5 || (_CoreFineStrength>0 && abs(groomDet)>1e-20);
             bool nativeCore=role<0.5 && _NativePigmentMean<=0 && fineCoordinates;
             float fineWeight=role>=0.5 ? 1 : _CoreFineStrength;
-            if(nativeCore) fineWeight=max(fineWeight,.66*_CoreResponse);
+            if(nativeCore) fineWeight=max(fineWeight,_CoreResponse);
             float strandVariation=0;
             float strandOcclusion=1;
             float4 groom = float4(1,1,1,1);
@@ -425,7 +425,7 @@
                 // The opaque support represents strand bundles. Its normal
                 // bands stay resolvable at portrait size; separate transparent
                 // fibers retain the atlas's individual-strand coordinates.
-                float normalFrequency=nativeCore ? 1.06 : (role<0.5 ? .45 : 1);
+                float normalFrequency=nativeCore ? .68 : (role<0.5 ? .45 : 1);
                 float2 normalScale=normalFrequency;
                 float2 normalCoordinates=atlasCard?groomCoordinates:frac(i.sourceAndGroom.zw*normalScale);
                 float2 normalUV=origin+float2(0.04,0.025)*0.25+normalCoordinates*groomSampleScale;
@@ -433,6 +433,7 @@
                 fine = SourceGroomUnpack(tex2Dgrad(_GroomNormal, normalUV, normalDx*groomSampleScale, normalDy*groomSampleScale));
                 fine = lerp(float3(0,0,1),SourceGroomFineInRender(fine,dPdx,dPdy,normalDx,normalDy,renderN,renderT,renderB),fineWeight);
                 float reliefStrength=(airy || atlasCard) ? _FineReliefStrength : (role<0.5 ? _CoreReliefStrength : 1);
+                if(nativeCore) reliefStrength=max(reliefStrength,.94*_CoreResponse);
                 if(reliefStrength<1 && !airy)fine=SourceGroomNativeIntensity(fine,reliefStrength);
                 if(airy)
                 {
@@ -557,21 +558,22 @@
                     {
                         if(nativeCore)
                         {
-                            // The fine atlas stores achromatic pigment around the
-                            // midpoint of its 0.65 to 1 range. Keep the dye's mean.
-                            float relativePigment=dot(groomPigment,float3(0.2126,0.7152,0.0722))/.825;
-                            groomPigment=lerp(1,relativePigment,max(_CoreGroomPigmentStrength,.30*_CoreResponse));
+                            // Let strand grooves carry most of the narrow contrast
+                            // on the opaque locks while the base atlas carries hue.
+                            float strandPigment=dot(groomPigment,float3(0.2126,0.7152,0.0722));
+                            float relativePigment=lerp(.59,1.35,smoothstep(.65,1,strandPigment));
+                            groomPigment=lerp(1,relativePigment,max(_CoreGroomPigmentStrength,.90*_CoreResponse));
                         }
                         else groomPigment=lerp(1,groomPigment,_CoreGroomPigmentStrength);
                     }
-                    float fiberColorStrength=nativeCore ? max(_FiberColorStrength,.48*_CoreResponse) : _FiberColorStrength;
+                    float fiberColorStrength=nativeCore ? max(_FiberColorStrength,.68*_CoreResponse) : _FiberColorStrength;
                     pigment*=groomPigment*(1+fiberColorStrength*fineWeight*variation);
                 }
             }
             // The legacy fake reflection is already represented by the modern
             // fiber BRDF. Adding it to pigment would wash out dark dyes and
             // turn pale hair into opaque sculpted highlights.
-            o.Albedo = pigment+(mask<=0.5 ? nativeLookupPigment*(1-_CoreResponse) : 0);
+            o.Albedo = pigment+(mask<=0.5 ? nativeLookupPigment*(1-_CoreResponse)*(nativeCore ? .45 : 1) : 0);
             o.Normal = mask<=0.5 ? SourceGroomBackFaceNormal(normal,renderN,view,i.sourceFacing) : normal;
 
 
@@ -583,6 +585,7 @@
             float strandLuster=saturate(_FiberSmoothness*lusterScale+0.12*strandVariation
                 +0.035*(groom.a-0.5));
             o.Smoothness = mask <= 0.5 ? lerp(_FiberSmoothness,strandLuster,_CoreResponse) : _Smoothness;
+            if(nativeCore && mask<=0.5)o.Smoothness*=lerp(1,.52,_CoreResponse);
             o.Occlusion = strandOcclusion;
             o.Alpha = 1;
             float det=dUVdx.x*dUVdy.y-dUVdx.y*dUVdy.x;

@@ -190,6 +190,12 @@ public static class GraphicsCharacterPatcher
     public static class LateUpdate_Patch
     {
         [UsedImplicitly]
+        public static void Postfix(GraphicsCharacter __instance)
+        {
+            if (__instance is GraphicsCharacterHero hero && hero) RacesContext.RestoreAppearanceAnimation(hero);
+        }
+
+        [UsedImplicitly]
         public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
         {
             var codes = new List<CodeInstruction>(instructions);

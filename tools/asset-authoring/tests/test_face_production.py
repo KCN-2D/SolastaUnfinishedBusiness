@@ -29,6 +29,66 @@ PACKAGE_TEST_VERSION=datetime.date.min.isoformat().replace('-','.')+'.1'
 
 
 class FaceProductionContracts(unittest.TestCase):
+    def test_reverse_facing_expression_restrains_a_continuous_rest_surface_field(self):
+        surface, _ = build.source_owner()
+        reference = np.array([[0, 0, 0], [.01, 0, 0], [0, .01, 0], [.01, .01, 0],
+                              [.1, 0, 0], [.11, 0, 0], [.1, .01, 0]])
+        triangles = np.array([[0, 1, 2], [1, 3, 2], [4, 5, 6]])
+        groups = np.arange(len(reference))
+        pose = reference.copy()
+        pose[2, 1] = .002
+        proposal = reference.copy()
+        proposal[:, 2] += .001
+        proposal[2, 1] -= .004
+
+        _, rest = surface.preserve_surface_orientation(reference, proposal, triangles, np.eye(4), groups=groups)
+        fitted, report = surface.preserve_surface_orientation(reference, proposal, triangles, np.eye(4),
+            groups=groups, group_falloff=.025, additional_poses=(pose,))
+
+        self.assertEqual(rest['surfaceScaleFactor'], 1.)
+        self.assertGreater(report['initialFacingFailures'], 0)
+        self.assertGreater(report['surfaceScaleFactor'], 0.)
+        self.assertLess(report['surfaceScaleFactor'], 1.)
+        self.assertGreater((pose + fitted - reference)[2, 1], 0.)
+        self.assertLess(fitted[3, 2], proposal[3, 2])
+        np.testing.assert_array_equal(fitted[4:], proposal[4:].astype(np.float32))
+
+    def test_relative_jaw_profile_reduces_a_second_bump_near_the_chin_end(self):
+        surface, art = build.source_owner()
+        height = .06
+        eyes = np.array([[-.029, -.02, height], [.029, -.02, height]])
+        mouth = np.zeros(3)
+        levels = np.linspace(-.86, -.10, 45) * height
+        angles = np.linspace(0., 2. * np.pi, 32, endpoint=False)
+        width = .04 * (1. - .28 * (levels / height + .30) ** 2)
+        depth = .032 - .019 * (levels / height + .36) ** 2
+        x = width[:, None] * np.sin(angles)
+        y = .018 - depth[:, None] * np.cos(angles)
+        z = np.broadcast_to(levels[:, None], x.shape)
+        native = np.stack((x, y, z), axis=-1).reshape(-1, 3)
+        triangles = []
+        for row in range(len(levels) - 1):
+            for side in range(len(angles)):
+                first = row * len(angles) + side
+                last = row * len(angles) + (side + 1) % len(angles)
+                triangles.extend(((first, last, first + len(angles)),
+                                  (last, last + len(angles), first + len(angles))))
+        triangles = np.asarray(triangles)
+        groups = art.weld_groups(native)
+        topology = surface.facial_surface_topology(triangles, groups)
+        native_indices, _, native_edges, _ = topology
+        authored = native.copy()
+        bump = .004 * np.exp(-.5 * ((z + .75 * height) / .002) ** 2) * np.maximum(np.cos(angles), 0.)
+        authored[:, 1] -= bump.ravel()
+
+        corrected = surface.fair_mandibular_contours(authored, topology, groups, np.ones(len(native)),
+            native[native_indices], native_edges, eyes, mouth, height, .004)
+
+        centre = (np.argmin(abs(levels + .75 * height))) * len(angles)
+        self.assertGreater(corrected[centre, 1] - authored[centre, 1], .001)
+        self.assertLess(abs(corrected[centre, 1] - native[centre, 1]), .003)
+        np.testing.assert_array_equal(corrected[-len(angles):], authored[-len(angles):])
+
     def test_character_scene_header_accepts_blender_compression(self):
         from compression import zstd
 

@@ -45,16 +45,11 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         public static void Prefix(CharacterStageIdentityDefinitionPanel __instance,
             MorphotypeElementDefinition.ElementCategory __0)
         {
-            if (IsHeadShape(__0))
+            if (RacesContext.IsFaceOrGroomShape(__0))
                 RacesContext.NoteAppearanceEdit(__instance.currentHero,
-                    __instance.CommonData.CharacterViewportCustomization.GraphicsCharacter);
+                    __instance.CommonData.CharacterViewportCustomization);
         }
     }
-
-    private static bool IsHeadShape(MorphotypeElementDefinition.ElementCategory category) =>
-        category is MorphotypeElementDefinition.ElementCategory.FaceShape or
-            MorphotypeElementDefinition.ElementCategory.HairShape or
-            MorphotypeElementDefinition.ElementCategory.BeardShape;
 
     [HarmonyPatch(typeof(CharacterStageIdentityDefinitionPanel),
         nameof(CharacterStageIdentityDefinitionPanel.OnCustomizationAdditionalValueChanged))]
@@ -110,7 +105,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             {
                 // Reopening the same close-up would sample the animated head again
                 // and move the framing on every selection.
-                return !IsHeadShape(elementCategory) ||
+                return !RacesContext.IsFaceOrGroomShape(elementCategory) ||
                        !viewport.CanBeRotated || viewport.target != CharacterViewport.Target.HeadSlowLerp ||
                        !viewport.virtualCamera || viewport.virtualCamera.Priority <= 0;
             }
