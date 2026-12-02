@@ -736,6 +736,17 @@ Check 'every staged input receipt matches source and destination hashes' (@($cop
     $_.sha256 -cne (Get-FileHash -LiteralPath (Join-Path $owned $_.relative) -Algorithm SHA256).Hash
 }).Count -eq 0)
 Check 'staging preserves original preference, save and character bytes, sizes and write times' ((Snapshot $native) -ceq $before)
+$preferencesOnly=Join-Path $fixture 'PreferencesOnly'
+$copiedPreferences=@(New-VerificationNativeUserData $native $preferencesOnly $prefs 'preferences-only-owner' -ContentInputs @())
+Check 'an empty content selection copies preferences without campaign or session data' (
+    $copiedPreferences.Count -eq 2 -and
+    -not (Test-Path -LiteralPath (Join-Path $preferencesOnly 'UserContent')) -and
+    -not (Test-Path -LiteralPath (Join-Path $preferencesOnly 'TempSessionData')))
+$sessionOnly=Join-Path $fixture 'SessionOnly'
+$copiedSession=@(New-VerificationNativeUserData $native $sessionOnly $prefs 'session-only-owner' -ContentInputs @('TempSessionData'))
+Check 'a scoped content selection copies only the requested data and preferences' (
+    $copiedSession.Count -eq 3 -and (Test-Path -LiteralPath (Join-Path $sessionOnly 'TempSessionData/lore.json')) -and
+    -not (Test-Path -LiteralPath (Join-Path $sessionOnly 'UserContent')))
 $audioPrefs=Join-Path $fixture 'AudioPreferences';$audioOwned=Join-Path $fixture 'AudioOwned'
 $audioInput='<UserPreferences><Settings><Audio><MasterVolume>0.7</MasterVolume><MusicVolume>0.4</MusicVolume></Audio><Gui><FontSize>18</FontSize></Gui></Settings></UserPreferences>'
 Put $audioPrefs 'UserPreferences.xml' $audioInput
@@ -797,14 +808,15 @@ $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $report -Encoding U
     }
 }
 
-function Invoke-PackageManifestContracts([string]$Directory) {
-    [void][IO.Directory]::CreateDirectory($Directory)
+function Invoke-PackageManifestContracts([string]$Directory, $RunnerAst, [string]$RuntimePath) {
+    $stage = Join-Path $Directory 'Stage'
+    [void][IO.Directory]::CreateDirectory($stage)
     foreach ($name in @('Bulette_Snow.png','Bulette_Young.png','Bulette.png')) {
-        [IO.File]::WriteAllText((Join-Path $Directory $name), $name)
+        [IO.File]::WriteAllText((Join-Path $stage $name), $name)
     }
-    $manifest=@(Get-GtManifest $Directory)
-    Assert-GtManifest $Directory $manifest
-    Assert-GtManifest $Directory @($manifest | Sort-Object path -Descending)
+    $manifest=@(Get-GtManifest $stage)
+    Assert-GtManifest $stage $manifest
+    Assert-GtManifest $stage @($manifest | Sort-Object path -Descending)
     $checks=@('unchanged package','manifest order independence')
     foreach ($kind in @('duplicate path','wrong hash','wrong size','wrong case','missing file','unexpected file')) {
         $candidate=@($manifest | ConvertTo-Json | ConvertFrom-Json | ForEach-Object { $_ })
@@ -817,11 +829,40 @@ function Invoke-PackageManifestContracts([string]$Directory) {
             'unexpected file' { $candidate+=@{path='unexpected.txt';size=0;sha256='0' * 64} }
         }
         $rejected=$false
-        try { Assert-GtManifest $Directory $candidate } catch { $rejected=$true }
+        try { Assert-GtManifest $stage $candidate } catch { $rejected=$true }
         if (-not $rejected) { throw "Package manifest accepted $kind." }
         $checks+=($kind + ' rejected')
     }
-    return [ordered]@{status='PASS';scope='Actual manifest generation and comparison with native files and reordered or invalid manifests.';cases=$checks}
+    $formalOutput = Join-Path $Directory 'Output'
+    [void][IO.Directory]::CreateDirectory($formalOutput)
+    [IO.File]::WriteAllText((Join-Path $formalOutput 'Bulette.png'), 'another build')
+    Import-ContractBinding @{build = [pscustomobject]@{manifest = $manifest}}
+    $runnerChecks = @($RunnerAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Assert-GtManifest'
+    }, $true))
+    if ($runnerChecks.Count -ne 2) { throw 'Expected manifest checks before and after the native run.' }
+    foreach ($check in $runnerChecks) {
+        & ([scriptblock]::Create($check.Extent.Text))
+    }
+    $checks+= 'runner can replay the selected stage after a newer formal build'
+    [IO.File]::WriteAllText((Join-Path $stage 'Bulette.png'), 'changed staged content')
+    foreach ($check in $runnerChecks) {
+        $rejected = $false
+        try { & ([scriptblock]::Create($check.Extent.Text)) }
+        catch { $rejected = $_.Exception.Message -ceq 'Manifest mismatch: Bulette.png' }
+        if (-not $rejected) { throw 'The runner accepted changed staged content.' }
+    }
+    $checks+= 'runner detects changed stage content before and after execution'
+    $runtimeCommand = Get-Command -Name $RuntimePath -ErrorAction Stop
+    foreach ($mode in @('Probe','Startup')) {
+        $parameterSet = $runtimeCommand.ParameterSets | Where-Object Name -ceq $mode
+        if ('InstalledBaseline' -cnotin $parameterSet.Parameters.Name) {
+            throw "The staged assembly cannot be verified in runtime mode $mode."
+        }
+    }
+    $checks+= 'native probe and startup modes both accept a pinned installed assembly'
+    return [ordered]@{status='PASS';scope='Actual package manifest checks and runner validation with owned file fixtures.';cases=$checks}
 }
 
 function Invoke-BuildAssetRetentionContracts([string]$Directory) {
@@ -876,6 +917,7 @@ function Invoke-BuildStageContracts($CommonAst,[string]$Directory) {
         . ([scriptblock]::Create((Read-ContractFunction $CommonAst 'Copy-GtBuildStage')))
         $checks=[Collections.Generic.List[object]]::new()
         $state=@{next=0;root=$Directory}; $stamp=[datetime]::SpecifyKind([datetime]'2026-11-01T01:02:03',[DateTimeKind]::Utc)
+        $lastBuild=Join-Path $Directory 'LastCompletedBuild.json'
         function Assert-StageContract([bool]$Passed,[string]$Name) {
             if (-not $Passed) { throw "Build Stage contract failed: $Name" }
             $checks.Add([ordered]@{name=$Name;status='PASS'})
@@ -905,7 +947,7 @@ function Invoke-BuildStageContracts($CommonAst,[string]$Directory) {
             return @{parent=$parent;output=$output;source=$source;prior=$prior;priorFile=$priorFile;build=$build;manifest=$manifest;destination=(Join-Path $build 'Stage/SolastaUnfinishedBusiness/m.bin')}
         }
         function Invoke-StageFixture($Fixture) {
-            Copy-GtBuildStage $Fixture.output $Fixture.build $Fixture.manifest ([datetime]'2026-11-01T02:00:00Z')
+            $Fixture.storage=Copy-GtBuildStage $Fixture.output $Fixture.build $Fixture.manifest ([datetime]'2026-11-01T02:00:00Z') -PreviousBuildIndex $lastBuild
             Assert-GtManifest (Join-Path $Fixture.build 'Stage/SolastaUnfinishedBusiness') $Fixture.manifest
         }
         $f=New-StageFixture; $attributes=[int][IO.File]::GetAttributes($f.priorFile)
@@ -922,6 +964,35 @@ function Invoke-BuildStageContracts($CommonAst,[string]$Directory) {
         Assert-StageContract ((Get-StageFileIdentity $f.destination) -ne (Get-StageFileIdentity $f.priorFile)) 'A short directory without build ownership cannot supply staging bytes'
         $f=New-StageFixture -NoPrevious; Invoke-StageFixture $f
         Assert-StageContract ((Get-StageFileIdentity $f.destination) -ne (Get-StageFileIdentity $f.source)) 'First build remains an independent verified copy'
+        $owner=New-StageFixture -ShortNames
+        $ownerReceiptPath=Join-Path $owner.prior 'Build.json'
+        $ownerReceipt=Read-GtObject $ownerReceiptPath
+        $ownerReceipt.completedUtc='2026-11-01T01:15:00Z'
+        Write-GtJson $ownerReceiptPath $ownerReceipt
+        $crossRoot=New-StageFixture -NoPrevious
+        $registered=@{schemaVersion=1;directory=$owner.prior;receiptSha256=Get-GtHash $ownerReceiptPath}
+        Write-GtJson $lastBuild $registered
+        Invoke-StageFixture $crossRoot
+        Assert-StageContract ($crossRoot.storage.sourceBuild -eq $owner.prior -and $crossRoot.storage.linkedFiles -eq 1 -and
+            $crossRoot.storage.linkedBytes -eq $crossRoot.manifest[0].size -and
+            (Get-StageFileIdentity $crossRoot.destination) -eq (Get-StageFileIdentity $owner.priorFile)) 'Distinct evidence roots reuse the last verified build and record the linked payload'
+        $crossRoot=New-StageFixture
+        Invoke-StageFixture $crossRoot
+        Assert-StageContract ($crossRoot.storage.sourceBuild -eq $owner.prior -and
+            (Get-StageFileIdentity $crossRoot.destination) -eq (Get-StageFileIdentity $owner.priorFile)) 'A newer verified build in a different evidence root takes precedence over an older sibling'
+        $sibling=New-StageFixture
+        $siblingReceiptPath=Join-Path $sibling.prior 'Build.json'
+        $siblingReceipt=Read-GtObject $siblingReceiptPath
+        $siblingReceipt.completedUtc='2026-11-01T01:30:00Z'
+        Write-GtJson $siblingReceiptPath $siblingReceipt
+        Invoke-StageFixture $sibling
+        Assert-StageContract ($sibling.storage.sourceBuild -eq $sibling.prior -and
+            (Get-StageFileIdentity $sibling.destination) -eq (Get-StageFileIdentity $sibling.priorFile)) 'A newer verified sibling takes precedence over the cross-root index'
+        $registered.receiptSha256='0'*64
+        Write-GtJson $lastBuild $registered
+        $crossRoot=New-StageFixture -NoPrevious; Invoke-StageFixture $crossRoot
+        Assert-StageContract ($crossRoot.storage.copiedFiles -eq 1 -and
+            (Get-StageFileIdentity $crossRoot.destination) -ne (Get-StageFileIdentity $owner.priorFile)) 'A stale cross-root receipt digest cannot authorize stage reuse'
         $f=New-StageFixture
         [IO.File]::SetAttributes($f.priorFile,[IO.FileAttributes]::Archive)
         $bytes=[IO.File]::ReadAllBytes($f.priorFile); $bytes[0]=$bytes[0] -bxor 1; [IO.File]::WriteAllBytes($f.priorFile,$bytes)
@@ -2138,10 +2209,11 @@ else {
             if($source -ceq $RetentionSource){throw 'The retention fixture did not isolate artifact deletion.'}
             function Invoke-RetentionFixtureClear {
                 param([string]$ArtifactRoot,[switch]$PruneSuperseded,[long]$MaxRetainedBytes,[string[]]$ReferencePath,[string[]]$PreserveDirectory,[switch]$Apply,[switch]$PassThru)
-                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $script:GameTestArtifactRoot -and $ArtifactRoot -cne $EvidenceRoot -and
+                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $EvidenceRoot -and $ArtifactRoot -cne $script:GameTestArtifactRoot -and
                     $PruneSuperseded -and $Apply -and $PassThru -and
                     $MaxRetainedBytes -eq $MaxRetainedEvidenceBytes -and $ReferencePath.Count -eq 1 -and
-                    $ReferencePath[0] -ceq $StorageReferencePath[0] -and $PreserveDirectory.Count -eq 1 -and $PreserveDirectory[0] -ceq $run)
+                    $ReferencePath[0] -ceq $StorageReferencePath[0] -and $PreserveDirectory.Count -eq 2 -and
+                    $PreserveDirectory[0] -ceq $run -and $PreserveDirectory[1] -ceq $BuildDirectory)
                 $receipt=Join-Path $run 'Cleanup.json'
                 Write-GtJson $receipt @{policy=@{budgetSatisfied=-not $fixture['overBudget'];retainedBytes=100}}
                 return @{path=$receipt}
@@ -2160,14 +2232,14 @@ else {
                 @{name='validation only';status='PASS';validateOnly=$true;retention=0;release=0},
                 @{name='retention disabled';status='PASS';budget=0;retention=0;release=1},
                 @{name='no runtime result';status='ERROR';runtime=$false;retention=0;release=0},
-                @{name='workspace budget exceeded';status='PASS';overBudget=$true;budget=50;retention=1;release=1},
+                @{name='evidence root budget exceeded';status='PASS';overBudget=$true;budget=50;retention=1;release=1},
                 @{name='native data retained';status='PASS';keepNative=$true;retention=1;release=1}
             )) {
                 $run=Join-Path $FixtureDirectory $fixture.name;[void][IO.Directory]::CreateDirectory($run)
                 $calls=@{retention=0;release=0;argumentsExact=$true;releaseArgumentsExact=$true}
                 Import-ContractBinding @{result=@{status=$fixture.status;runtimeResult=$(if($fixture.ContainsKey('runtime') -and -not $fixture.runtime){$null}else{'Runtime/Result.json'});
                     restored=$(if($fixture.ContainsKey('restored')){$fixture.restored}else{$true})};
-                    EvidenceRoot=$FixtureDirectory;StorageReferencePath=@('CurrentInputs.json');
+                    EvidenceRoot=$FixtureDirectory;BuildDirectory=(Join-Path $FixtureDirectory 'BuildInputs');StorageReferencePath=@('CurrentInputs.json');
                     ValidateOnly=[bool]$fixture['validateOnly'];KeepNativeUserData=[bool]$fixture['keepNative'];
                     MaxRetainedEvidenceBytes=$(if($fixture.ContainsKey('budget')){$fixture.budget}else{40000000000})}
                 . ([scriptblock]::Create($source))
@@ -2536,6 +2608,22 @@ else {
             return [pscustomobject]@{run=$outer;runtime=$inner;native=$companion;resultHash=(Get-GtHash (Join-Path $outer 'Result.json'));
                 runtimeHash=(Get-GtHash (Join-Path $inner 'Result.json'));sourceHash=(Get-GtHash (Join-Path $outer 'SourceFreeze.json'))}
         }
+        $area=New-StorageArea 'failed-native-compilation'
+        $run=New-StorageRuntime $area 'owner' 0 'failed'
+        Set-StorageRuntimeResult $run {
+            $args[0]|Add-Member -NotePropertyName compilationSucceeded -NotePropertyValue $false
+            $args[0].processId=$null
+            $args[0].PSObject.Properties.Remove('originalNativeFilesUnchanged')
+        }
+        $before=Get-GtHash (Join-Path $run 'Result.json')
+        $empty=Clear-GtNativeUserData -RunDirectory $run
+        Add-StorageCheck 'compilation failure before staging reports no native data' ($empty.status -ceq 'NO_NATIVE_DATA' -and
+            $empty.actions.Count -eq 0 -and $empty.runtimeResultSha256 -ceq $before -and
+            (Get-GtHash (Join-Path $run 'Result.json')) -ceq $before)
+        Write-GtJson (Join-Path $run 'Native-OriginalFiles-Before.json') @()
+        $held=Clear-GtNativeUserData -RunDirectory $run
+        Add-StorageCheck 'a native snapshot requires restoration evidence despite compilation failure' ($held.status -ceq 'RETAINED')
+
         $release=New-StorageReleaseOwner 'completed'
         $provenance=Join-Path $Directory 'NativeReleaseProvenance.json'
         Write-GtJson $provenance @{schemaVersion=1;paths=@($release.run)}
@@ -3679,7 +3767,8 @@ try {
     $common=Read-ContractSource $archived['tools/game-test/GameTest.Common.ps1']
     $result.persistentSync=Invoke-PersistentSyncContracts (Read-ContractSource $archived['tools/runtime-verification/Invoke-SolastaSemiAutoTest.ps1']) $desktop (Join-Path $run 'PersistentSync')
     $result.nativeEvidencePaths=Invoke-NativeEvidencePathContracts $archived['tools/runtime-verification/EvidencePaths.ps1'] $common $runtime (Join-Path $run 'NativeEvidencePaths')
-    $result.packageManifest=Invoke-PackageManifestContracts (Join-Path $run 'PackageManifest')
+    $runner = Read-ContractSource $archived['tools/game-test/Invoke-GameTest.ps1']
+    $result.packageManifest=Invoke-PackageManifestContracts (Join-Path $run 'PackageManifest') $runner $archived['tools/runtime-verification/Invoke-RuntimeVerification.ps1']
     $buildScript=Read-ContractSource $archived['tools/game-test/New-GameTestBuild.ps1']
     $result.buildDiagnostics=Invoke-BuildDiagnosticContracts $buildScript $common (Join-Path $run 'BuildDiagnostics')
     $result.buildStage=Invoke-BuildStageContracts $common (Join-Path $run 'BuildStage')
@@ -3687,11 +3776,11 @@ try {
     $result.sourceIdentity=Invoke-SourceIdentityContracts $common (Join-Path $run 'SourceIdentity')
     $result.modLoadPlan=Invoke-ModLoadPlanContracts $runtime (Join-Path $run 'ModLoadPlan')
     $result.nativeUserData=Invoke-NativeUserDataContracts $runtime (Join-Path $run 'NativeUserData')
-    $result.presentationReview=Invoke-PresentationReviewContracts $archived['tools/game-test/Review-PresentationEvidence.ps1'] (Read-ContractSource $archived['tools/game-test/Invoke-GameTest.ps1']) (Join-Path $run 'PresentationReview')
+    $result.presentationReview=Invoke-PresentationReviewContracts $archived['tools/game-test/Review-PresentationEvidence.ps1'] $runner (Join-Path $run 'PresentationReview')
     $result.presentationWriter=Invoke-PresentationWriterContracts $archived['tools/runtime-verification/Probes/PresentationCapture.cs'] $archived['tools/game-test/Review-PresentationEvidence.ps1'] (Join-Path $run 'PresentationWriter')
     [void](Read-ContractSource $archived['tools/game-test/Clear-GameTestArtifacts.ps1'])
     $result.storageCleanup=Invoke-StorageCleanupContracts $archived (Join-Path $run 'StorageCleanup')
-    $result.desktopFocusBoundary=Invoke-DesktopFocusBoundaryContract $archived['tools/runtime-verification/WindowsDesktop.cs'] (Join-Path $run 'DesktopFocusBoundary') $runtime $desktop (Read-ContractSource $archived['tools/game-test/Invoke-GameTest.ps1'])
+    $result.desktopFocusBoundary=Invoke-DesktopFocusBoundaryContract $archived['tools/runtime-verification/WindowsDesktop.cs'] (Join-Path $run 'DesktopFocusBoundary') $runtime $desktop $runner
     $preflight=@($runtime.FindAll({
         param($node)
         $node -is [Management.Automation.Language.IfStatementAst] -and

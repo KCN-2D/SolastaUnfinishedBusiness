@@ -22,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/blender-models/CharacterFaces"))
-from build_models import PUBLIC_RELATIVE_PATH, RESOURCE_FILES, resource_release_metadata, catalog_payloads, checked_catalog_path, checked_source_path, completed_resource_payloads, create_declared_payload_plan, resource_art_acceptance
+from build_models import PUBLIC_RELATIVE_PATH, RESOURCE_FILES, RESOURCE_PACKAGE, resource_release_metadata, catalog_payloads, checked_catalog_path, checked_source_path, completed_resource_payloads, create_declared_payload_plan, resource_art_acceptance
 
 ARTIFACTS = ROOT / "tools/game-test/artifacts"
 WORKSPACE = ROOT / "tools/asset-authoring/workspace"
@@ -1715,10 +1715,12 @@ def minimum_reference_paths(paths):
     return sorted((str(path) for path in paths if directories.isdisjoint(path.parents)),key=str.casefold)
 
 
-def select_retired(catalogs, public_sha, keep_accepted, source_hashes=()):
+def select_retired(catalogs, public_sha, keep_accepted, source_hashes=(), *, verified_publication=False):
     adopted = [row for row in catalogs if row["sha256"] == public_sha and row["accepted"]]
+    if not adopted and verified_publication:
+        adopted = [row for row in catalogs if row["sha256"] == public_sha]
     if not adopted:
-        raise ValueError("No accepted local catalog matches the adopted product manifest")
+        raise ValueError("No accepted or verified published local catalog matches the adopted product manifest")
     current = max(adopted, key=lambda row: row["modified"])
     previous = sorted((row for row in catalogs if row["accepted"] and row["sha256"] != public_sha),
                       key=lambda row: row["modified"], reverse=True)
@@ -1763,6 +1765,42 @@ def distribution_catalog():
     return catalog.lower(), guards
 
 
+def published_catalog_guard(catalog_sha, product_guards):
+    """Pin the exact public release used as a storage owner."""
+    packs = PUBLIC.with_name(RESOURCE_FILES['packs'])
+    if packs not in product_guards:
+        return {}
+    distribution = read(checked_source_path(packs))
+    try:
+        tag = resource_release_metadata(distribution.get('version'))['tag_name']
+    except ValueError:
+        return {}
+    base_url = RESOURCE_PACKAGE['downloadBaseUrl'].format(tag=tag)
+    if distribution.get('baseUrl') != base_url or distribution.get('catalogSha256') != catalog_sha:
+        return {}
+    receipt_path = checked_catalog_path(WORKSPACE / 'ModelReleaseReceipts', tag + '.json')
+    if not receipt_path.is_file():
+        return {}
+    content = checked_source_path(receipt_path).read_bytes()
+    try:
+        receipt = json.loads(content.decode('utf-8-sig'))
+    except (UnicodeError, ValueError):
+        return {}
+    release_url = base_url.replace('/releases/download/', '/releases/tag/').rstrip('/')
+    if (not isinstance(receipt, dict) or receipt.get('status') != 'PASS_PUBLISHED_MODEL_RESOURCES' or
+            receipt.get('tag') != tag or receipt.get('url') != release_url or
+            receipt.get('catalogSha256') != catalog_sha):
+        return {}
+    assets = receipt.get('assets')
+    if not isinstance(assets, list):
+        return {}
+    for path, digest in product_guards.items():
+        matches = [asset for asset in assets if isinstance(asset, dict) and asset.get('name') == path.name]
+        if len(matches) != 1 or matches[0].get('sha256') != digest or matches[0].get('bytes') != path.stat().st_size:
+            return {}
+    return {receipt_path: hashlib.sha256(content).hexdigest()}
+
+
 def plan(output, apply=False, keep_accepted=2,retain_directories=(),retirement_baseline=None,*,replay_inputs_only=False):
     if replay_inputs_only and apply:
         raise ValueError('Replay input discovery is read-only')
@@ -1792,6 +1830,7 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
     product_sha, product_guards = distribution_catalog()
     public_sha = product_sha
     distribution_guards = dict(product_guards)
+    publication_guard = {}
     if retirement_baseline is not None:
         baseline = checked_source_path(retirement_baseline)
         reference = next((row for row in catalogs if row['manifest'] == baseline and row['accepted']), None)
@@ -1799,8 +1838,12 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
             raise ValueError('The retirement baseline must be an accepted catalog manifest in an owned workspace.')
         public_sha = reference['sha256']
         distribution_guards[baseline] = public_sha
+    else:
+        publication_guard = published_catalog_guard(product_sha, product_guards)
+        distribution_guards.update(publication_guard)
     try:
-        current, keep, old = select_retired(catalogs, public_sha, keep_accepted)
+        current, keep, old = select_retired(catalogs, public_sha, keep_accepted,
+                                            verified_publication=bool(publication_guard))
     except ValueError as error:
         record = {"schemaVersion": 1, "status": "retained-no-adopted-owner", "reason": str(error),
                   "plans": [], "completedCatalogs": len(catalogs), "unverifiedRetained": retained,
@@ -1810,7 +1853,8 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
         return record
     authored_source_hashes = adopted_source_hashes(current)
     source_hashes = authored_source_hashes | ({product_sha, product_guards[PUBLIC]} - {public_sha})
-    current, keep, old = select_retired(catalogs, public_sha, keep_accepted, source_hashes)
+    current, keep, old = select_retired(catalogs, public_sha, keep_accepted, source_hashes,
+                                        verified_publication=bool(publication_guard))
     catalog_roots={row['directory']for row in catalogs if row['sha256']in keep}
     if authored_source_hashes:
         catalog_roots.add(checked_catalog_path(Path(read(current['directory']/'Catalog/CatalogQuality.json')['sourceCatalog'])).parent)
@@ -1841,7 +1885,8 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
         live=live|declared_live_inputs(requested_catalogs,unresolved,generation_cache=generation_cache,
                                       retirement_ancestors=retirement_ancestors)
     if replay_inputs_only:
-        if distribution_catalog() != (product_sha, product_guards) or retirement_baseline is not None and sha(baseline) != public_sha:
+        if (distribution_catalog() != (product_sha, product_guards) or
+                any(sha(path) != digest for path, digest in distribution_guards.items() if path not in product_guards)):
             raise ValueError('Product or retirement baseline changed during replay input discovery')
         paths=minimum_reference_paths(live|protected)
         write(output/'ReplayInputs.json',dict(schemaVersion=1,paths=paths))
@@ -1889,6 +1934,7 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
                       "logicalBytes": result["logicalBytes"]})
     record = {"schemaVersion": 1, "status": "planned", "adopted": str(current["directory"]),
               "adoptedManifestSha256": product_sha, "keepAcceptedCatalogs": keep_accepted,
+              "publicationReceipt": str(next(iter(publication_guard))) if publication_guard else None,
               "retirementBaseline": {"path": str(baseline), "sha256": public_sha} if retirement_baseline is not None else None,
               "retainedCatalogHashes": sorted(keep), "completedCatalogs": len(catalogs),
               "retainedSourceCatalogHashes": sorted(source_hashes),
@@ -1902,7 +1948,7 @@ def _plan(output,apply,keep_accepted,scope,retain_directories=(),retirement_base
               "scope": "Declared inactive outputs outside adopted, previous and explicitly retained work. Replay inputs are retained from those owners; creation time does not keep disposable candidates."}
     if apply:
         if (distribution_catalog() != (product_sha, product_guards) or
-                retirement_baseline is not None and sha(baseline) != public_sha or
+                any(sha(path) != digest for path, digest in distribution_guards.items() if path not in product_guards) or
                 (sha(references_path) if references_path.exists() else None) != original_sha):
             raise ValueError("Product or references changed during storage planning")
         write(output / "ReferencesBefore.json", before)

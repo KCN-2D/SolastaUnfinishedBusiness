@@ -7314,12 +7314,13 @@ def fair_mandibular_contours(points, topology, groups, mobility, native_points, 
     envelope = mandibular_profile(surface, edges, heights, directions, eyes, mouth, height)
     reference = mandibular_profile(native_points, native_edges, heights, directions, eyes, mouth, height)
 
-    # Fit the sculpted depth relative to the source profile. Use available cuts
-    # at the edge of each section so a bump near the underside is still covered.
+    # Include fine irregularities already present in the native silhouette.
+    # The local linear fit preserves the larger turns of the cheek and jaw.
+    profiles = (envelope - reference) + .75 * reference
     correction = np.zeros_like(envelope)
     spacing = (heights[None, :] - heights[:, None]) / (height * .095)
     kernel = np.exp(-.5 * spacing ** 2) * (np.abs(spacing) <= 2.5)
-    for axis, depth in enumerate((envelope - reference).T):
+    for axis, depth in enumerate(profiles.T):
         valid = np.flatnonzero(np.isfinite(depth))
         for section in np.split(valid, np.flatnonzero(np.diff(valid) > 1) + 1):
             if len(section) < 4:

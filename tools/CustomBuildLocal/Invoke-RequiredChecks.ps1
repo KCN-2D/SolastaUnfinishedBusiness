@@ -120,6 +120,16 @@ try {
             Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--cached','--name-only',$comparison,'--')) `
                 -PackageInputs @(Invoke-GtGit @('diff','--cached','--name-only','--diff-filter=ACMRT',$comparison,'--','SolastaUnfinishedBusiness/'))
         } elseif (($gitWrite -and $gitWrite.action -eq 'push') -or $eventName -eq 'Stop') {
+            if ($eventName -eq 'Stop') {
+                $modelRoots = @('tools/blender-models/', 'SolastaUnfinishedBusiness/BlenderModels/',
+                    'SolastaUnfinishedBusiness/Resources/')
+                $staged = @(Invoke-GtGit (@('diff','--cached','--name-only','--') + $modelRoots))
+                $modified = @(Invoke-GtGit (@('diff','--name-only','--') + $modelRoots))
+                $untracked = @(Invoke-GtGit (@('ls-files','--others','--exclude-standard','--') + $modelRoots))
+                $pending = @($staged + $modified + $untracked | Sort-Object -Unique)
+                $packageInputs = @($pending | Where-Object { [IO.File]::Exists((Join-Path $repositoryRoot $_)) })
+                Assert-GtModelDistributionChange $pending -PackageInputs $packageInputs -RequirePublishedCommit
+            }
             $publishedCommit = if (-not $gitWrite -or -not $gitWrite.tagOnly) { $head } else { '' }
             Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--name-only',$base,$head,'--')) $publishedCommit `
                 -PackageInputs @(Invoke-GtGit @('diff','--name-only','--diff-filter=ACMRT',$base,$head,'--','SolastaUnfinishedBusiness/'))
@@ -331,13 +341,16 @@ if ($p.pruneWorkspace) {
             [IO.File]::Exists($cleanupResult.path) -and
             (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $registeredWork)
         $cleanupCompletedUtc = if ($cleanupCurrent) { $cached.cleanupCompletedUtc } else { $null }
-        if ($verificationChanged -or -not $cleanupCurrent) {
+        # The workspace sweep holds the same lock as builds and game runs. Keep
+        # automatic hooks limited to their verification scope.
+        $pruneWorkspace = -not $CodexHook -and -not $cleanupCurrent
+        if ($verificationChanged -or $pruneWorkspace) {
             Write-GtJson $cleanupPlan ([ordered]@{runner=(Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1');
                 workspaceRunner=(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1');root=$evidenceRoot;
-                pruneRuns=$verificationChanged;pruneWorkspace=-not $cleanupCurrent;
+                pruneRuns=$verificationChanged;pruneWorkspace=$pruneWorkspace;
                 preserve=@($buildDirectory,(Split-Path -Parent $nativePath))+$workDirectories;resourceBaseline=$resourceBaseline})
             $cleanupOutput = @(Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$cleanupPath,$cleanupPlan))
-            if (-not $cleanupCurrent) {
+            if ($pruneWorkspace) {
                 $cleanupResult = Read-StorageCleanupEvidence ($cleanupOutput | Select-Object -Last 1) $storageRoot
                 if ($storageCatalog -and $cleanupResult -and $cleanupResult.catalogSha256 -ieq $storageCatalog) {
                     $cleanupCompletedUtc = $cleanupResult.reusableUtc

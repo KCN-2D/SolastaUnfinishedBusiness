@@ -125,6 +125,28 @@ function Invoke-Robocopy {
     }
 }
 
+function Sync-PackageOutputTime([IO.DirectoryInfo]$Source, [IO.DirectoryInfo]$Previous) {
+    if (-not $Previous.Exists -or ($Previous.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+
+    foreach ($entry in $Source.EnumerateFileSystemInfos()) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $previousPath = Join-Path $Previous.FullName $entry.Name
+        if ($entry -is [IO.DirectoryInfo]) {
+            Sync-PackageOutputTime $entry ([IO.DirectoryInfo]::new($previousPath))
+            continue
+        }
+
+        $previousFile = [IO.FileInfo]::new($previousPath)
+        if (-not $previousFile.Exists -or $previousFile.Length -ne $entry.Length -or
+            $previousFile.Attributes -ne $entry.Attributes -or $previousFile.LastWriteTimeUtc -eq $entry.LastWriteTimeUtc) {
+            continue
+        }
+        if ((Get-PackageFileSha256 $entry.FullName) -eq (Get-PackageFileSha256 $previousFile.FullName)) {
+            $entry.LastWriteTimeUtc = $previousFile.LastWriteTimeUtc
+        }
+    }
+}
+
 function Get-CustomBuildSuffix {
     param(
         [Parameter(Mandatory = $true)]
@@ -716,6 +738,8 @@ try {
                 throw "The build output cannot be mirrored through a link: $directory"
             }
         }
+        # A disposable build checkout gives unchanged package files new timestamps.
+        Sync-PackageOutputTime ([IO.DirectoryInfo]::new($tempBuildOutputFolder)) ([IO.DirectoryInfo]::new($localOutputFolder))
         Invoke-Robocopy -Source $tempBuildOutputFolder -Destination $localOutputFolder -ExtraArguments @("/MIR", "/XJ")
     }
 

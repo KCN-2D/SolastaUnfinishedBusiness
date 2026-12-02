@@ -5292,13 +5292,16 @@ def local_resource_packs(directory, files, version, maximum_bytes, configuration
 
 def create_resource_packs(manifest_path, output_directory, release_version, maximum_bytes=256*1024*1024, *,
                           configuration=None, previous_manifest=None, previous_packs=None, mesh_authoring=None,
-                          consume_pack=None, retired_render_materials=(), local_pack_cache=None) -> dict[str, Any]:
+                          consume_pack=None, retired_render_materials=(), local_pack_cache=None,
+                          index_only=False) -> dict[str, Any]:
     """Stream independent generated resources into bounded release archives."""
     import zipfile
     from character_resources import render_material_files
     configuration=RESOURCE_PACKAGE if configuration is None else configuration
     release=resource_release_metadata(release_version,configuration);validate_resource_release(release,release_version,configuration)
     if not 0<maximum_bytes<=1024*1024*1024:raise ValueError('A positive pack limit is required.')
+    if index_only and consume_pack is not None:
+        raise ValueError('A distribution consumer requires the archive payload.')
     manifest_path=Path(manifest_path).resolve();output=checked_catalog_path(output_directory)
     manifest=read(manifest_path)
     assembly_path=manifest_path.parent.parent/'ResourceAssembly.json'
@@ -5384,6 +5387,8 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
             if path is not None:
                 path.unlink()
 
+    prior = None
+    missing_packs = {}
     if marker.exists():
         if read(marker)!=owner:raise ValueError('The pack directory belongs to other inputs.')
         if metadata.exists():
@@ -5400,14 +5405,19 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
                 if pack['file'] in inherited_names:
                     continue
                 path=checked_catalog_path(output,pack['file'])
-                if not path.is_file() and consume_pack is not None:
-                    deliver(pack,None)
+                if not path.exists():
+                    if consume_pack is None:
+                        missing_packs[pack['file']] = pack
+                    else:
+                        deliver(pack, None)
                     continue
                 if path.stat().st_size!=pack['bytes'] or pack['bytes']>maximum_bytes or sha(path)!=pack['sha256']:
                     raise ValueError('A completed resource pack changed.')
                 deliver(pack,path)
-            write(release_path,release)
-            return prior
+            if not missing_packs:
+                write(release_path, release)
+                return prior
+            groups = {name: groups[name] for name in missing_packs}
     elif any(output.iterdir()):raise ValueError('Resource packs need an empty or matching owned directory.')
     else:write(marker,owner)
     local = {} if local_pack_cache is None else local_resource_packs(
@@ -5457,17 +5467,22 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
             archive_hash = sha(temporary)
             if linked and archive_hash != cached[1]['sha256']:
                 raise ValueError('The local archive changed after linking.')
-            temporary.replace(path)
-            pack=dict(file=name,sha256=archive_hash,bytes=path.stat().st_size,files=list(members))
-            deliver(pack,path)
+            pack=dict(file=name,sha256=archive_hash,bytes=temporary.stat().st_size,files=list(members))
+            if name in missing_packs and pack != missing_packs[name]:
+                raise ValueError('The rebuilt resource pack differs from the saved archive: ' + name)
+            if not index_only:
+                temporary.replace(path)
+                deliver(pack,path)
             packs.append(pack)
         finally:
             if temporary.exists():temporary.unlink()
         print('Reused local resource archive:' if linked else 'Packaged character resources:',name,flush=True)
     if sha(manifest_path)!=owner['sourceSha256']:raise ValueError('The resource catalog changed during packaging.')
-    result=dict(schemaVersion=1,version=release_version,catalogSha256=owner['sourceSha256'],
-        baseUrl=base_url,files=files,packs=packs)
-    write(metadata,result)
+    result = prior
+    if prior is None:
+        result = dict(schemaVersion=1, version=release_version, catalogSha256=owner['sourceSha256'],
+                      baseUrl=base_url, files=files, packs=packs)
+        write(metadata, result)
     write(release_path,release)
     return result
 
@@ -5479,10 +5494,11 @@ def package_resources():
     parser.add_argument('--previous-packs',type=Path)
     parser.add_argument('--local-pack-cache',type=Path)
     parser.add_argument('--mesh-authoring',type=Path)
+    parser.add_argument('--index-only',action='store_true')
     parser.add_argument('--retire-render-material',action='append',default=[])
     args=parser.parse_args();result=create_resource_packs(args.manifest,args.output,args.release_version,
         previous_manifest=args.previous_manifest,previous_packs=args.previous_packs,mesh_authoring=args.mesh_authoring,
-        retired_render_materials=args.retire_render_material,local_pack_cache=args.local_pack_cache)
+        retired_render_materials=args.retire_render_material,local_pack_cache=args.local_pack_cache,index_only=args.index_only)
     print(json.dumps(dict(status='PASS_RESOURCE_PACKS',packs=len(result['packs']),bytes=sum(row['bytes']for row in result['packs']))))
 
 

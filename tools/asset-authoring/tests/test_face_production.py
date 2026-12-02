@@ -89,6 +89,12 @@ class FaceProductionContracts(unittest.TestCase):
         self.assertLess(abs(corrected[centre, 1] - native[centre, 1]), .003)
         np.testing.assert_array_equal(corrected[-len(angles):], authored[-len(angles):])
 
+        from_native = surface.fair_mandibular_contours(authored, topology, groups, np.ones(len(native)),
+            authored[native_indices], native_edges, eyes, mouth, height, .004)
+        self.assertGreater(from_native[centre, 1] - authored[centre, 1], .001)
+        self.assertLess(abs(from_native[centre, 1] - native[centre, 1]), .0035)
+        np.testing.assert_array_equal(from_native[-len(angles):], authored[-len(angles):])
+
     def test_character_scene_header_accepts_blender_compression(self):
         from compression import zstd
 
@@ -2192,14 +2198,29 @@ class FaceProductionContracts(unittest.TestCase):
             manifest=source/configuration['files']['manifest']
             build.write(manifest,dict(schemaVersion=3,meshes=[],materials=[],textureRemaps=[],bundles=[dict(file=payload.name,sha256=build.sha(payload))]))
             with mock.patch.object(build,'checked_catalog_path',side_effect=lambda path,name=None:Path(path)/name if name else Path(path)):
-                result=build.create_resource_packs(manifest,output,'1',configuration=configuration)
+                result=build.create_resource_packs(manifest,output,'1',configuration=configuration,index_only=True)
                 release_path=output/configuration['files']['release']
                 self.assertEqual(result['packs'][0]['file'],configuration['archiveName'].format(ordinal=1))
                 self.assertEqual(result['baseUrl'],configuration['downloadBaseUrl'].format(tag=configuration['tagName'].format(version='1')))
                 self.assertEqual(build.read(output/configuration['files']['packs']),result)
                 self.assertTrue((output/configuration['files']['packageInputs']).is_file())
+                self.assertFalse(list(output.glob('*.zip*')))
                 release_path.unlink()
+                self.assertEqual(build.create_resource_packs(manifest,output,'1',configuration=configuration,index_only=True),result)
+                self.assertFalse(list(output.glob('*.zip*')))
+                content=payload.read_bytes()
+                try:
+                    payload.write_bytes(bytes(value ^ 1 for value in content))
+                    with self.assertRaisesRegex(ValueError,'resource changed during packaging'):
+                        build.create_resource_packs(manifest,output,'1',configuration=configuration,index_only=True)
+                finally:
+                    payload.write_bytes(content)
+                self.assertFalse(list(output.glob('*.zip*')))
                 self.assertEqual(build.create_resource_packs(manifest,output,'1',configuration=configuration),result)
+                archive=output/result['packs'][0]['file']
+                self.assertEqual(build.sha(archive),result['packs'][0]['sha256'])
+                self.assertEqual(build.create_resource_packs(manifest,output,'1',configuration=configuration,index_only=True),result)
+                self.assertEqual(build.sha(archive),result['packs'][0]['sha256'])
                 build.validate_resource_release(build.read(release_path),'1',configuration)
                 with self.assertRaisesRegex(ValueError,'distribution configuration'):
                     build.create_resource_packs(manifest,output,'1',configuration=dict(configuration,downloadBaseUrl='https://changed.example.test/{tag}/'))

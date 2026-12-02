@@ -9,6 +9,8 @@ param(
     [string] $EvidenceRoot,
     [string] $PlayerLogPath,
     [string] $NativePreferencesInputDirectory,
+    [ValidateSet('UserContent', 'TempSessionData')] [AllowEmptyCollection()]
+    [string[]] $NativeContentInputs = @('UserContent', 'TempSessionData'),
     [switch] $DedicatedPlayerLog,
     [switch] $ShowGameWindow,
     [switch] $RunInBackground,
@@ -16,7 +18,7 @@ param(
     [switch] $RequireNonInputDesktop,
     [switch] $RequireNativeActionProof,
     [ValidatePattern('^[a-fA-F0-9]{64}$')] [string] $ExpectedUbSha256,
-    [Parameter(ParameterSetName = 'Probe')] [switch] $InstalledBaseline,
+    [switch] $InstalledBaseline,
     [ValidateRange(15, 1800)] [int] $TimeoutSeconds = 120,
     [switch] $SkipBuild,
     [switch] $Sync,
@@ -186,7 +188,8 @@ function Get-VerificationModLoadPlan([object[]] $ModInfos, [string] $Verificatio
 function New-VerificationNativeUserData {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Low')]
     param([string] $SourceDirectory, [string] $Destination, [string] $PreferencesDirectory, [string] $Owner,
-        [switch] $MuteAudio)
+        [ValidateSet('UserContent', 'TempSessionData')] [AllowEmptyCollection()]
+        [string[]] $ContentInputs = @('UserContent', 'TempSessionData'), [switch] $MuteAudio)
 
     if (Test-Path -LiteralPath $Destination) { throw 'The isolated native data directory already exists.' }
     if (!$PSCmdlet.ShouldProcess($Destination, 'Stage isolated native verification inputs')) { return }
@@ -201,7 +204,7 @@ function New-VerificationNativeUserData {
     }
     # These are read inputs for loading custom locations and cross-campaign lore.
     # Saves and character output directories start empty and remain process-owned.
-    foreach ($name in @('UserContent', 'TempSessionData')) {
+    foreach ($name in ($ContentInputs | Select-Object -Unique)) {
         $source = Join-Path $SourceDirectory $name
         if (!(Test-Path -LiteralPath $source -PathType Container)) { continue }
         foreach ($item in @(Get-Item -LiteralPath $source) + @(Get-ChildItem -LiteralPath $source -Recurse -Force)) {
@@ -651,7 +654,8 @@ try {
             $nativeUserFilesBefore = @(Get-VerificationNativeUserFile $nativePreferencesDirectory)
             Write-Json (Join-Path $runDirectory 'Native-OriginalFiles-Before.json') $nativeUserFilesBefore
             $nativeInputs = @(New-VerificationNativeUserData $nativePreferencesDirectory $nativeUserDataDirectory `
-                $NativePreferencesInputDirectory $nativeUserDataOwner -MuteAudio:$RunInBackground)
+                $NativePreferencesInputDirectory $nativeUserDataOwner -ContentInputs $NativeContentInputs -MuteAudio:$RunInBackground)
+            $result['nativeContentInputs'] = @($NativeContentInputs)
             if ($RunInBackground) {
                 $isolatedPreferences = Join-Path $nativeUserDataDirectory 'UserPreferences.xml'
                 $result['backgroundAudio'] = @{ masterVolume = 0; preferenceSha256 = (Get-FileHash -LiteralPath $isolatedPreferences -Algorithm SHA256).Hash }
@@ -694,6 +698,7 @@ try {
         Assert-File (Join-Path $installedUbDirectory 'SolastaUnfinishedBusiness.dll')
         $result.hashes['installedUb'] = (Get-FileHash (Join-Path $installedUbDirectory 'SolastaUnfinishedBusiness.dll') -Algorithm SHA256).Hash
         if ($ExpectedUbSha256 -ne $result.hashes['installedUb']) {
+            if ($InstalledBaseline) { throw 'The installed UB DLL changed after verifying its SHA256.' }
             throw 'The installed UB DLL differs from the build output. Use -Sync after reviewing the build.'
         }
         [xml] $ummParams = [IO.File]::ReadAllText($paramsPath)

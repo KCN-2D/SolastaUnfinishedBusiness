@@ -152,6 +152,8 @@ $gameDirectory = 'D:\Games\Solasta'
 
 User/Platform設定と、読込に必要な `UserContent/`・`TempSessionData/` を作業用保存先へ複製します。セーブ・キャラクターの出力先は空の作業用領域です。固定設定を渡す場合は `-NativePreferencesInputDirectory` に両XMLのあるフォルダーを指定します。game-testはこの指定をケースから渡します。元の設定ファイルは置き換えません。
 
+`-NativeContentInputs` に使うフォルダー名を指定できます。`@()` を渡すと設定だけを複製します。
+
 プローブ終了後も、nativeの終了処理による出力が終わるまで作業用保存先を維持します。所有マーカーと起動プロセスのnonceが一致しない場合は実行を止めます。元の設定・セーブ・キャラクターは起動前後で内容と更新時刻を照合し、不一致は失敗として残します。元ファイルへの自動上書きはしません。`CrashCheckFile.txt` はmod読込前にnativeが作るため、既存の退避・復元で保護します。
 
 `Native-UserData.json` にゲーム内での切替え、`Native-UserDataInputs.json` に入力、`Native-OriginalFiles-Before.json` と `Native-OriginalFiles-After.json` に元ファイルの照合結果を記録します。指定した `InstallStartupHooks` もUBの読込前に呼ばれます。
