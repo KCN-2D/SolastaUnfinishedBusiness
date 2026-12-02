@@ -768,8 +768,13 @@ internal static class CombatAnimationContext
                 return;
             }
 
-            _reference = AcquireReferenceController(_source, key.Replace("_Portrait_Controller", "_Controller"));
-            _load = _reference.Handle;
+            var referenceKey = key.Replace("_Portrait_Controller", "_Controller");
+            // The model catalog already retains its controllers and accounts for their shared assets.
+            if (!RacesContext.TryLoadCatalogCharacterModelResourceAsync(referenceKey, out _load))
+            {
+                _reference = AcquireReferenceController(_source, referenceKey);
+                _load = _reference.Handle;
+            }
             _ownsLoad = true;
             if (_load.IsDone)
             {
@@ -1135,7 +1140,8 @@ internal static class CombatAnimationContext
             {
                 _ownsLoad = false;
                 _load.Completed -= Loaded;
-                ReleaseReferenceController(_reference);
+                if (_reference == null) Addressables.Release(_load);
+                else ReleaseReferenceController(_reference);
                 _reference = null;
                 _load = default;
             }

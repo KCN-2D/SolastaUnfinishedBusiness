@@ -95,6 +95,9 @@ public static class GraphicsCharacterPatcher
             __state = null;
             if (__originalMethod.Name == nameof(GraphicsCharacter.SetupAfterEquipment))
             {
+                // The native setup checks held items and can synchronously load their pose references.
+                // Apply the resulting grip once the native animator and body are ready.
+                __state = CustomModels.BeginEquipmentPoseSetup(__instance);
                 CivilianAnimationContext.RefreshCivilianEquipment(__instance);
                 return;
             }
@@ -134,7 +137,6 @@ public static class GraphicsCharacterPatcher
             {
                 RacesContext.RefreshCharacterModels(__instance);
                 RacesContext.RefreshBodyShape(__instance);
-                CustomModels.ReapplyEquipmentPoses(__instance);
             }
         }
 
@@ -144,6 +146,8 @@ public static class GraphicsCharacterPatcher
         {
             if (__originalMethod.Name is nameof(GraphicsCharacter.RebindAnimator) or "ResetAnimatorState")
                 RacesContext.ResumeCharacterModels(__instance, __state, __exception != null);
+            else if (__state is true)
+                CustomModels.EndEquipmentPoseSetup(__instance, __exception == null);
             return __exception;
         }
     }

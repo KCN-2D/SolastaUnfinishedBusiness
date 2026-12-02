@@ -45,6 +45,13 @@ try {
         if ($allowed -ne $scenario.allowed) { throw "Model distribution check failed: $($scenario.name)" }
         $results.Add([pscustomobject]@{name=('model distribution: '+$scenario.name);passed=$true})
     }
+    $pendingRelease = @($artInput,$groomShader,$modelCatalog,$modelPacks)
+    $rejected = $false
+    try { Assert-GtModelDistributionChange $pendingRelease -PackageInputs $pendingRelease -RequirePublishedCommit }
+    catch { $rejected = $_.Exception.Message -like '*awaiting a game-verified, published release*' }
+    if (-not $rejected) { throw 'The completion check accepted unpublished model changes with staged metadata.' }
+    Assert-GtModelDistributionChange @('tools/blender-models/CharacterFaces/build_models.py') -RequirePublishedCommit
+    $results.Add([pscustomobject]@{name='completion requires publication of pending appearance changes';passed=$true})
     $declared = @(Get-PackagedBlenderModelPath (Join-Path $script:GameTestRepo 'SolastaUnfinishedBusiness'))
     Assert-PackagedBlenderModel ($declared + 'Info.json') $declared
     foreach ($unexpected in @('BlenderModels/CharacterModels/unpublished.bundle', 'BlenderModels/Elsewhere/face.obj',

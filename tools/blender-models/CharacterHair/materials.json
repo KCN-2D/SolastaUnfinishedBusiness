@@ -8,7 +8,7 @@
     },
     {
       "path": "NativeHairSourceGroom.shader",
-      "sha256": "49a05f401db2de5bd21da5c969781b63f471383660f729a3652c1e55575f706e"
+      "sha256": "bcf4399495d2da688d58f7a2713b5c1486ed2643cc0f46cc260986bbdc9bb6db"
     },
     {
       "path": "SourceGroom.cginc",
@@ -16,7 +16,7 @@
     },
     {
       "path": "SourceGroomProgram.cginc",
-      "sha256": "c3f48952d3ce2430505421bad15cc3b04c37771b4a224123b8067e2d77d83fa8"
+      "sha256": "ed7014d669bf4fe54a7f3d3eac48f534e1e632fa0c338d61d90d7c8286eddd09"
     }
   ],
   "materials": [

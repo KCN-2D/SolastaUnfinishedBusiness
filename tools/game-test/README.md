@@ -14,6 +14,8 @@ $build = & .\tools\game-test\New-GameTestBuild.ps1 -GameExePath "$game\Solasta.e
 
 ビルドは[正式ビルド](../CustomBuildLocal/README.md)を呼び、成果物を検証ごとの証跡フォルダにある `Stage/SolastaUnfinishedBusiness/` へ複製して、全ファイルのハッシュを記録します。`Stage/` など実行ごとの入出力パスは、その証跡フォルダが基準です。同一内容のファイルは完成済みの直前 Stage と hardlink で共有します。変更は元ソースへ加え、再ビルドしてください。
 
+別のビルドを作成した後も、保存済みのビルドを指定して再検証できます。実行前後に、指定した `Stage/` の内容を `Build.json` と照合します。
+
 配布ZIPのハッシュは `Build.json` に記録し、証跡への重複コピーは省きます。ZIPも証跡へ残す場合は `New-GameTestBuild.ps1` に `-KeepPackageArchive` を追加します。
 
 `Build.json` にブランチ、対象コミット、ステージ済み差分、作業ツリー差分、変更ファイル、ゲーム・UMM DLL、wrapper、runtime patch、成果物の識別情報を保存します。`tools/` は製品ソースの識別から除き、ビルド入力とテストツールをそれぞれのハッシュで記録します。ビルド中のソース変更、実行時のソース・ゲーム DLL・ステージングの不一致は中断理由になります。
@@ -41,6 +43,7 @@ JSON の主要項目は次のとおりです。
 | `expected` | 人数、ユーザーロケーション、探索状態の期待値 |
 | `observation.enabled` | adapterが所有する読み取り観測。`save-smoke` は `false` |
 | `timeoutSeconds` | 起動から検証完了までの上限。`save-smoke` は30～1800秒、ほかは15～1800秒 |
+| `nativeContentInputs` | プローブに複製する `UserContent` と `TempSessionData` の配列。省略時は両方、`[]` は設定のみ |
 
 移動は各軸3マス以内の整数です。
 
@@ -242,7 +245,7 @@ $evidence = '.\tools\game-test\artifacts'
 
 `Invoke-GameTest.ps1`はゲームの停止と復元を確認できた実行の`artifacts/.native/`を整理し、`NativeUserDataRelease.json`に記録します。新規・変更されたユーザーコンテンツ、セーブ、キャラクターの出力は保持します。保存が必要な実行は`-KeepNativeUserData`、制作入力として再利用するパスは`-StorageReferencePath '<参照JSON>'`で指定します。
 
-復元が完了した検証の終了後に、`artifacts/`全体の古い実行をケースごとに最新2件・合計40 GBを目安に整理します。今回の実行と保持対象の入力を残し、上限を超えた場合は`Result.json`と整理レポートに記録します。容量は`-MaxRetainedEvidenceBytes`で変更でき、0で自動整理を無効にします。
+復元が完了した検証の終了後に、`-EvidenceRoot`で指定した保存先の古い実行をケースごとに最新2件・合計40 GBを目安に整理します。今回の実行、使用したビルド、保持対象の入力を残し、上限の超過は`Result.json`と整理レポートに記録します。容量は`-MaxRetainedEvidenceBytes`で変更でき、0で自動整理を無効にします。作業領域全体は [Clear-ToolStorage.ps1](../README.md#生成物と追跡範囲) で整理します。
 
 必須検証の完了フックでも、`artifacts/`直下の古いログ・一時ファイル・整理レポートを自動で整理します。検証結果を再利用した場合も実行し、保持するビルド・実機結果と`StorageReferences.json`を照合します。
 

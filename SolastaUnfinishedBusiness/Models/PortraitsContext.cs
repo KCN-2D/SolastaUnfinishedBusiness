@@ -881,8 +881,8 @@ public static class PortraitsContext
         {
             // A newer request owns the transferred callbacks before native work begins.
             // Started requests retain the native abort and resource cleanup path.
-            // The portrait can load its native parts while the editor's groom
-            // work is on a worker. Both renders wait for their complete fit.
+            // Use time spent waiting for the editor's groom worker to start
+            // portrait loading. Otherwise let the editor apply its mesh first.
             while (request.IsCurrent() && RacesContext.ShouldDelayAppearancePortrait(request.Character))
                 yield return null;
             if (!request.IsCurrent()) yield break;

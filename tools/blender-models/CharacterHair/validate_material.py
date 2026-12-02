@@ -60,7 +60,9 @@ def check_fiber_distribution(smoothness, anisotropy=1):
         def visibility(incident_z, outgoing_z, half_incident):
             mask = min(1, 2*half_vector[2]*incident_z/max(half_incident, 1e-5),
                 2*half_vector[2]*outgoing_z/max(half_incident, 1e-5))
-            return mask/(4*max(incident_z*outgoing_z, 1e-5))
+            projection = min(1, min(incident_z, outgoing_z) / .50)
+            coverage = projection * projection * (3 - 2 * projection)
+            return coverage * mask/(4*max(incident_z*outgoing_z, 1e-5))
         first = distribution * visibility(light_z, view_z, half_light)
         reverse = distribution * visibility(view_z, light_z, half_view)
         assert math.isfinite(first) and first >= 0

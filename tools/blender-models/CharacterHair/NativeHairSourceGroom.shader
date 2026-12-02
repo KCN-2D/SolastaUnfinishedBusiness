@@ -10,7 +10,7 @@ Shader "KCN/SourceGroom/NativeHair"
         [HideInInspector] _UBGroomWardrobeNapeTuck ("Nape tucked under high collars", Range(0,1)) = 0
         [HideInInspector] _UBGroomWardrobeNapeInset ("Nape inset at the collar", Range(0,1)) = 0
         [HideInInspector] _UBGroomWardrobeShoulderLift ("Length adjustment at the shoulder", Range(0,1)) = 0
-        [HideInInspector] _UBGroomWardrobeProfile ("Rear equipment contour", 2D) = "black" {}
+        [HideInInspector] _UBGroomWardrobeProfile ("Equipment contours", 2D) = "black" {}
         [HideInInspector] _SupportInVertexFrame ("Vertex support layout", Float) = 0
         [HideInInspector] _FlowInVertexFrame ("Vertex fiber flow", Float) = 0
         _Color ("Color", Color) = (1,1,1,1)

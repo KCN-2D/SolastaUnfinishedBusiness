@@ -1352,6 +1352,29 @@ class CharacterResourcePackContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'pack changed'):
                     publisher.create_resource_packs(manifest,output,'2026.11.07.1',1024)
 
+    def test_resource_pack_rebuild_restores_only_matching_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, output = self.fixture(root)
+            with mock.patch.object(publisher, 'ROOT', root):
+                original = publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024)
+                retired, retained = (output / row['file'] for row in original['packs'][:2])
+                archive_bytes = retired.read_bytes()
+                retained_id = retained.stat().st_ino
+                retired.unlink()
+
+                self.assertEqual(publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024), original)
+                self.assertEqual(retired.read_bytes(), archive_bytes)
+                self.assertEqual(retained.stat().st_ino, retained_id)
+
+                retired.unlink()
+                original['packs'][0]['sha256'] = '0' * 64
+                publisher.write(output / publisher.RESOURCE_FILES['packs'], original)
+                with self.assertRaisesRegex(ValueError, 'differs from the saved archive'):
+                    publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024)
+                self.assertFalse(retired.exists())
+                self.assertFalse(list(output.glob('*.writing')))
+
     def test_local_archive_reuse_keeps_the_new_release_independent(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

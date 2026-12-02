@@ -5384,6 +5384,8 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
             if path is not None:
                 path.unlink()
 
+    prior = None
+    missing_packs = {}
     if marker.exists():
         if read(marker)!=owner:raise ValueError('The pack directory belongs to other inputs.')
         if metadata.exists():
@@ -5400,14 +5402,19 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
                 if pack['file'] in inherited_names:
                     continue
                 path=checked_catalog_path(output,pack['file'])
-                if not path.is_file() and consume_pack is not None:
-                    deliver(pack,None)
+                if not path.exists():
+                    if consume_pack is None:
+                        missing_packs[pack['file']] = pack
+                    else:
+                        deliver(pack, None)
                     continue
                 if path.stat().st_size!=pack['bytes'] or pack['bytes']>maximum_bytes or sha(path)!=pack['sha256']:
                     raise ValueError('A completed resource pack changed.')
                 deliver(pack,path)
-            write(release_path,release)
-            return prior
+            if not missing_packs:
+                write(release_path, release)
+                return prior
+            groups = {name: groups[name] for name in missing_packs}
     elif any(output.iterdir()):raise ValueError('Resource packs need an empty or matching owned directory.')
     else:write(marker,owner)
     local = {} if local_pack_cache is None else local_resource_packs(
@@ -5457,17 +5464,21 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
             archive_hash = sha(temporary)
             if linked and archive_hash != cached[1]['sha256']:
                 raise ValueError('The local archive changed after linking.')
+            pack=dict(file=name,sha256=archive_hash,bytes=temporary.stat().st_size,files=list(members))
+            if name in missing_packs and pack != missing_packs[name]:
+                raise ValueError('The rebuilt resource pack differs from the saved archive: ' + name)
             temporary.replace(path)
-            pack=dict(file=name,sha256=archive_hash,bytes=path.stat().st_size,files=list(members))
             deliver(pack,path)
             packs.append(pack)
         finally:
             if temporary.exists():temporary.unlink()
         print('Reused local resource archive:' if linked else 'Packaged character resources:',name,flush=True)
     if sha(manifest_path)!=owner['sourceSha256']:raise ValueError('The resource catalog changed during packaging.')
-    result=dict(schemaVersion=1,version=release_version,catalogSha256=owner['sourceSha256'],
-        baseUrl=base_url,files=files,packs=packs)
-    write(metadata,result)
+    result = prior
+    if prior is None:
+        result = dict(schemaVersion=1, version=release_version, catalogSha256=owner['sourceSha256'],
+                      baseUrl=base_url, files=files, packs=packs)
+        write(metadata, result)
     write(release_path,release)
     return result
 
