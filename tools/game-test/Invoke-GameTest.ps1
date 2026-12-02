@@ -89,8 +89,6 @@ try {
     $markerPath=Join-Path $game 'Mods\.UBGameTestTransaction.json'
     if (Test-Path -LiteralPath $markerPath) { throw "A previous transaction requires recovery: $markerPath" }
     if (Test-Path -LiteralPath (Join-Path $game 'Mods\UBRuntimeVerification')) { throw 'An existing verification mod requires recovery before a new run.' }
-    $formalOutput=Join-Path $script:GameTestBuildRoot 'Output\SolastaUnfinishedBusiness'
-    Assert-GtManifest $formalOutput @($build.manifest)
     Copy-GtFile (Join-Path $buildDirectory 'Build.json') (Join-Path $run 'Build.json')
     Copy-GtFile (Join-Path $buildDirectory 'Build.log') (Join-Path $run 'Build.log')
     Write-GtJson (Join-Path $run 'Environment.json') $environment
@@ -217,8 +215,16 @@ try {
         Add-GtEvent 'deployed' ('Staged package explicitly deployed to ' + $installed)
         [Environment]::SetEnvironmentVariable('UB_GAME_TEST_CASE_PATH',(Join-Path $run 'Case.json'),'Process')
         $runtimeRoot=Join-Path $run 'Runtime'
-        $parameters=@{ RunName=$case.id; GameExePath=$environment.gameExe; EvidenceRoot=$runtimeRoot; SkipBuild=$true; ShowGameWindow=[bool]$VisualAcceptance; RunInBackground=(-not $VisualAcceptance); RequireOtherAppForeground=(-not $VisualAcceptance -and -not $RequireNonInputDesktop); RequireNonInputDesktop=[bool]$RequireNonInputDesktop; RequireNativeActionProof=($adapter.saveScenario -and -not $VisualAcceptance); DedicatedPlayerLog=$true; TimeoutSeconds=[int]$case.timeoutSeconds; ExpectedUbSha256=(@($build.manifest | Where-Object { $_.path -eq 'SolastaUnfinishedBusiness.dll' })[0].sha256) }
+        $parameters=@{
+            RunName=$case.id; GameExePath=$environment.gameExe; EvidenceRoot=$runtimeRoot
+            SkipBuild=$true; InstalledBaseline=$true; ShowGameWindow=[bool]$VisualAcceptance
+            RunInBackground=(-not $VisualAcceptance); RequireOtherAppForeground=(-not $VisualAcceptance -and -not $RequireNonInputDesktop)
+            RequireNonInputDesktop=[bool]$RequireNonInputDesktop; RequireNativeActionProof=($adapter.saveScenario -and -not $VisualAcceptance)
+            DedicatedPlayerLog=$true; TimeoutSeconds=[int]$case.timeoutSeconds
+            ExpectedUbSha256=(@($build.manifest | Where-Object { $_.path -eq 'SolastaUnfinishedBusiness.dll' })[0].sha256)
+        }
         if (@($case.initialState.nativePreferences).Count -gt 0) { $parameters.NativePreferencesInputDirectory = Join-Path $run 'Input' }
+        if ($case.PSObject.Properties['nativeContentInputs']) { $parameters.NativeContentInputs = @($case.nativeContentInputs) }
         if ($case.adapter -eq 'startup') { $parameters.StartupOnly=$true }
         else {
             $parameters.ProbeSource=$fixedProbeSources
@@ -251,7 +257,7 @@ try {
         if (-not $runtime.settingsRestored -or -not $runtime.displaySettingsRestored -or -not $runtime.probeRemoved) { $result.status='ERROR'; $result.reason+=' Runtime cleanup was incomplete.' }
         $result.images=@(Get-ChildItem -LiteralPath $runtimeRoot -Filter '*.png' -Recurse -File | ForEach-Object { [ordered]@{ path=$_.FullName; sha256=Get-GtHash $_.FullName } })
         if ($adapter.saveScenario -and $result.status -eq 'PASS' -and $result.images.Count -lt 2) { throw 'The save-smoke result is missing before/after image evidence.' }
-        Assert-GtManifest $formalOutput @($build.manifest)
+        Assert-GtManifest $stage @($build.manifest)
         if ((Get-GtSourceIdentity $build.environment.source.state.targetCommit).digest -ne $environment.source.digest) { $result.status='ERROR'; $result.reason+=' Source or index changed during the run.' }
         $changedTools=@(foreach ($tool in $result.toolSources) {
             $observedHash=Get-GtHash $tool.path
@@ -332,13 +338,13 @@ finally {
             }
             if ($MaxRetainedEvidenceBytes -gt 0) {
                 try {
-                    $retention = & (Join-Path $PSScriptRoot 'Clear-GameTestArtifacts.ps1') -ArtifactRoot $script:GameTestArtifactRoot `
+                    $retention = & (Join-Path $PSScriptRoot 'Clear-GameTestArtifacts.ps1') -ArtifactRoot $EvidenceRoot `
                         -PruneSuperseded -MaxRetainedBytes $MaxRetainedEvidenceBytes `
-                        -ReferencePath $StorageReferencePath -PreserveDirectory @($run) -Apply -PassThru 6> (Join-Path $run 'ArtifactRetention.log')
+                        -ReferencePath $StorageReferencePath -PreserveDirectory @($run,$BuildDirectory) -Apply -PassThru 6> (Join-Path $run 'ArtifactRetention.log')
                     $policy = (Read-GtObject $retention.path).policy
                     $result['artifactRetention'] = [ordered]@{ report=$retention.path; limitBytes=$MaxRetainedEvidenceBytes;
                         retainedBytes=$policy.retainedBytes; budgetSatisfied=$policy.budgetSatisfied }
-                    if (-not $policy.budgetSatisfied) { Write-Warning "Workspace evidence exceeds its retention budget. See $($retention.path)." }
+                    if (-not $policy.budgetSatisfied) { Write-Warning "The evidence root exceeds its retention budget. See $($retention.path)." }
                 } catch {
                     $result['artifactRetention'] = [ordered]@{ budgetSatisfied=$false; error=$_.Exception.Message }
                     Write-Warning ('Artifact retention did not complete: '+$_.Exception.Message)

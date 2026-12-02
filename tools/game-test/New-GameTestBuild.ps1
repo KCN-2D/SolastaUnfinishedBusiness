@@ -40,7 +40,7 @@ try {
     Assert-GtFile (Join-Path $output 'SolastaUnfinishedBusiness.dll')
     $result.manifest = @(Get-GtManifest $output)
     $stage = Join-Path $directory $result.stage
-    Copy-GtBuildStage $output $directory $result.manifest (ConvertTo-GtUtcDate $result.startedUtc)
+    $result['stageStorage'] = Copy-GtBuildStage $output $directory $result.manifest (ConvertTo-GtUtcDate $result.startedUtc)
     Assert-GtManifest $stage $result.manifest
     $zip = Join-Path $script:GameTestBuildRoot 'SolastaUnfinishedBusiness.zip'
     $result['zipSha256'] = Get-GtHash $zip
@@ -55,9 +55,19 @@ try {
 }
 catch { $result.reason=$_.Exception.Message; $_ | Out-String | Set-Content -LiteralPath (Join-Path $directory 'Build-error.log') -Encoding UTF8 }
 finally {
-    if ($null -ne $operationLock) { $operationLock.ReleaseMutex(); $operationLock.Dispose() }
     $result['completedUtc']=[datetime]::UtcNow.ToString('O')
-    Write-GtJson (Join-Path $directory 'Build.json') $result
+    $receipt = Join-Path $directory 'Build.json'
+    try {
+        Write-GtJson $receipt $result
+        if ($result.status -eq 'PASS') {
+            try {
+                Write-GtJson (Join-Path $script:GameTestArtifactRoot 'LastCompletedBuild.json') @{schemaVersion=1;
+                    directory=$directory;receiptSha256=Get-GtHash $receipt}
+            } catch { Write-Warning ('The completed build could not be registered for reuse. ' + $_.Exception.Message) }
+        }
+    } finally {
+        if ($null -ne $operationLock) { $operationLock.ReleaseMutex(); $operationLock.Dispose() }
+    }
 }
 if ($result.status -ne 'PASS') { throw $result.reason }
 if(-not $KeepStagedAssets){

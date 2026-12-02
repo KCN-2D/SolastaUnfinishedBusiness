@@ -31,6 +31,7 @@ namespace SolastaUnfinishedBusiness.CustomUI;
 public static class CustomModels
 {
     private static readonly HashSet<WieldedModelPresentation> WieldedModels = [];
+    private static readonly HashSet<GraphicsCharacter> EquipmentPoseSetups = [];
 
     internal static bool RequiresWieldedEquipmentRefresh(ItemDefinition definition) =>
         definition.IsWeapon ||
@@ -3024,6 +3025,7 @@ public static class CustomModels
                 _changes.TryGetValue(renderer, out var change) ? change.Source : null;
             internal Mesh OriginalMesh(SkinnedMeshRenderer renderer) => OriginalSource(renderer)?.Original;
             internal bool HasSurfaceSource => _restDeformation?.SurfaceSource != null;
+            internal bool HasNativeOwners => _owners.Count != 0;
 
             internal bool DependsOnPart(GameObject part, IReadOnlyCollection<Component> components,
                 IReadOnlyCollection<Material> materials = null)
@@ -3782,7 +3784,7 @@ public static class CustomModels
                 (SkinMeshSource Source, Mesh Mesh) change, SurfaceBinding binding)
             {
                 var original = change.Source.Original.bindposes; var authored = change.Mesh.bindposes;
-                var current = renderer.bones; var additions = binding.PaletteAdditions ?? [];
+                var additions = binding.PaletteAdditions ?? [];
                 if (binding.PaletteSource is not { } source)
                 {
                     if (additions.Length != 0 || !original.SequenceEqual(authored))
@@ -3790,6 +3792,7 @@ public static class CustomModels
                     // Ordinary native/hair/cloth bindings keep their existing palette lifecycle.
                     return null;
                 }
+                var current = renderer.bones;
                 var captured = _skins.Single(skin => skin.Renderer == renderer);
                 if (change.Source.ClothOwner || current.Length != original.Length || !current.SequenceEqual(captured.Bones) ||
                     !ReferenceEquals(renderer.rootBone, captured.RootBone) || authored.Length != original.Length + additions.Length ||
@@ -4181,6 +4184,8 @@ public static class CustomModels
                     prepared = PrepareSurfaceSkinEncoding(original, authored, binding, sourceCounts.ToArray(), sourceWeights.ToArray(), boneCount);
                     preparedNow = true;
                 }
+                var boundaryIndices = binding.BoundaryOverrides is { Count: > 0 } ? new int[4] : null;
+                var boundaryValues = boundaryIndices != null ? new float[4] : null;
                 var targetOffset = 0;
                 for (var index = 0; index < binding.Vertices.Length; index++)
                 {
@@ -4193,32 +4198,41 @@ public static class CustomModels
                     if (binding.BoundaryOverrides != null && binding.BoundaryOverrides.TryGetValue(index, out var boundary))
                     {
                         var weight = boundary.Weights;
-                        var indices = new[] { weight.boneIndex0, weight.boneIndex1, weight.boneIndex2, weight.boneIndex3 };
-                        var values = new[] { weight.weight0, weight.weight1, weight.weight2, weight.weight3 };
+                        boundaryIndices[0] = weight.boneIndex0;
+                        boundaryIndices[1] = weight.boneIndex1;
+                        boundaryIndices[2] = weight.boneIndex2;
+                        boundaryIndices[3] = weight.boneIndex3;
+                        boundaryValues[0] = weight.weight0;
+                        boundaryValues[1] = weight.weight1;
+                        boundaryValues[2] = weight.weight2;
+                        boundaryValues[3] = weight.weight3;
                         var influence = 0; var total = 0f;
-                        for (var slot = 0; slot < values.Length; slot++)
+                        for (var slot = 0; slot < boundaryValues.Length; slot++)
                         {
-                            var value = values[slot];
+                            var value = boundaryValues[slot];
                             if (!Finite(value) || value < 0f || value > 1f ||
-                                value > 0f && (indices[slot] < 0 || indices[slot] >= boneCount))
+                                value > 0f && (boundaryIndices[slot] < 0 || boundaryIndices[slot] >= boneCount))
                                 throw new InvalidOperationException("A boundary skin declaration has an invalid bone or weight.");
                             if (value == 0f) continue;
                             for (var previous = 0; previous < slot; previous++)
-                                if (values[previous] > 0f && indices[previous] == indices[slot])
+                                if (boundaryValues[previous] > 0f && boundaryIndices[previous] == boundaryIndices[slot])
                                     throw new InvalidOperationException("A boundary skin declaration repeats a bone influence.");
                             if (influence >= targetCounts[index] ||
-                                targetWeights[targetOffset + influence].boneIndex != indices[slot] ||
+                                targetWeights[targetOffset + influence].boneIndex != boundaryIndices[slot] ||
                                 targetWeights[targetOffset + influence].weight != value)
                                 throw new InvalidOperationException("A boundary skin differs from its declared influence order or weight.");
                             total += value; influence++;
                         }
                         if (influence != targetCounts[index] || Mathf.Abs(total - 1f) > 0.00001f)
                             throw new InvalidOperationException("A boundary skin declaration has incomplete or unnormalized influences.");
-                        if (nativeCloth && (nativeSkinOnlyVertices == null || !nativeSkinOnlyVertices.Contains(index)) &&
-                            (sourceCounts[anchor] != targetCounts[index] ||
-                            Enumerable.Range(0, sourceCounts[anchor]).Any(offset =>
-                                !sourceWeights[sourceStarts[anchor] + offset].Equals(targetWeights[targetOffset + offset]))))
-                            throw new InvalidOperationException("A boundary cloth skin change requires matching virtual skin binding data.");
+                        if (nativeCloth && (nativeSkinOnlyVertices == null || !nativeSkinOnlyVertices.Contains(index)))
+                        {
+                            if (sourceCounts[anchor] != targetCounts[index])
+                                throw new InvalidOperationException("A boundary cloth skin change requires matching virtual skin binding data.");
+                            for (var offset = 0; offset < sourceCounts[anchor]; offset++)
+                                if (!sourceWeights[sourceStarts[anchor] + offset].Equals(targetWeights[targetOffset + offset]))
+                                    throw new InvalidOperationException("A boundary cloth skin change requires matching virtual skin binding data.");
+                        }
                         if (nativeCloth && binding.BoundaryPositions != null &&
                             binding.BoundaryPositions.TryGetValue(index, out var position) && !position.Original.Equals(position.Position) &&
                             (nativeSkinOnlyVertices == null || !nativeSkinOnlyVertices.Contains(index)))
@@ -4299,9 +4313,10 @@ public static class CustomModels
             private static void ValidateAuthoredBase(Mesh original, SurfaceBinding binding)
             {
                 var authored = binding.AuthoredBase; var count = original.vertexCount;
+                var shapeCount = original.blendShapeCount;
                 if (!authored || !authored.isReadable || authored.vertexCount != count || binding.Vertices.Length < count ||
                     original.subMeshCount != authored.subMeshCount || !original.bindposes.SequenceEqual(authored.bindposes) ||
-                    !original.boneWeights.SequenceEqual(authored.boneWeights) || original.blendShapeCount != authored.blendShapeCount)
+                    !original.boneWeights.SequenceEqual(authored.boneWeights) || shapeCount != authored.blendShapeCount)
                     throw new InvalidOperationException("An authored base has no exact native topology, skin and physical source layout.");
                 var proofOwner = binding.SkinEncodingSource;
                 var cache = proofOwner.CacheAuthoredBaseValidation && ReferenceEquals(proofOwner.AuthoredBase, authored);
@@ -4319,9 +4334,8 @@ public static class CustomModels
                     for (var index = 0; index < count; index++)
                     {
                         var vertex = binding.Vertices[index];
-                        if (vertex.Anchor != index || vertex.Sources != null || !Finite(vertex.Offset) || !Finite(vertex.Normal) || !Finite(vertex.Tangent) ||
+                        if (vertex.Anchor != index || vertex.Sources != null ||
                             !Finite(positions[index]) || !Finite(normals[index]) || !Finite((Vector3)tangents[index]) ||
-                            !Finite(targetPositions[index]) || !Finite(targetNormals[index]) || !Finite((Vector3)targetTangents[index]) ||
                             targetTangents[index].w != tangents[index].w)
                             throw new InvalidOperationException("An authored base has no finite identity native anchor and handedness.");
                         if (vertex.Native)
@@ -4331,6 +4345,9 @@ public static class CustomModels
                                 throw new InvalidOperationException("An authored base marked a changed native sample as unchanged.");
                             continue;
                         }
+                        if (!Finite(vertex.Offset) || !Finite(vertex.Normal) || !Finite(vertex.Tangent) ||
+                            !Finite(targetPositions[index]) || !Finite(targetNormals[index]) || !Finite((Vector3)targetTangents[index]))
+                            throw new InvalidOperationException("An authored base has a nonfinite edited sample.");
                         var normal = normals[index].normalized; var tangent = (Vector3)tangents[index];
                         tangent = (tangent - normal * Vector3.Dot(normal, tangent)).normalized;
                         var bitangent = Vector3.Cross(normal, tangent) * tangents[index].w;
@@ -4353,27 +4370,43 @@ public static class CustomModels
                     if (!source.colors.SequenceEqual(authored.colors)) throw new InvalidOperationException("An authored base changed native colours.");
                     return true;
                 });
-                var sp = new Vector3[count]; var sn = new Vector3[count]; var st = new Vector3[count];
-                var tp = new Vector3[count]; var tn = new Vector3[count]; var tt = new Vector3[count];
-                for (var channel = 0; channel < original.blendShapeCount; channel++)
+                if (shapeCount > 0)
                 {
-                    var frames = original.GetBlendShapeFrameCount(channel);
-                    if (original.GetBlendShapeName(channel) != authored.GetBlendShapeName(channel) || frames != authored.GetBlendShapeFrameCount(channel))
-                        throw new InvalidOperationException("An authored base changed its native physical layout.");
-                    for (var frame = 0; frame < frames; frame++)
+                    var sp = new Vector3[count]; var sn = new Vector3[count]; var st = new Vector3[count];
+                    var tp = new Vector3[count]; var tn = new Vector3[count]; var tt = new Vector3[count];
+                    for (var channel = 0; channel < shapeCount; channel++)
                     {
-                        var weight = original.GetBlendShapeFrameWeight(channel, frame);
-                        if (!Finite(weight) || weight != authored.GetBlendShapeFrameWeight(channel, frame)) throw new InvalidOperationException("An authored base changed a native physical frame range.");
-                        original.GetBlendShapeFrameVertices(channel, frame, sp, sn, st); authored.GetBlendShapeFrameVertices(channel, frame, tp, tn, tt);
-                        for (var index = 0; index < count; index++)
-                            if (!Finite(tp[index]) || !Finite(tn[index]) || !Finite(tt[index]) ||
-                                (binding.Vertices[index].Native || binding.FixedClothOffsets) &&
-                                (!sp[index].Equals(tp[index]) || !sn[index].Equals(tn[index]) || !st[index].Equals(tt[index])))
-                                throw new InvalidOperationException("An authored base changed an undeclared native physical sample.");
+                        var frames = original.GetBlendShapeFrameCount(channel);
+                        if (original.GetBlendShapeName(channel) != authored.GetBlendShapeName(channel) || frames != authored.GetBlendShapeFrameCount(channel))
+                            throw new InvalidOperationException("An authored base changed its native physical layout.");
+                        for (var frame = 0; frame < frames; frame++)
+                        {
+                            var weight = original.GetBlendShapeFrameWeight(channel, frame);
+                            if (!Finite(weight) || weight != authored.GetBlendShapeFrameWeight(channel, frame)) throw new InvalidOperationException("An authored base changed a native physical frame range.");
+                            original.GetBlendShapeFrameVertices(channel, frame, sp, sn, st); authored.GetBlendShapeFrameVertices(channel, frame, tp, tn, tt);
+                            if (binding.FixedClothOffsets)
+                            {
+                                for (var index = 0; index < count; index++)
+                                    if (!SameFiniteDelta(sp[index], tp[index]) || !SameFiniteDelta(sn[index], tn[index]) ||
+                                        !SameFiniteDelta(st[index], tt[index]))
+                                        throw new InvalidOperationException("An authored base changed an undeclared native physical sample.");
+                                continue;
+                            }
+                            for (var index = 0; index < count; index++)
+                                if (!Finite(tp[index]) || !Finite(tn[index]) || !Finite(tt[index]) ||
+                                    binding.Vertices[index].Native &&
+                                    (!sp[index].Equals(tp[index]) || !sn[index].Equals(tn[index]) || !st[index].Equals(tt[index])))
+                                    throw new InvalidOperationException("An authored base changed an undeclared native physical sample.");
+                        }
                     }
                 }
                 if (cache) proofOwner.BaseProof = new SurfaceBinding.AuthoredBaseProof(original, authored, binding);
                 return;
+                // Exact coordinate equality rejects NaN and permits either representation of zero.
+                static bool SameFiniteDelta(Vector3 source, Vector3 target) =>
+                    source.x == target.x && source.y == target.y && source.z == target.z &&
+                    !float.IsInfinity(target.x) && !float.IsInfinity(target.y) && !float.IsInfinity(target.z);
+
                 // Same existing binary32 surface-wire round-trip bound as ValidateSurfaceSources.
                 static bool SameSurface(Vector3 a, Vector3 b) => Same(a.x, b.x) && Same(a.y, b.y) && Same(a.z, b.z);
                 static bool Same(float a, float b) => Finite(a) && Finite(b) && Mathf.Abs(a - b) <= 0.000002f * Mathf.Max(1f, Mathf.Abs(a));
@@ -4531,17 +4564,80 @@ public static class CustomModels
                 }
             }
 
+            private sealed class BoundaryValidationBuffers(int vertexCount) : IDisposable
+            {
+                private const int MaximumRetainedVertices = 65536;
+                private const int MaximumRetainedBuffers = 8;
+
+                [ThreadStatic] private static List<BoundaryValidationBuffers> _available;
+                [ThreadStatic] private static int _retainedVertices;
+
+                private readonly int _vertexCount = vertexCount;
+                internal readonly List<Matrix4x4> OriginalPoses = [], SourcePoses = [], TargetPoses = [];
+                internal readonly List<Vector3> SourceVectors = [], TargetVectors = [];
+                internal readonly List<Vector4> SourceAttributes = [], TargetAttributes = [];
+                internal readonly List<BoneWeight> SourceWeights = [], TargetWeights = [];
+                internal readonly List<int> SourceIndices = [], TargetIndices = [];
+                private Vector3[] _sourcePositions, _sourceNormals, _sourceTangents;
+                private Vector3[] _targetPositions, _targetNormals, _targetTangents;
+
+                internal Vector3[] SourcePositions => _sourcePositions ??= new Vector3[_vertexCount];
+                internal Vector3[] SourceNormals => _sourceNormals ??= new Vector3[_vertexCount];
+                internal Vector3[] SourceTangents => _sourceTangents ??= new Vector3[_vertexCount];
+                internal Vector3[] TargetPositions => _targetPositions ??= new Vector3[_vertexCount];
+                internal Vector3[] TargetNormals => _targetNormals ??= new Vector3[_vertexCount];
+                internal Vector3[] TargetTangents => _targetTangents ??= new Vector3[_vertexCount];
+
+                internal static BoundaryValidationBuffers Rent(int count)
+                {
+                    if (_available != null)
+                        for (var index = _available.Count - 1; index >= 0; index--)
+                        {
+                            var buffers = _available[index];
+                            if (buffers._vertexCount != count) continue;
+                            _available.RemoveAt(index);
+                            _retainedVertices -= count;
+                            return buffers;
+                        }
+                    return new BoundaryValidationBuffers(count);
+                }
+
+                public void Dispose()
+                {
+                    if (_vertexCount > MaximumRetainedVertices) return;
+                    if (SourceIndices.Capacity > 6 * MaximumRetainedVertices ||
+                        TargetIndices.Capacity > 6 * MaximumRetainedVertices) return;
+                    _available ??= new List<BoundaryValidationBuffers>();
+                    while (_available.Count >= MaximumRetainedBuffers ||
+                           _retainedVertices + _vertexCount > MaximumRetainedVertices)
+                    {
+                        _retainedVertices -= _available[0]._vertexCount;
+                        _available.RemoveAt(0);
+                    }
+                    _available.Add(this);
+                    _retainedVertices += _vertexCount;
+                }
+            }
+
             private static void ValidateBoundary(Mesh original, Mesh authored, SurfaceBinding binding, int supplementalExpressions)
             {
                 var source = binding.BoundarySource;
-                if (!source || source.vertexCount != authored.vertexCount || source.subMeshCount != authored.subMeshCount ||
-                    !source.bindposes.SequenceEqual(authored.bindposes) ||
+                if (!source) throw new InvalidOperationException("A boundary attachment has no source mesh.");
+                var vertexCount = source.vertexCount;
+                var submeshCount = source.subMeshCount;
+                using var buffers = BoundaryValidationBuffers.Rent(vertexCount);
+                original.GetBindposes(buffers.OriginalPoses);
+                source.GetBindposes(buffers.SourcePoses);
+                authored.GetBindposes(buffers.TargetPoses);
+                if (vertexCount != authored.vertexCount || submeshCount != authored.subMeshCount ||
+                    !buffers.SourcePoses.SequenceEqual(buffers.TargetPoses) ||
                     !(binding.PaletteAdditions is { Length: > 0 }
-                        ? source.bindposes.Take(original.bindposes.Length).SequenceEqual(original.bindposes)
-                        : source.bindposes.SequenceEqual(original.bindposes)))
+                        ? buffers.SourcePoses.Take(buffers.OriginalPoses.Count).SequenceEqual(buffers.OriginalPoses)
+                        : buffers.SourcePoses.SequenceEqual(buffers.OriginalPoses)))
                     throw new InvalidOperationException("A boundary attachment changed its positions, topology, or bind poses.");
-                var sourcePositions = source.vertices; var positions = authored.vertices;
-                if (sourcePositions.Length != source.vertexCount || positions.Length != source.vertexCount)
+                var sourcePositions = buffers.SourceVectors; var positions = buffers.TargetVectors;
+                source.GetVertices(sourcePositions); authored.GetVertices(positions);
+                if (sourcePositions.Count != vertexCount || positions.Count != vertexCount)
                     throw new InvalidOperationException("A boundary attachment has incomplete positions.");
                 if (binding.BoundaryPositions != null)
                 {
@@ -4550,10 +4646,10 @@ public static class CustomModels
                         if (!Finite(frame[component])) throw new InvalidOperationException("A boundary position frame is nonfinite.");
                     if (frame[3] != 0f || frame[7] != 0f || frame[11] != 0f || frame[15] != 1f ||
                         !Finite(frame.determinant) || frame.determinant == 0f ||
-                        binding.BoundaryPositions.Keys.Any(index => index < 0 || index >= source.vertexCount))
+                        binding.BoundaryPositions.Keys.Any(index => index < 0 || index >= vertexCount))
                         throw new InvalidOperationException("A boundary position frame or vertex is invalid.");
                 }
-                for (var index = 0; index < source.vertexCount; index++)
+                for (var index = 0; index < vertexCount; index++)
                 {
                     if (binding.BoundaryPositions != null && binding.BoundaryPositions.TryGetValue(index, out var position))
                     {
@@ -4566,26 +4662,33 @@ public static class CustomModels
                     else if (!sourcePositions[index].Equals(positions[index]))
                         throw new InvalidOperationException("A boundary attachment changed an undeclared position.");
                 }
-                for (var index = 0; index < source.subMeshCount; index++)
+                for (var index = 0; index < submeshCount; index++)
+                {
+                    source.GetIndices(buffers.SourceIndices, index);
+                    authored.GetIndices(buffers.TargetIndices, index);
                     if (source.GetTopology(index) != authored.GetTopology(index) ||
-                        !source.GetIndices(index).SequenceEqual(authored.GetIndices(index)))
+                        !buffers.SourceIndices.SequenceEqual(buffers.TargetIndices))
                         throw new InvalidOperationException("A boundary attachment changed its source topology.");
-                var sourceUv = new List<Vector4>(); var targetUv = new List<Vector4>();
+                }
+                var sourceUv = buffers.SourceAttributes; var targetUv = buffers.TargetAttributes;
                 for (var channel = 0; channel < 8; channel++)
                 {
                     source.GetUVs(channel, sourceUv); authored.GetUVs(channel, targetUv);
                     if (!sourceUv.SequenceEqual(targetUv))
                         throw new InvalidOperationException("A boundary attachment changed its source UVs.");
                 }
-                var normals = authored.normals; var tangents = authored.tangents;
-                var sourceNormals = source.normals; var sourceTangents = source.tangents;
-                var sourceWeights = source.boneWeights; var weights = authored.boneWeights;
-                if (normals.Length != source.vertexCount || tangents.Length != source.vertexCount ||
-                    sourceNormals.Length != source.vertexCount || sourceTangents.Length != source.vertexCount ||
-                    weights.Length != source.vertexCount || sourceWeights.Length != source.vertexCount ||
-                    binding.BoundaryOverrides.Keys.Any(index => index < 0 || index >= source.vertexCount))
+                var sourceNormals = buffers.SourceVectors; var normals = buffers.TargetVectors;
+                var sourceTangents = buffers.SourceAttributes; var tangents = buffers.TargetAttributes;
+                var sourceWeights = buffers.SourceWeights; var weights = buffers.TargetWeights;
+                source.GetNormals(sourceNormals); authored.GetNormals(normals);
+                source.GetTangents(sourceTangents); authored.GetTangents(tangents);
+                source.GetBoneWeights(sourceWeights); authored.GetBoneWeights(weights);
+                if (normals.Count != vertexCount || tangents.Count != vertexCount ||
+                    sourceNormals.Count != vertexCount || sourceTangents.Count != vertexCount ||
+                    weights.Count != vertexCount || sourceWeights.Count != vertexCount ||
+                    binding.BoundaryOverrides.Keys.Any(index => index < 0 || index >= vertexCount))
                     throw new InvalidOperationException("A boundary attachment has incomplete or invalid vertex channels.");
-                for (var index = 0; index < source.vertexCount; index++)
+                for (var index = 0; index < vertexCount; index++)
                 {
                     if (binding.BoundaryOverrides.TryGetValue(index, out var boundary))
                     {
@@ -4599,15 +4702,22 @@ public static class CustomModels
                              !weights[index].Equals(sourceWeights[index]))
                         throw new InvalidOperationException("A boundary attachment changed an undeclared vertex channel.");
                 }
-                if (source.blendShapeCount + supplementalExpressions != authored.blendShapeCount)
+                var shapeCount = source.blendShapeCount;
+                if (shapeCount + supplementalExpressions != authored.blendShapeCount)
                     throw new InvalidOperationException("A boundary attachment changed its expression channels.");
-                if (binding.BoundaryBlendShapePositions != null &&
-                    source.GetBlendShapeIndex(binding.BoundaryBlendShapeName) < 0)
+                var declaredPositions = binding.BoundaryBlendShapePositions;
+                if (declaredPositions != null && source.GetBlendShapeIndex(binding.BoundaryBlendShapeName) < 0)
                     throw new InvalidOperationException("A boundary frame position has no matching source expression.");
-                var sourcePosition = new Vector3[source.vertexCount]; var sourceNormal = new Vector3[source.vertexCount];
-                var sourceTangent = new Vector3[source.vertexCount]; var targetPosition = new Vector3[source.vertexCount];
-                var targetNormal = new Vector3[source.vertexCount]; var targetTangent = new Vector3[source.vertexCount];
-                for (var shape = 0; shape < source.blendShapeCount; shape++)
+                if (shapeCount == 0) return;
+
+                // Unity fills the exact-sized arrays for every frame, including its zero samples.
+                var sourcePosition = buffers.SourcePositions;
+                var sourceNormal = buffers.SourceNormals;
+                var sourceTangent = buffers.SourceTangents;
+                var targetPosition = buffers.TargetPositions;
+                var targetNormal = buffers.TargetNormals;
+                var targetTangent = buffers.TargetTangents;
+                for (var shape = 0; shape < shapeCount; shape++)
                 {
                     var name = source.GetBlendShapeName(shape); var count = source.GetBlendShapeFrameCount(shape);
                     if (name != authored.GetBlendShapeName(shape) || count != authored.GetBlendShapeFrameCount(shape))
@@ -4619,26 +4729,51 @@ public static class CustomModels
                             throw new InvalidOperationException("A boundary attachment changed its expression frame weights.");
                         source.GetBlendShapeFrameVertices(shape, frame, sourcePosition, sourceNormal, sourceTangent);
                         authored.GetBlendShapeFrameVertices(shape, frame, targetPosition, targetNormal, targetTangent);
-                        for (var index = 0; index < source.vertexCount; index++)
+
+                        if (name == binding.BoundaryBlendShapeName)
                         {
-                            if (name == binding.BoundaryBlendShapeName && binding.BoundaryBlendShapePositions != null &&
-                                binding.BoundaryBlendShapePositions.TryGetValue(index, out var position))
+                            // Replace only verified declarations in the local source buffers. The full
+                            // comparison below then uses the same rule for every remaining sample.
+                            if (declaredPositions != null)
+                            foreach (var declaration in declaredPositions)
                             {
+                                var index = declaration.Key;
+                                var position = declaration.Value;
                                 if (!Finite(frameWeight) || frameWeight == 0f || !Finite(position.Original) || !Finite(position.Position) ||
                                     !(sourcePosition[index] * (100f / frameWeight)).Equals(position.Original) ||
                                     !SameFrameValue(position.Position * (frameWeight / 100f), targetPosition[index], frameWeight))
                                     throw new InvalidOperationException("A boundary frame position differs from its declared source or target.");
+                                sourcePosition[index] = targetPosition[index];
                             }
-                            else if (!SameFrameValue(sourcePosition[index], targetPosition[index], frameWeight))
-                                throw new InvalidOperationException("A boundary attachment changed an undeclared expression position.");
-                            if (name == binding.BoundaryBlendShapeName && binding.BoundaryOverrides.ContainsKey(index)
-                                    ? !Finite(targetNormal[index]) || !Finite(targetTangent[index])
-                                    : !SameFrameValue(sourceNormal[index], targetNormal[index], frameWeight) ||
-                                      !SameFrameValue(sourceTangent[index], targetTangent[index], frameWeight))
-                                throw new InvalidOperationException("A boundary attachment changed an undeclared expression vertex.");
+                            foreach (var index in binding.BoundaryOverrides.Keys)
+                            {
+                                if (!Finite(targetNormal[index]) || !Finite(targetTangent[index]))
+                                    throw new InvalidOperationException("A boundary attachment changed an undeclared expression vertex.");
+                                sourceNormal[index] = targetNormal[index];
+                                sourceTangent[index] = targetTangent[index];
+                            }
                         }
+
+                        if (!SameFrameSamples(sourcePosition, targetPosition, frameWeight))
+                            throw new InvalidOperationException("A boundary attachment changed an undeclared expression position.");
+                        if (!SameFrameSamples(sourceNormal, targetNormal, frameWeight) ||
+                            !SameFrameSamples(sourceTangent, targetTangent, frameWeight))
+                            throw new InvalidOperationException("A boundary attachment changed an undeclared expression vertex.");
                     }
                 }
+
+                static bool SameFrameSamples(Vector3[] source, Vector3[] target, float frameWeight)
+                {
+                    for (var index = 0; index < source.Length; index++)
+                    {
+                        ref readonly var expected = ref source[index];
+                        ref readonly var actual = ref target[index];
+                        if ((expected.x != actual.x || expected.y != actual.y || expected.z != actual.z) &&
+                            !SameFrameValue(expected, actual, frameWeight)) return false;
+                    }
+                    return true;
+                }
+
                 static bool SameFrameValue(Vector3 source, Vector3 target, float frameWeight) => source.Equals(target) ||
                     target.Equals(Vector3.zero) && Finite(source) && Finite(frameWeight) && frameWeight != 0f &&
                     source * (100f / Mathf.Abs(frameWeight)) == Vector3.zero;
@@ -5870,24 +6005,6 @@ public static class CustomModels
                 using (var stream = new MemoryStream())
                 { using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, true)) { writer.Write(true); writer.Write(type.FullName); } return stream.ToArray(); }
             }
-            sealed class NativeDataHashStream : Stream
-            {
-                readonly HashAlgorithm algorithm;
-                readonly NativeDataWork request;
-                internal NativeDataHashStream(HashAlgorithm algorithm, NativeDataWork request) { this.algorithm = algorithm; this.request = request; }
-                public override void Write(byte[] buffer, int offset, int count) { CheckNativeWork(request); algorithm.TransformBlock(buffer, offset, count, null, 0); }
-                public override void Flush() { CheckNativeWork(request); }
-                public override bool CanRead => false;
-                public override bool CanSeek => false;
-                public override bool CanWrite => true;
-                public override long Length => throw new NotSupportedException();
-                public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-                public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-                public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-                public override void SetLength(long value) => throw new NotSupportedException();
-            }
-
-
             private const long MaximumNativeWorkBytes = 32L * 1024 * 1024;
             private static int _nativeDataWorkBusy;
             private sealed class NativeDataPacketLimit : Exception { }
@@ -5993,7 +6110,7 @@ public static class CustomModels
             {
                 CheckNativeWork(request);
                 using var algorithm = CreateAssetSha256();
-                using var target = new NativeDataHashStream(algorithm, request);
+                using var target = new FingerprintHashStream(algorithm, () => CheckNativeWork(request));
                 using var writer = new FingerprintWriter(target);
                 WriteNativeSnapshot(writer, request.Snapshot.Root, request);
                 writer.Flush(); CheckNativeWork(request);
@@ -6031,11 +6148,11 @@ public static class CustomModels
             private static string HashNativeData(object data)
             {
                 using var hash = CreateAssetSha256();
-                using var crypto = new CryptoStream(Stream.Null, hash, CryptoStreamMode.Write);
-                using var writer = new FingerprintWriter(crypto);
+                using var target = new FingerprintHashStream(hash);
+                using var writer = new FingerprintWriter(target);
                 WriteNativeData(writer, data);
                 writer.Flush();
-                crypto.FlushFinalBlock();
+                hash.TransformFinalBlock([], 0, 0);
                 return BitConverter.ToString(hash.Hash).Replace("-", "");
             }
             private static void WriteNativeData(BinaryWriter writer, object value)
@@ -7054,6 +7171,7 @@ public static class CustomModels
             }
             private static readonly Dictionary<(Type Type, string Name), FieldInfo> NativeFields = new();
             private static readonly Dictionary<(Type Type, string Name), Func<object, object>> NativeReaders = new();
+            private static readonly Dictionary<(Type Type, string Name, int Arity), MethodInfo> NativeMethods = new();
             private static readonly Dictionary<Type, FinishNativeArrayLayout> NativeSurfaceArrayLayouts = new();
 
             private static FinishNativeArrayLayout NativeSurfaceArrayLayout(Type arrayType, string elementName, int stride)
@@ -7163,10 +7281,25 @@ public static class CustomModels
             }
             private static object Invoke(object value, string name, params object[] args)
             {
-                for (var type = value.GetType(); type != null; type = type.BaseType)
-                    if (type.GetMethods(Fields | BindingFlags.DeclaredOnly).FirstOrDefault(method => method.Name == name &&
-                        method.GetParameters().Length == args.Length) is { } method) return method.Invoke(value, args);
-                throw new MissingMethodException(value.GetType().FullName, name);
+                var type = value.GetType();
+                var key = (type, name, args.Length);
+                MethodInfo method;
+                lock (NativeMethods)
+                {
+                    if (!NativeMethods.TryGetValue(key, out method))
+                    {
+                        for (var declaring = type; declaring != null && method == null; declaring = declaring.BaseType)
+                            foreach (var candidate in declaring.GetMethods(Fields | BindingFlags.DeclaredOnly))
+                            {
+                                if (candidate.Name != name || candidate.GetParameters().Length != args.Length) continue;
+                                method = candidate;
+                                break;
+                            }
+                        NativeMethods.Add(key, method);
+                    }
+                }
+                if (method == null) throw new MissingMethodException(type.FullName, name);
+                return method.Invoke(value, args);
             }
             private static object InvokeStatic(Type type, string name)
             {
@@ -7482,8 +7615,18 @@ public static class CustomModels
         }
     }
 
+    internal static bool BeginEquipmentPoseSetup(GraphicsCharacter graphics) => EquipmentPoseSetups.Add(graphics);
+
+    internal static void EndEquipmentPoseSetup(GraphicsCharacter graphics, bool succeeded)
+    {
+        if (EquipmentPoseSetups.Remove(graphics) && succeeded && graphics)
+            ReapplyEquipmentPoses(graphics);
+    }
+
     internal static void ReapplyEquipmentPoses(GraphicsCharacter graphics)
     {
+        if (EquipmentPoseSetups.Contains(graphics)) return;
+
         UpdateWieldedItemPresentations(graphics);
         foreach (var model in graphics.WieldedInstantiatedItems.Values)
         {
@@ -8251,10 +8394,17 @@ public static class CustomModels
             if (side.sqrMagnitude < 0.01f) side = Vector3.Cross(along, _graphics.transform.right).normalized;
             var front = Vector3.Cross(along, side).normalized;
             var forearm = (_lowerArm.position - _hand.position).normalized;
-            var length = (upper.position - _hand.position).magnitude +
-                         (upper.position - _lowerArm.position).magnitude * 0.5f;
+            var hand = _hand.position;
+            var length = Mathf.Max((upper.position - hand).magnitude +
+                                   (upper.position - _lowerArm.position).magnitude * 0.5f, 0.0001f);
+            var sampleDirections = new Vector3[directions];
+            for (var direction = 0; direction < directions; direction++)
+            {
+                var angle = direction * Mathf.PI * 2f / directions;
+                sampleDirections[direction] = side * Mathf.Cos(angle) + front * Mathf.Sin(angle);
+            }
             var scores = Enumerable.Repeat(float.NegativeInfinity, bins * directions).ToArray();
-            var samples = new SkinPoint[bins * directions];
+            var samples = new (Transform Bone, Vector3 World)[bins * directions];
             var snapshot = new Mesh { hideFlags = HideFlags.HideAndDontSave };
             try
             {
@@ -8262,7 +8412,14 @@ public static class CustomModels
                 {
                     if (!skin || !skin.enabled || !skin.gameObject.activeInHierarchy || !skin.sharedMesh) continue;
                     var bones = skin.bones;
-                    if (!bones.Any(bone => bone && (bone == branch || bone.IsChildOf(branch)))) continue;
+                    var arm = new (Transform Bone, bool Palm)[bones.Length];
+                    for (var index = 0; index < bones.Length; index++)
+                    {
+                        var bone = bones[index];
+                        if (bone && (bone == branch || bone.IsChildOf(branch)))
+                            arm[index] = (bone, bone == _hand || bone.IsChildOf(_hand));
+                    }
+                    if (!arm.Any(influence => influence.Bone)) continue;
                     var weights = skin.sharedMesh.boneWeights;
                     skin.BakeMesh(snapshot);
                     var vertices = snapshot.vertices;
@@ -8275,27 +8432,29 @@ public static class CustomModels
                         if (w.weight2 > weight) { index = w.boneIndex2; weight = w.weight2; }
                         if (w.weight3 > weight) { index = w.boneIndex3; weight = w.weight3; }
                         if (weight < 0.25f || index < 0 || index >= bones.Length) continue;
-                        var bone = bones[index];
-                        if (!bone || bone != branch && !bone.IsChildOf(branch)) continue;
-                        var world = matrix.MultiplyPoint3x4(vertices[i]); var point = world - _hand.position;
+                        var (bone, palm) = arm[index];
+                        if (!bone) continue;
+                        var world = matrix.MultiplyPoint3x4(vertices[i]);
+                        var point = world - hand;
                         // The grasping palm/fingers may contact their bar. The
                         // clearance envelope begins at the wrist and includes
                         // twist bones, cuffs, upper arm and shoulder armor.
-                        if ((bone == _hand || bone.IsChildOf(_hand)) && Vector3.Dot(point, forearm) < 0f) continue;
-                        var bin = Mathf.Clamp(Mathf.FloorToInt(Vector3.Dot(point, along) / Mathf.Max(length, 0.0001f) * bins), 0, bins - 1);
+                        if (palm && Vector3.Dot(point, forearm) < 0f) continue;
+                        var bin = Mathf.Clamp(Mathf.FloorToInt(Vector3.Dot(point, along) / length * bins), 0, bins - 1);
                         for (var d = 0; d < directions; d++)
                         {
-                            var angle = d * Mathf.PI * 2f / directions;
-                            var score = Vector3.Dot(point, side * Mathf.Cos(angle) + front * Mathf.Sin(angle));
+                            var score = Vector3.Dot(point, sampleDirections[d]);
                             var slot = bin * directions + d;
                             if (score <= scores[slot]) continue;
-                            scores[slot] = score; samples[slot] = new SkinPoint(bone, bone.InverseTransformPoint(world));
+                            scores[slot] = score;
+                            samples[slot] = (bone, world);
                         }
                     }
                 }
             }
             finally { Destroy(snapshot); }
-            _armEnvelope = samples.Where(sample => sample.Bone).ToArray();
+            _armEnvelope = samples.Where(sample => sample.Bone)
+                .Select(sample => new SkinPoint(sample.Bone, sample.Bone.InverseTransformPoint(sample.World))).ToArray();
             _armInParent = null;
         }
 
@@ -9495,6 +9654,26 @@ public static class CustomModels
         sha.TransformBlock(rgba, 0, count, null, 0);
         sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
         return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+    }
+
+    internal sealed class FingerprintHashStream(HashAlgorithm algorithm, Action checkCancellation = null) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            checkCancellation?.Invoke();
+            algorithm.TransformBlock(buffer, offset, count, null, 0);
+        }
+
+        public override void Flush() => checkCancellation?.Invoke();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     internal sealed class FingerprintWriter(Stream output) : BinaryWriter(output, System.Text.Encoding.UTF8, true)

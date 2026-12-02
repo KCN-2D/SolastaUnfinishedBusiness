@@ -242,6 +242,46 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(set(replay_paths), {str(baseline['directory']), str(staged['directory'])})
             self.assertEqual(storage.read(registry), historical)
 
+    def test_verified_publication_can_own_storage_without_art_acceptance(self):
+        with self.owned_workspace(canonical=True) as (_, source, output):
+            manifest = source / 'Catalog' / storage.RESOURCE_FILES['manifest']
+            packs = manifest.with_name(storage.RESOURCE_FILES['packs'])
+            product_sha = storage.sha(manifest)
+            version = PACKAGE_TEST_VERSION
+            tag = storage.resource_release_metadata(version)['tag_name']
+            base_url = storage.RESOURCE_PACKAGE['downloadBaseUrl'].format(tag=tag)
+            storage.write(packs, dict(schemaVersion=1, version=version, catalogSha256=product_sha, baseUrl=base_url))
+            receipt_path = storage.WORKSPACE / 'ModelReleaseReceipts' / (tag + '.json')
+            assets = [dict(name=path.name, bytes=path.stat().st_size, sha256=storage.sha(path))
+                      for path in (manifest, packs)]
+            receipt = dict(status='PASS_PUBLISHED_MODEL_RESOURCES', tag=tag, catalogSha256=product_sha,
+                           url=base_url.replace('/releases/download/', '/releases/tag/').rstrip('/'), assets=assets)
+            catalog = dict(directory=source, manifest=manifest, owner=source / 'ResourceAssembly.json',
+                           sha256=product_sha, accepted=False, modified=3, owned_payloads={}, guards=[])
+            destination = storage.ARTIFACTS / 'Review'
+            with (patch.object(storage, 'PUBLIC', manifest),
+                  patch.object(storage, 'producer_processes', return_value=[]),
+                  patch.object(storage, 'discover', return_value=([catalog], [])),
+                  patch.object(storage, 'discover_work', return_value=([], [], [], set())),
+                  patch.object(storage, 'declared_live_inputs', return_value=set())):
+                for invalid in (dict(receipt, status='DRAFT_ASSETS_VERIFIED'),
+                                dict(receipt, catalogSha256='0' * 64),
+                                dict(receipt, assets=assets[:1]),
+                                dict(receipt, assets=[assets[0], dict(assets[1], sha256='0' * 64)])):
+                    storage.write(receipt_path, invalid)
+                    self.assertEqual(storage.plan(destination)['status'], 'retained-no-adopted-owner')
+
+                storage.write(receipt_path, receipt)
+                product = storage.distribution_catalog()
+                self.assertEqual(storage.published_catalog_guard(*product), {receipt_path: storage.sha(receipt_path)})
+                planned = storage.plan(destination)
+                self.assertEqual(planned['status'], 'planned')
+                self.assertEqual(planned['adopted'], str(source))
+                self.assertEqual(planned['publicationReceipt'], str(receipt_path))
+                self.assertFalse(catalog['accepted'])
+                with self.assertRaisesRegex(ValueError, 'accepted catalog manifest'):
+                    storage.plan(destination, retirement_baseline=manifest)
+
     def test_payload_hash_scope_reuses_hardlinked_bytes_but_never_aliases_distinct_files(self):
         with tempfile.TemporaryDirectory()as directory:
             root=Path(directory);first=root/'packet.json';first.write_bytes(b'1111')

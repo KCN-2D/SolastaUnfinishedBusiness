@@ -244,7 +244,9 @@ function Invoke-GtGit([string[]] $Arguments) {
     return $result
 }
 
-function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs) {
+function Assert-GtModelDistributionChange(
+    [string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs, [switch]$RequirePublishedCommit
+) {
     . (Join-Path $script:GameTestBuildRoot 'internal/PackagedBlenderModels.ps1')
     $distribution = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels'
     $catalog = "$distribution/CharacterModels.manifest.json"
@@ -252,15 +254,20 @@ function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$Publ
     $catalogChanged = $catalog -in $ChangedPaths
     $packsChanged = $packs -in $ChangedPaths
     $projectPrefix = 'SolastaUnfinishedBusiness/'
-    $projectInputs = @($PackageInputs | Where-Object { $_.StartsWith($projectPrefix, [StringComparison]::Ordinal) } |
+    $projectInputs = @($PackageInputs | Where-Object { $_ -and $_.StartsWith($projectPrefix, [StringComparison]::Ordinal) } |
         ForEach-Object { $_.Substring($projectPrefix.Length) })
     Assert-PackagedBlenderModel $projectInputs @(Get-PackagedBlenderModelPath (Join-Path $script:GameTestRepo 'SolastaUnfinishedBusiness')) -Partial
     $appearanceChanged = $ChangedPaths | Where-Object {
         $_ -match '^tools/blender-models/Character[^/]+/(?!resource-package\.json$).+\.(?:json|blend|fbx|shader|cginc)$'
     }
 
-    if (($catalogChanged -or $packsChanged -or $appearanceChanged) -and -not ($catalogChanged -and $packsChanged)) {
-        throw 'Include both CharacterModels.manifest.json and CharacterModels.packs.json from the same game-verified model release.'
+    if ($catalogChanged -or $packsChanged -or $appearanceChanged) {
+        if (-not ($catalogChanged -and $packsChanged)) {
+            throw 'Include both CharacterModels.manifest.json and CharacterModels.packs.json from the same game-verified model release.'
+        }
+        if ($RequirePublishedCommit -and -not $PublishedCommit) {
+            throw 'The working tree contains character model changes awaiting a game-verified, published release.'
+        }
     }
     if ($packsChanged -and $PublishedCommit) {
         $distributionFile = (Invoke-GtGit @('show', "${PublishedCommit}:$packs")) -join "`n" | ConvertFrom-Json
@@ -430,7 +437,24 @@ function Get-GtCompletedBuilds([string] $Parent, [string] $Exclude) {
     }
 }
 
-function Copy-GtBuildStage([string] $Source, [string] $BuildDirectory, [object[]] $Manifest, [datetime] $StartedUtc) {
+function Get-GtLastCompletedBuild([string] $Path, [string] $BuildDirectory, [datetime] $StartedUtc) {
+    if (-not [IO.File]::Exists($path)) { return }
+    try {
+        $record = Read-GtObject $path
+        if ($record.schemaVersion -ne 1 -or $record.receiptSha256 -cnotmatch '^[A-Fa-f0-9]{64}$' -or
+            -not [IO.Path]::IsPathRooted($record.directory)) { return }
+        $directory = Get-GtPath $record.directory
+        if ($directory -eq $BuildDirectory -or -not (Test-GtWithin $directory $script:GameTestArtifactRoot)) { return }
+        $build = Get-GtCompletedBuild ([IO.DirectoryInfo]::new($directory))
+        if ($build -and -not $build.error -and $build.hash -eq $record.receiptSha256 -and
+            $build.completed -le $StartedUtc.ToUniversalTime()) { $build }
+    } catch {
+        Write-Verbose ('The last completed build could not supply staging files. ' + $_.Exception.Message)
+    }
+}
+
+function Copy-GtBuildStage([string] $Source, [string] $BuildDirectory, [object[]] $Manifest, [datetime] $StartedUtc,
+    [string] $PreviousBuildIndex = (Join-Path $script:GameTestArtifactRoot 'LastCompletedBuild.json')) {
     $build = Get-GtPath $BuildDirectory
     if (-not (Test-GtWithin $build $script:GameTestArtifactRoot)) { throw 'Build staging must remain within the artifact root.' }
     Assert-GtPlainPath $build; Assert-GtPlainPath $Source
@@ -438,21 +462,28 @@ function Copy-GtBuildStage([string] $Source, [string] $BuildDirectory, [object[]
     if (Test-Path -LiteralPath $stage) { throw 'Build staging requires a new Stage directory.' }
     $previousStage = $null
     $previousByPath = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    # Only a completed sibling build can own reusable bytes; live package output is never a link source.
+    # A completed build owns reusable bytes across evidence roots.
     $siblings = @(Get-GtCompletedBuilds (Split-Path -Parent $build) -Exclude $build)
     # A damaged optional receipt cannot authorize borrowing older payloads.
-    foreach ($sibling in @($siblings | Where-Object {-not $_.error -and $_.completed -le $StartedUtc.ToUniversalTime()} | Sort-Object completed -Descending)) {
-        if (@($siblings | Where-Object error).Count) { break }
-        $prior = $sibling.receipt
-        $previousStage = Join-Path $sibling.path $prior.stage
+    $previous = $null
+    if (-not @($siblings | Where-Object error).Count) {
+        $previous = $siblings | Where-Object {$_.completed -le $StartedUtc.ToUniversalTime()} |
+            Sort-Object completed -Descending | Select-Object -First 1
+        $lastCompleted = Get-GtLastCompletedBuild $PreviousBuildIndex $build $StartedUtc
+        if ($lastCompleted -and (-not $previous -or $lastCompleted.completed -gt $previous.completed)) {
+            $previous = $lastCompleted
+        }
+    }
+    if ($previous) {
+        $prior = $previous.receipt
+        $previousStage = Join-Path $previous.path $prior.stage
         Assert-GtPlainPath $previousStage
         foreach ($entry in $prior.manifest) {
             if ($previousByPath.ContainsKey($entry.path)) { throw "Duplicate previous build manifest path: $($entry.path)" }
             $previousByPath.Add($entry.path, $entry)
         }
-        break
     }
-    $linked = 0; $copied = 0
+    $linked = 0; $copied = 0; $linkedBytes = 0L
     foreach ($entry in $Manifest) {
         $sourceFile = Join-Path $Source $entry.path
         $destination = Join-Path $stage $entry.path
@@ -464,6 +495,7 @@ function Copy-GtBuildStage([string] $Source, [string] $BuildDirectory, [object[]
             $priorEntry = $previousByPath[$entry.path]
             if ($priorEntry.size -eq $entry.size -and $priorEntry.sha256 -eq $entry.sha256) {
                 $previousFile = Join-Path $previousStage $entry.path
+                if (-not (Test-GtWithin $previousFile $previousStage)) { throw 'Build manifest path escapes previous staging.' }
                 Assert-GtPlainPath $previousFile
                 if (Test-Path -LiteralPath $previousFile -PathType Leaf) {
                     $priorFile = Get-Item -LiteralPath $previousFile -Force
@@ -491,12 +523,14 @@ function Copy-GtBuildStage([string] $Source, [string] $BuildDirectory, [object[]
             }
             if ((Get-GtHash $destination) -ne $entry.sha256) { throw "Linked staging verification failed: $destination" }
             $linked++
+            $linkedBytes += $entry.size
         } else {
             Copy-GtFile $sourceFile $destination -ExpectedSha256 $entry.sha256
             $copied++
         }
     }
     Write-Verbose "Build staging reused $linked previous-Stage files and independently copied $copied files."
+    [ordered]@{sourceBuild=$(if ($previous) { $previous.path });linkedFiles=$linked;linkedBytes=$linkedBytes;copiedFiles=$copied}
 }
 
 function Copy-GtFile([string] $Source, [string] $Destination, [string] $ExpectedSha256, [switch] $SkipIfIdentical) {
@@ -710,10 +744,18 @@ function Assert-GtInitialSetup([object] $Case, [bool] $SaveScenario) {
 
 function Read-GtCase([string] $Path, [object] $AdapterDefinition=$null) {
     $case = Read-GtObject $Path
-    Assert-GtProperties $case @('schemaVersion','id','adapter','initialState','operation','expected','observation','timeoutSeconds') @('schemaVersion','id','adapter','initialState','operation','expected','observation','timeoutSeconds')
+    Assert-GtProperties $case @('schemaVersion','id','adapter','initialState','operation','expected','observation','timeoutSeconds','nativeContentInputs') @('schemaVersion','id','adapter','initialState','operation','expected','observation','timeoutSeconds')
     if (($case.schemaVersion -isnot [int] -and $case.schemaVersion -isnot [long]) -or $case.schemaVersion -ne 1 -or $case.id -isnot [string] -or $case.id -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$') { throw 'Invalid case schemaVersion or id.' }
     $adapter=if ($null -eq $AdapterDefinition) { Get-GtAdapter $case.adapter } else { $AdapterDefinition }
     if ($case.adapter -ne $adapter.name) { throw 'Case adapter does not match the explicitly selected scenario.' }
+    if ($case.PSObject.Properties['nativeContentInputs']) {
+        $contentInputs=$case.nativeContentInputs
+        if ($contentInputs -isnot [array] -or
+            @($contentInputs | Where-Object { $_ -isnot [string] -or $_ -cnotin @('UserContent','TempSessionData') }).Count -gt 0 -or
+            @($contentInputs | Select-Object -Unique).Count -ne $contentInputs.Count) {
+            throw 'nativeContentInputs must be an array of unique UserContent or TempSessionData entries.'
+        }
+    }
     if ($case.timeoutSeconds -isnot [long] -and $case.timeoutSeconds -isnot [int]) { throw 'timeoutSeconds must be an integer.' }
     if ($case.timeoutSeconds -lt 15 -or $case.timeoutSeconds -gt 1800) { throw 'timeoutSeconds must be 15..1800.' }
     if ($adapter.saveScenario) {
