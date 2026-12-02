@@ -244,7 +244,9 @@ function Invoke-GtGit([string[]] $Arguments) {
     return $result
 }
 
-function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs) {
+function Assert-GtModelDistributionChange(
+    [string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs, [switch]$RequirePublishedCommit
+) {
     . (Join-Path $script:GameTestBuildRoot 'internal/PackagedBlenderModels.ps1')
     $distribution = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels'
     $catalog = "$distribution/CharacterModels.manifest.json"
@@ -252,15 +254,20 @@ function Assert-GtModelDistributionChange([string[]]$ChangedPaths, [string]$Publ
     $catalogChanged = $catalog -in $ChangedPaths
     $packsChanged = $packs -in $ChangedPaths
     $projectPrefix = 'SolastaUnfinishedBusiness/'
-    $projectInputs = @($PackageInputs | Where-Object { $_.StartsWith($projectPrefix, [StringComparison]::Ordinal) } |
+    $projectInputs = @($PackageInputs | Where-Object { $_ -and $_.StartsWith($projectPrefix, [StringComparison]::Ordinal) } |
         ForEach-Object { $_.Substring($projectPrefix.Length) })
     Assert-PackagedBlenderModel $projectInputs @(Get-PackagedBlenderModelPath (Join-Path $script:GameTestRepo 'SolastaUnfinishedBusiness')) -Partial
     $appearanceChanged = $ChangedPaths | Where-Object {
         $_ -match '^tools/blender-models/Character[^/]+/(?!resource-package\.json$).+\.(?:json|blend|fbx|shader|cginc)$'
     }
 
-    if (($catalogChanged -or $packsChanged -or $appearanceChanged) -and -not ($catalogChanged -and $packsChanged)) {
-        throw 'Include both CharacterModels.manifest.json and CharacterModels.packs.json from the same game-verified model release.'
+    if ($catalogChanged -or $packsChanged -or $appearanceChanged) {
+        if (-not ($catalogChanged -and $packsChanged)) {
+            throw 'Include both CharacterModels.manifest.json and CharacterModels.packs.json from the same game-verified model release.'
+        }
+        if ($RequirePublishedCommit -and -not $PublishedCommit) {
+            throw 'The working tree contains character model changes awaiting a game-verified, published release.'
+        }
     }
     if ($packsChanged -and $PublishedCommit) {
         $distributionFile = (Invoke-GtGit @('show', "${PublishedCommit}:$packs")) -join "`n" | ConvertFrom-Json

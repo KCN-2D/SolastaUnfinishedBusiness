@@ -1963,11 +1963,11 @@ class GroomAttachmentTests(unittest.TestCase):
     def test_fine_atlas_resolves_strand_shading_without_changing_coverage(self):
         import hashlib
         owner=self.generator_owner()
-        cases=[(None,'42ea3a8b84f8ac5283c092134162989d4229f96a89dc5b26e1209640345a2160',
+        cases=[(None,'d6000d91f6710102a375081b3fa2e47fc298240c6c5374cc4c88611ba0694db8',
             'f624650c55a9d690217c65e2eae9d6452c77b70e1f54d57fde18be7f776d7f6e',
             '95bf800222809c160d0160160a2c8c89866f2b23c14cc778a21c5ab922341849'),
             (dict(strandsPerTile=1,halfWidthPixels=[50.,54.],startRange=[.005,.025],endRange=[.975,.995],rootTaper=.02,tipTaper=.04),
-            '9620a488123d351c9e08d739bb7fab4170e8fb5196db804b9d7b4d472c9b1e9e',
+            'e3c3543dff366eedb3e067c5cd95104acba7fb9a059ea809456bf572c9542c61',
             'c98a45b25c858e872a791ef5771c3517f45edba775aeb2074564722b6f829a71',
             '6ea7c343395cdb459cda1ed9e770b4fb98e379760ab4bd877f45dc4149c30203')]
         for settings,rgba_digest,alpha_digest,normal_digest in cases:

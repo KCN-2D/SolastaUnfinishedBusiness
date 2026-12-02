@@ -28,6 +28,7 @@ using UnityEngine.ResourceManagement.ResourceLocations;
 using UnityEngine.ResourceManagement.ResourceProviders;
 using UnityEngine.UI;
 using BodyPart = GraphicsCharacterDefinitions.BodyPart;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using static RuleDefinitions;
 using static SolastaUnfinishedBusiness.Api.DatabaseHelper.FeatureDefinitionSenses;
 
@@ -744,8 +745,12 @@ internal static partial class RacesContext
         internal readonly GraphicsCharacterHero Preview = preview;
         internal int SelectionFrame;
         internal int Revision;
+        internal int FaceRevision;
         internal int ApplyingRevision;
+        internal int PublishedRevision;
         internal int BodyDeferredFrame = -1;
+        internal bool SelectedFace;
+        internal bool ApplyingFace;
         internal bool Running;
         internal bool Applying;
         internal bool Cancelled;
@@ -834,7 +839,8 @@ internal static partial class RacesContext
         category is MorphotypeElementDefinition.ElementCategory.FaceShape or
             MorphotypeElementDefinition.ElementCategory.HairShape or MorphotypeElementDefinition.ElementCategory.BeardShape;
 
-    internal static void NoteAppearanceEdit(RulesetCharacter character, CharacterViewport viewport)
+    internal static void NoteAppearanceEdit(RulesetCharacter character, CharacterViewport viewport,
+        MorphotypeElementDefinition.ElementCategory category)
     {
         if (character == null || !UsesCompleteCharacterModels || !viewport ||
             viewport.GraphicsCharacter is not GraphicsCharacterHero preview || !preview ||
@@ -846,6 +852,7 @@ internal static partial class RacesContext
             AppearanceEdits.Add(character, edit = new AppearanceEdit(viewport, preview));
         }
         edit.SelectionFrame = Time.frameCount;
+        edit.SelectedFace = category == MorphotypeElementDefinition.ElementCategory.FaceShape;
     }
 
     internal static bool QueueAppearanceEdit(GraphicsCharacterFactoryManager factory, GraphicsCharacterHero preview)
@@ -855,6 +862,7 @@ internal static partial class RacesContext
             edit.Preview != preview || edit.SelectionFrame != Time.frameCount) return false;
 
         edit.Revision++;
+        if (edit.SelectedFace) edit.FaceRevision = edit.Revision;
         if (edit.Running) return true;
         edit.Running = true;
         factory.StartCoroutine(ApplyAppearanceEdits(factory, character, edit));
@@ -882,6 +890,7 @@ internal static partial class RacesContext
                 var revision = edit.Revision;
                 edit.Applying = true;
                 edit.ApplyingRevision = revision;
+                edit.ApplyingFace = edit.FaceRevision > edit.PublishedRevision;
                 edit.PreserveAnimation();
                 factory.RefreshGraphicsCharacter(preview, false);
                 while (Current() && edit.Revision == revision && (NativePending() || HasPendingAppearanceFit(preview)))
@@ -916,6 +925,7 @@ internal static partial class RacesContext
     internal static bool ShouldDelayAppearancePortrait(RulesetCharacter character) =>
         character != null && AppearanceEdits.TryGetValue(character, out var edit) &&
         (edit.SelectionFrame == Time.frameCount || edit.Running && edit.Preview &&
+            (!edit.ApplyingFace || edit.PublishedRevision != edit.Revision) &&
             edit.Preview.GetComponent<CharacterModelPresentation>() is not { WaitingForGroomGeometry: true });
 
     private static AppearanceEdit ApplyingAppearanceEdit(GraphicsCharacter graphics) =>
@@ -923,6 +933,10 @@ internal static partial class RacesContext
         AppearanceEdits.TryGetValue(actor, out var edit) && edit.Preview == hero && edit.Applying
             ? edit
             : null;
+
+    private static bool IsFaceEditPortrait(GraphicsCharacter graphics) =>
+        graphics.CharacterType == GraphicsCharacterDefinitions.CharacterType.Photo &&
+        graphics.RulesetCharacter is { } actor && AppearanceEdits.TryGetValue(actor, out var edit) && edit.ApplyingFace;
 
     private static bool IsSupersededAppearancePreview(GraphicsCharacter graphics) =>
         ApplyingAppearanceEdit(graphics) is { } edit && edit.Revision != edit.ApplyingRevision;
@@ -3013,9 +3027,10 @@ internal static partial class RacesContext
                 mesh = entry.Mesh;
                 // Physics changes only these mutable streams. Expressions and the
                 // appended identity bind pose remain owned by this runtime clone.
-                mesh.vertices = source.vertices;
-                mesh.normals = source.normals;
-                mesh.tangents = source.tangents;
+                BodyShapeRestCache.TryGetValue(source, out var rest);
+                mesh.vertices = rest?.Vertices ?? source.vertices;
+                mesh.normals = rest?.Normals ?? source.normals;
+                mesh.tangents = rest?.Tangents ?? source.tangents;
                 var bones = source.GetBonesPerVertex();
                 if (bones.Length != 0) mesh.SetBoneWeights(bones, source.GetAllBoneWeights());
                 mesh.bounds = source.bounds;
@@ -5628,7 +5643,7 @@ internal static partial class RacesContext
                 // consumed inside its removed patch. PN samples are derived geometry.
                 var native = ReadBodyShapeRest(headBasis);
                 var original = ReadBodyShapeRest(head.Source.Original);
-                var protectedBoundary = new BodyShapeCut(original.Vertices, original.Triangles).Points.ToHashSet();
+                var protectedBoundary = original.Cut.Points.ToHashSet();
                 var removed = declaration.removedTriangles.ToHashSet();
                 var retained = native.Triangles.Where((_, index) => !removed.Contains(index / 3)).ToArray();
                 protectedBoundary.UnionWith(new BodyShapeCut(native.Vertices, retained).Points);
@@ -5703,6 +5718,8 @@ internal static partial class RacesContext
                 (Vector3 Original, Vector3 Position, float MaximumDistance)>>();
             var blendShapePositions = new Dictionary<CharacterModelSkin, Dictionary<int, Vector3>>();
             var repairedShading = new Dictionary<CharacterModelSkin, (Vector3[] Normals, Vector3[] Tangents)>();
+            var mapped = new (int Bone, float Weight)[4];
+            (Vector3[] Positions, Vector3[] Normals, Vector3[] Tangents) frameBuffers = default;
             foreach (var head in jointSkins[BodyPart.Head])
             {
                 if (NativeBodyShapeFrame(head.Authored) < 0) continue;
@@ -5746,7 +5763,7 @@ internal static partial class RacesContext
                 var headDistanceScale = Mathf.Sqrt(((Vector3)toHead.GetColumn(0)).sqrMagnitude +
                     ((Vector3)toHead.GetColumn(1)).sqrMagnitude + ((Vector3)toHead.GetColumn(2)).sqrMagnitude);
                 var paired = false;
-                foreach (var correspondence in BodyShapeCut.Match(hRest, bRest, hToBody, weld))
+                foreach (var correspondence in hRest.MatchCut(bRest, hToBody, weld))
                 {
                     var vertex = correspondence.Key;
                     var matches = correspondence.Value.Vertices;
@@ -5917,10 +5934,9 @@ internal static partial class RacesContext
             Vector3 MuscleNormal(CharacterModelSkin skin, BodyShapeRest rest, int vertex) =>
                 repairedShading.TryGetValue(skin, out var repair) ? repair.Normals[vertex] : rest.MuscularNormals[vertex];
 
-            static bool Remap(BoneWeight source, int[] indices, int targetCount, out BoneWeight result)
+            bool Remap(BoneWeight source, int[] indices, int targetCount, out BoneWeight result)
             {
                 result = default;
-                var mapped = new (int Bone, float Weight)[4];
                 var count = 0;
                 var merged = false;
                 for (var influence = 0; influence < 4; influence++)
@@ -5934,13 +5950,17 @@ internal static partial class RacesContext
                     // Several source slots can resolve to the same target bind frame.
                     var slot = 0;
                     while (slot < count && mapped[slot].Bone != bone) slot++;
-                    if (slot == count) count++;
-                    else merged = true;
-                    mapped[slot] = (bone, mapped[slot].Weight + weight);
+                    if (slot == count) mapped[count++] = (bone, weight);
+                    else
+                    {
+                        merged = true;
+                        mapped[slot].Weight += weight;
+                    }
                 }
                 if (count == 0) return false;
                 if (merged)
                     Array.Sort(mapped, 0, count, Comparer<(int Bone, float Weight)>.Create((a, b) => b.Weight.CompareTo(a.Weight)));
+                Array.Clear(mapped, count, mapped.Length - count);
                 result = new BoneWeight { boneIndex0 = mapped[0].Bone, boneIndex1 = mapped[1].Bone,
                     boneIndex2 = mapped[2].Bone, boneIndex3 = mapped[3].Bone, weight0 = mapped[0].Weight,
                     weight1 = mapped[1].Weight, weight2 = mapped[2].Weight, weight3 = mapped[3].Weight };
@@ -5973,13 +5993,17 @@ internal static partial class RacesContext
             }
 
 
-            static void CopyFrames(Mesh source, Mesh target, Dictionary<int,
+            void CopyFrames(Mesh source, Mesh target, Dictionary<int,
                 (BoneWeight Weights, Vector3 Normal, Vector4 Tangent, Vector3? DeltaNormal, Vector3? DeltaTangent)> overrides,
                 IReadOnlyDictionary<int, Vector3> musclePositions = null,
                 (Vector3[] Normals, Vector3[] Tangents) shading = default)
             {
                 target.ClearBlendShapes();
-                var positions = new Vector3[source.vertexCount]; var normals = new Vector3[source.vertexCount]; var tangents = new Vector3[source.vertexCount];
+                if (source.blendShapeCount == 0) return;
+                var count = source.vertexCount;
+                if (frameBuffers.Positions?.Length != count)
+                    frameBuffers = (new Vector3[count], new Vector3[count], new Vector3[count]);
+                var (positions, normals, tangents) = frameBuffers;
                 var nativeFrame = NativeBodyShapeFrame(source);
                 for (var shape = 0; shape < source.blendShapeCount; shape++)
                 for (var frame = 0; frame < source.GetBlendShapeFrameCount(shape); frame++)
@@ -6044,11 +6068,17 @@ internal static partial class RacesContext
 
         private sealed class AppearanceFit(
             Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> bindings,
-            List<(CharacterModelSkin Skin, string Key)> grooms)
+            List<(CharacterModelSkin Skin, string Key)> grooms = null)
         {
             internal readonly Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> Bindings = bindings;
-            internal readonly List<(CharacterModelSkin Skin, string Key)> Grooms = grooms;
-            internal readonly int PreparedFrame = Time.frameCount;
+            internal List<(CharacterModelSkin Skin, string Key)> Grooms { get; private set; } = grooms;
+            internal int PreparedFrame { get; private set; } = Time.frameCount;
+
+            internal void CompleteGroomPreparation(List<(CharacterModelSkin Skin, string Key)> prepared)
+            {
+                Grooms = prepared;
+                PreparedFrame = Time.frameCount;
+            }
         }
 
         private sealed class GroomContactOperation(Mesh source, Mesh originalCloth, Task<GroomContactGeometry> result,
@@ -6067,7 +6097,7 @@ internal static partial class RacesContext
                                          _groomContactWork.All(pair => _derivedData.ContainsKey(pair.Key) ||
                                              pair.Value.Result.IsCompleted && !pair.Value.CanPrepare);
         private bool AppearanceFitReady => _appearanceFit is { } fit && fit.PreparedFrame != Time.frameCount &&
-                                           (!HasPendingGroomFit || GroomContactReady);
+                                           (fit.Grooms == null || !HasPendingGroomFit || GroomContactReady);
 
         private void LateUpdate()
         {
@@ -6093,6 +6123,11 @@ internal static partial class RacesContext
 
         private void PrepareCompletedGroomContact()
         {
+            // Several light detail levels can fit in one frame. Keep publication
+            // on a separate frame and stop preparing once this slice is spent.
+            var batch = ApplyingAppearanceEdit(_graphics)?.ApplyingFace == true || IsFaceEditPortrait(_graphics);
+            var started = batch ? Stopwatch.GetTimestamp() : 0;
+            var budget = Stopwatch.Frequency / 500;
             foreach (var pair in _groomContactWork)
             {
                 var work = pair.Value;
@@ -6107,7 +6142,7 @@ internal static partial class RacesContext
                             work.Result.GetAwaiter().GetResult()), null);
                 }
                 catch (Exception exception) { work.PreparationFailure = ExceptionDispatchInfo.Capture(exception); }
-                return;
+                if (!batch || Stopwatch.GetTimestamp() - started >= budget) return;
             }
         }
 
@@ -6298,7 +6333,7 @@ internal static partial class RacesContext
                 var palette = beard && clothRoots == null
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
-                const int revision = 33;
+                const int revision = 36;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"{GroomContactKeyPrefix}{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
@@ -6699,8 +6734,15 @@ internal static partial class RacesContext
                 Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> bindings;
                 if (sameSources && _appearanceFit is { } ready)
                 {
-                    _appearanceFit = null;
                     bindings = ready.Bindings;
+                    if (ready.Grooms == null)
+                    {
+                        var deferred = new List<(CharacterModelSkin Skin, string Key)>();
+                        PrepareFaceAndGroomFit(graphics, jointLods ?? SkinJointLods(graphics), bindings, deferred);
+                        ready.CompleteGroomPreparation(deferred);
+                        return;
+                    }
+                    _appearanceFit = null;
                     foreach (var (groom, key) in ready.Grooms)
                     {
                         var fitted = _groomContactWork.TryGetValue(key, out var work)
@@ -6739,6 +6781,14 @@ internal static partial class RacesContext
                             bindings.Add(skin.Renderer, binding);
                     PrepareJoints(graphics, bindings, jointLods);
                     var edit = ApplyingAppearanceEdit(graphics);
+                    if (edit?.ApplyingFace == true || jointRenderers != null && IsFaceEditPortrait(graphics))
+                    {
+                        // Keep joint creation and groom preparation in separate updates.
+                        edit?.HoldFrame();
+                        _jointLods = jointLods;
+                        _appearanceFit = new AppearanceFit(bindings);
+                        return;
+                    }
                     var deferred = edit != null || jointRenderers != null &&
                         graphics.CharacterType == GraphicsCharacterDefinitions.CharacterType.Photo
                         ? new List<(CharacterModelSkin Skin, string Key)>()
@@ -6746,8 +6796,6 @@ internal static partial class RacesContext
                     PrepareFaceAndGroomFit(graphics, jointLods ?? SkinJointLods(graphics), bindings, deferred);
                     if (edit != null || deferred is { Count: > 0 })
                     {
-                        // Retain the prepared joints for publication on a separate frame.
-                        // A running groom fit joins the same publication.
                         edit?.HoldFrame();
                         _jointLods = jointLods;
                         _appearanceFit = new AppearanceFit(bindings, deferred);
@@ -6772,7 +6820,10 @@ internal static partial class RacesContext
                 // The preview is still staging. Give body and garment fitting
                 // their own update instead of running both source graphs here.
                 if (ApplyingAppearanceEdit(graphics) is { } publishing)
+                {
                     publishing.BodyDeferredFrame = Time.frameCount;
+                    publishing.PublishedRevision = publishing.ApplyingRevision;
+                }
                 RefreshBodyShape(graphics);
                 RefreshFaceAge();
                 RefreshGroomWardrobe();
@@ -7852,10 +7903,34 @@ internal static partial class RacesContext
         internal int[] Triangles;
         private bool[] _boundary;
         private BodyShapeCut _cut;
+        private ConditionalWeakTable<BodyShapeRest, JointMatch> _jointMatches;
         private bool _shadingChecked;
         private (Vector3[] Normals, Vector3[] Tangents) _repairedShading;
         internal bool[] Boundary => _boundary ??= BodyShapeBoundary(Vertices.Length, Triangles);
         internal BodyShapeCut Cut => _cut ??= new BodyShapeCut(Vertices, Triangles);
+
+        private sealed class JointMatch
+        {
+            internal Matrix4x4 Frame;
+            internal float Tolerance;
+            internal IReadOnlyDictionary<int, (List<int> Vertices, float MaximumDistance)> Correspondence;
+        }
+
+        internal IReadOnlyDictionary<int, (List<int> Vertices, float MaximumDistance)> MatchCut(
+            BodyShapeRest donor, Matrix4x4 frame, float tolerance)
+        {
+            // The preview and portrait can share the measured cut of the same rest meshes.
+            _jointMatches ??= new ConditionalWeakTable<BodyShapeRest, JointMatch>();
+            var match = _jointMatches.GetValue(donor, static _ => new JointMatch());
+            if (match.Correspondence == null || !match.Frame.Equals(frame) || match.Tolerance != tolerance)
+            {
+                match.Correspondence = BodyShapeCut.Match(this, donor, frame, tolerance);
+                match.Frame = frame;
+                match.Tolerance = tolerance;
+            }
+            return match.Correspondence;
+        }
+
         internal (Vector3[] Normals, Vector3[] Tangents) RepairedShading
         {
             get
@@ -8020,12 +8095,13 @@ internal static partial class RacesContext
                 if (!headBoundary[vertex]) continue;
                 var point = headToBody.MultiplyPoint3x4(head.Vertices[vertex]);
                 var cell = Cell(point);
-                var matches = new List<int>();
+                List<int> matches = null;
                 for (var x = -1; x <= 1; x++) for (var y = -1; y <= 1; y++) for (var z = -1; z <= 1; z++)
                     if (cells.TryGetValue((cell.Item1 + x, cell.Item2 + y, cell.Item3 + z), out var candidates))
                         foreach (var candidate in candidates)
-                            if ((body.Vertices[candidate] - point).sqrMagnitude <= tolerance * tolerance) matches.Add(candidate);
-                if (matches.Count != 0) result.Add(vertex, (matches, tolerance));
+                            if ((body.Vertices[candidate] - point).sqrMagnitude <= tolerance * tolerance)
+                                (matches ??= []).Add(candidate);
+                if (matches != null) result.Add(vertex, (matches, tolerance));
             }
             var h = head.Cut; var b = body.Cut;
             var anchors = new HashSet<(int, int)>();

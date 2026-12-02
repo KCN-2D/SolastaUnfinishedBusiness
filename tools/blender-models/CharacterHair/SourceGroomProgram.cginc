@@ -4,7 +4,8 @@
         #include "NativeFamilyFx.cginc"
 
         sampler2D _MainTex, _BumpMap, _Mask, _Aniso, _GroomColor, _GroomNormal;
-        float4 _MainTex_ST, _MainTex_TexelSize, _BumpMap_ST, _Mask_ST, _texcoord_ST;
+        float4 _MainTex_ST, _BumpMap_ST, _Mask_ST, _texcoord_ST;
+        float4 _MainTex_TexelSize;
         float4 _Color, _Spec_Color, _EmissionColor, _DisolveGlowColor;
         float _Cutoff, _Smoothness, _HP_Normal_Intensity, _Normal_Intensity;
         float _DisolveValue, _DisolveNoiseScale, _CharacterHeight, _CharacterPosY;
@@ -411,10 +412,12 @@
             float3 renderT=normalize(WorldNormalVector(i,float3(1,0,0)));
             float3 renderB=normalize(WorldNormalVector(i,float3(0,1,0)));
             float groomDet=dUVdx.x*dUVdy.y-dUVdx.y*dUVdy.x;
-            bool fineCoordinates=role>=0.5 || (_CoreFineStrength>0 && abs(groomDet)>1e-20);
-            bool nativeCore=role<0.5 && _NativePigmentMean<=0 && fineCoordinates;
-            float fineWeight=role>=0.5 ? 1 : _CoreFineStrength;
-            if(nativeCore) fineWeight=max(fineWeight,_CoreResponse);
+            bool sourceCore=role<0.5;
+            bool authoredFlow=_FlowInVertexFrame>0.5;
+            // Older opaque meshes carry native atlas coordinates here. Those
+            // islands already contain their own strand color and direction.
+            bool fineCoordinates=!sourceCore || (authoredFlow && _CoreFineStrength>0 && abs(groomDet)>1e-20);
+            float fineWeight=sourceCore ? _CoreFineStrength : 1;
             float strandVariation=0;
             float strandOcclusion=1;
             float4 groom = float4(1,1,1,1);
@@ -425,15 +428,14 @@
                 // The opaque support represents strand bundles. Its normal
                 // bands stay resolvable at portrait size; separate transparent
                 // fibers retain the atlas's individual-strand coordinates.
-                float normalFrequency=nativeCore ? .68 : (role<0.5 ? .45 : 1);
+                float normalFrequency=sourceCore ? .45 : 1;
                 float2 normalScale=normalFrequency;
                 float2 normalCoordinates=atlasCard?groomCoordinates:frac(i.sourceAndGroom.zw*normalScale);
                 float2 normalUV=origin+float2(0.04,0.025)*0.25+normalCoordinates*groomSampleScale;
                 float2 normalDx=dUVdx*normalScale,normalDy=dUVdy*normalScale;
                 fine = SourceGroomUnpack(tex2Dgrad(_GroomNormal, normalUV, normalDx*groomSampleScale, normalDy*groomSampleScale));
                 fine = lerp(float3(0,0,1),SourceGroomFineInRender(fine,dPdx,dPdy,normalDx,normalDy,renderN,renderT,renderB),fineWeight);
-                float reliefStrength=(airy || atlasCard) ? _FineReliefStrength : (role<0.5 ? _CoreReliefStrength : 1);
-                if(nativeCore) reliefStrength=max(reliefStrength,.94*_CoreResponse);
+                float reliefStrength=(airy || atlasCard) ? _FineReliefStrength : (sourceCore ? _CoreReliefStrength : 1);
                 if(reliefStrength<1 && !airy)fine=SourceGroomNativeIntensity(fine,reliefStrength);
                 if(airy)
                 {
@@ -482,7 +484,7 @@
                 // sculpted volumes. Scaling the complete native normal down
                 // erased those grooves as well, especially on sparse grooms.
                 float3 broad=SourceGroomUnpack(tex2Dgrad(_BumpMap,normalUV,nativeDx*4,nativeDy*4));
-                float grooveStrength=_CoreResponse*_NativeGrooveStrength*(nativeCore ? .48 : 1);
+                float grooveStrength=_CoreResponse*_NativeGrooveStrength*(sourceCore ? lerp(1,.48,_CoreResponse) : 1);
                 float3 grooves=SourceGroomSafeNormal(float3((macro.xy-broad.xy)*grooveStrength,1));
                 shadingMacro=SourceGroomWhiteout(SourceGroomNativeIntensity(broad,
                     lerp(_MacroNormalStrength,_MacroNormalStrength*0.5,_CoreResponse)),grooves);
@@ -517,30 +519,44 @@
                 // Reduce that baked relief at the sampler's actual mip level;
                 // its lower-frequency pigment and the native dye still own hue.
                 float filterScale=exp2(_BakedColorMipBias+1.5*_CoreResponse);
-                float bakedDetail=_BakedColorDetail;
-                if(nativeCore)
+                bool separateNativePigment=sourceCore && !authoredFlow && _CoreResponse>0;
+                if(separateNativePigment)
                 {
-                    // Keep broad pigment through close-ups. The continuous groom
-                    // coordinates provide the smaller-scale contrast along the fibers.
-                    float footprint=max(length(sourceDx*_MainTex_TexelSize.zw),length(sourceDy*_MainTex_TexelSize.zw));
-                    filterScale=max(filterScale,lerp(1,9,_CoreResponse)/max(.01,footprint));
-                    bakedDetail*=1-.80*_CoreResponse;
+                    float2 dimensions=_MainTex_TexelSize.zw;
+                    float footprint=max(length(sourceDx*dimensions),length(sourceDy*dimensions));
+                    filterScale=max(filterScale,3/max(footprint,1e-4));
                 }
                 float3 filtered=tex2Dgrad(_MainTex,sourceSampleUV,
                     sourceDx*filterScale,sourceDy*filterScale).rgb;
-                float luminance=dot(pigment,float3(0.2126,0.7152,0.0722));
-                float filteredLuminance=dot(filtered,float3(0.2126,0.7152,0.0722));
+                float3 luminanceWeights=float3(0.2126,0.7152,0.0722);
+                float luminance=dot(pigment,luminanceWeights);
+                float filteredLuminance=dot(filtered,luminanceWeights);
                 float localLuminance=filteredLuminance;
                 // De-light the broad painted volumes while retaining the
                 // native strand contrast above that local spatial frequency.
                 // The two samples use the actual projected mip footprint.
                 if(_NativePigmentMean>0)filteredLuminance=_NativePigmentMean;
-                float legacyLuminance=lerp(filteredLuminance,luminance,bakedDetail);
+                float pigmentDetail=_BakedColorDetail*(sourceCore ? lerp(1,.47,_CoreResponse) : 1);
+                float legacyLuminance=lerp(filteredLuminance,luminance,pigmentDetail);
                 float nativeStrandRatio=clamp(luminance/max(localLuminance,1e-4),0.25,4);
                 strandOcclusion=1-0.22*_CoreResponse*saturate(1-nativeStrandRatio);
-                float strandLuminance=filteredLuminance*lerp(1,nativeStrandRatio,_BakedColorDetail);
+                float strandLuminance=filteredLuminance*lerp(1,nativeStrandRatio,pigmentDetail);
                 float modernWeight=_NativePigmentMean>0 ? _CoreResponse : 0;
-                float gain=lerp(legacyLuminance,strandLuminance,modernWeight)/max(luminance,1e-4);
+                float reflectedPigment=lerp(legacyLuminance,strandLuminance,modernWeight);
+                if(separateNativePigment)
+                {
+                    // Dense native atlases carry painted shadows across several
+                    // strands. Keep pigment at the broad scale and the narrow
+                    // residual while attenuating the intermediate bands.
+                    float4 broad=tex2Dgrad(_MainTex,sourceSampleUV,
+                        sourceDx*(5*filterScale),sourceDy*(5*filterScale));
+                    float broadPigment=lerp(dot(broad.rgb,luminanceWeights),filteredLuminance,modernWeight);
+                    float finePigment=clamp((luminance-localLuminance)/max(localLuminance,0.04),-0.4,0.4);
+                    // Fade where the broad sample leaves a cutout island.
+                    float coverage=smoothstep(_Cutoff,_Cutoff+0.2,broad.a);
+                    reflectedPigment=lerp(reflectedPigment,broadPigment*(1+0.9*finePigment),_CoreResponse*coverage);
+                }
+                float gain=reflectedPigment/max(luminance,1e-4);
 
                 // Filter brightness only: adjacent coloured atlas regions must
                 // not change this strand's native pigment chromaticity.
@@ -551,29 +567,16 @@
                     float variation=SourceGroomStrandSample(groomCoordinates,tile,dUVdx,dUVdy).x;
                     strandVariation=variation;
                     strandOcclusion*=1-0.19*_CoreResponse*fineWeight*saturate(-strandVariation);
-                    float3 groomPigment=groom.rgb;
-                    // Core alpha is intentionally intact: transparent groom gaps
-                    // must not stamp full-strength dark pigment onto that core.
-                    if(role<0.5 && _CoreGroomPigmentStrength<1)
-                    {
-                        if(nativeCore)
-                        {
-                            // Let strand grooves carry most of the narrow contrast
-                            // on the opaque locks while the base atlas carries hue.
-                            float strandPigment=dot(groomPigment,float3(0.2126,0.7152,0.0722));
-                            float relativePigment=lerp(.59,1.35,smoothstep(.65,1,strandPigment));
-                            groomPigment=lerp(1,relativePigment,max(_CoreGroomPigmentStrength,.90*_CoreResponse));
-                        }
-                        else groomPigment=lerp(1,groomPigment,_CoreGroomPigmentStrength);
-                    }
-                    float fiberColorStrength=nativeCore ? max(_FiberColorStrength,.68*_CoreResponse) : _FiberColorStrength;
-                    pigment*=groomPigment*(1+fiberColorStrength*fineWeight*variation);
+                    float3 groomPigment=sourceCore
+                        ? lerp(1,groom.rgb,_CoreGroomPigmentStrength*fineWeight)
+                        : groom.rgb;
+                    pigment*=groomPigment*(1+_FiberColorStrength*fineWeight*variation);
                 }
             }
             // The legacy fake reflection is already represented by the modern
             // fiber BRDF. Adding it to pigment would wash out dark dyes and
             // turn pale hair into opaque sculpted highlights.
-            o.Albedo = pigment+(mask<=0.5 ? nativeLookupPigment*(1-_CoreResponse)*(nativeCore ? .45 : 1) : 0);
+            o.Albedo = pigment+(mask<=0.5 ? nativeLookupPigment*(1-_CoreResponse) : 0);
             o.Normal = mask<=0.5 ? SourceGroomBackFaceNormal(normal,renderN,view,i.sourceFacing) : normal;
 
 
@@ -581,25 +584,26 @@
             // The same source-flow field changes the microscopic luster in both
             // forward passes. It is filtered before minification and never
             // changes native pigment alpha, geometry, native dye or metal masks.
-            float lusterScale=role<0.5 ? _CoreSmoothnessScale : 1;
+            float lusterScale=sourceCore ? _CoreSmoothnessScale : 1;
             float strandLuster=saturate(_FiberSmoothness*lusterScale+0.12*strandVariation
-                +0.035*(groom.a-0.5));
+                +(sourceCore ? 0 : 0.035*(groom.a-0.5)));
             o.Smoothness = mask <= 0.5 ? lerp(_FiberSmoothness,strandLuster,_CoreResponse) : _Smoothness;
-            if(nativeCore && mask<=0.5)o.Smoothness*=lerp(1,.52,_CoreResponse);
             o.Occlusion = strandOcclusion;
             o.Alpha = 1;
-            float det=dUVdx.x*dUVdy.y-dUVdx.y*dUVdy.x;
-            float3 alongV=(-dPdx*dUVdy.x+dPdy*dUVdx.x)*(det<0?-1:1);
+            float2 flowDx=sourceCore && !authoredFlow ? sourceDx : dUVdx;
+            float2 flowDy=sourceCore && !authoredFlow ? sourceDy : dUVdy;
+            float det=flowDx.x*flowDy.y-flowDx.y*flowDy.x;
+            float3 alongV=(-dPdx*flowDy.x+dPdy*flowDx.x)*(det<0?-1:1);
             alongV-=renderN*dot(renderN,alongV);
-            o.FiberDirection=fineCoordinates&&abs(det)>1e-20&&dot(alongV,alongV)>1e-20
+            o.FiberDirection=abs(det)>1e-20&&dot(alongV,alongV)>1e-20
                 ? SourceGroomSafeNormal(alongV) : renderB;
             float axisCoherence=1;
-            if(_FlowInVertexFrame>0.5)
+            if(authoredFlow)
                 o.FiberDirection=SourceGroomInterpolatedAxis(i.worldFiberFirst,i.worldFiberSecond,
                     renderN,renderT,renderB,o.FiberDirection,axisCoherence);
             // The measured groom coordinates supply the fiber direction on both
             // the opaque support and the individual sheets.
-            o.FiberAnisotropy=axisCoherence*_FiberAnisotropy*(role<0.5 ? (fineCoordinates ? _CoreAnisotropyScale : 0) : 1);
+            o.FiberAnisotropy=axisCoherence*_FiberAnisotropy*(sourceCore ? _CoreAnisotropyScale : 1);
             o.FiberVariation=strandVariation*_CoreResponse;
 
             #ifdef SOURCE_GROOM_ROLE_PROOF

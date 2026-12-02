@@ -47,7 +47,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         {
             if (RacesContext.IsFaceOrGroomShape(__0))
                 RacesContext.NoteAppearanceEdit(__instance.currentHero,
-                    __instance.CommonData.CharacterViewportCustomization);
+                    __instance.CommonData.CharacterViewportCustomization, __0);
         }
     }
 

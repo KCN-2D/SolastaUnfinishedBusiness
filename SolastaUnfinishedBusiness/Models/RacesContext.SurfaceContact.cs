@@ -142,8 +142,14 @@ internal static partial class RacesContext
             out (Vector3Int Vertices, Vector3 Barycentric) anchor) =>
             ProjectSurface(point, direction, 0f, true, out depth, out _, out anchor);
 
+        internal bool ProjectBehind(Vector3 point, Vector3 direction, float firstDepth, float reach,
+            bool entering, out float depth) =>
+            ProjectSurface(point, direction, reach, false, out depth, out _, out _,
+                minimumDepth: firstDepth + .00015f, inwardFacing: !entering);
+
         private bool ProjectSurface(Vector3 point, Vector3 direction, float outermostReach, bool includeAnchor, out float depth,
-            out Vector3 normal, out (Vector3Int Vertices, Vector3 Barycentric) anchor)
+            out Vector3 normal, out (Vector3Int Vertices, Vector3 Barycentric) anchor,
+            float minimumDepth = float.NegativeInfinity, bool inwardFacing = false)
         {
             var outermost = outermostReach > 0f;
             depth = outermost ? Mathf.Min(outermostReach, _reach) : _reach;
@@ -165,9 +171,10 @@ internal static partial class RacesContext
                     triangle.Minimum.z > upper.z || triangle.Maximum.z < lower.z) continue;
                 var ray = useDirection ? direction : triangle.Normal;
                 var alignment = Vector3.Dot(triangle.Normal, ray);
-                if (alignment < (outermost ? .35f : .55f)) continue;
+                if ((inwardFacing ? -alignment : alignment) < (outermost ? .35f : .55f)) continue;
                 var offset = point - triangle.Origin;
                 var distance = Vector3.Dot(offset, triangle.Normal) / alignment;
+                if (distance < minimumDepth) continue;
                 if (outermost ? distance < -outermostReach || distance >= depth : Mathf.Abs(distance) >= Mathf.Abs(depth))
                     continue;
                 var plane = offset - ray * distance;
@@ -1259,8 +1266,10 @@ internal static partial class RacesContext
         (int Channel, float Weight, bool Bake)[] weights, bool hasCutout)
     {
         if (!source.isReadable && !CanCopyBlendShapeFrames(source)) return null;
-        var (vertices, normals, tangents, triangles) = ReadNativeRestMesh(source,
-            mesh => (mesh.vertices, mesh.normals, mesh.tangents, mesh.triangles));
+        var (vertices, normals, tangents, triangles) = BodyShapeRestCache.TryGetValue(source, out var rest)
+            ? ((Vector3[])rest.Vertices.Clone(), (Vector3[])rest.Normals.Clone(),
+                (Vector4[])rest.Tangents.Clone(), rest.Triangles)
+            : ReadNativeRestMesh(source, mesh => (mesh.vertices, mesh.normals, mesh.tangents, mesh.triangles));
         if (triangles.Length == 0 || vertices.Length != normals.Length) return null;
         var contact = (Vector3[])vertices.Clone();
         var bakeFit = weights.Any(shape => shape.Bake);
@@ -1540,10 +1549,7 @@ internal static partial class RacesContext
         cancellation.ThrowIfCancellationRequested();
         LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
             cancellation: cancellation, original: beforeInheritedFit);
-        var repairedCards = beard
-            ? AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, _ => forward,
-                (point, direction) => UpperLipCardClearance(point, surface, anatomy, landmarks, direction), cancellation)
-            : LiftHairCards();
+        var repairedCards = beard ? FitUpperLipCards() : LiftHairCards();
         if (shapeHairEnds)
             repairedCards |= TaperLooseHairEnds(points, primary.Values, edges.Keys, offsets, directions, scalpSupport,
                 gaps, inverse, cancellation);
@@ -1609,9 +1615,27 @@ internal static partial class RacesContext
             chinInset[to] = Mathf.Max(chinInset[to], inset);
         }
 
+        bool FitUpperLipCards()
+        {
+            var lifted = AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, _ => forward,
+                (point, direction) => UpperLipCardClearance(point, surface, anatomy, landmarks, direction), cancellation);
+            var seated = AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, _ => -forward,
+                (point, _) => UpperLipInset(point), cancellation,
+                limit: (_, point, _) => UpperLipInset(point), towardInterior: true);
+            return lifted || seated;
+
+            float UpperLipInset(Vector3 point)
+            {
+                var lip = UpperLipContact(anatomy.MultiplyPoint3x4(point), landmarks);
+                if (lip <= .25f || !surface.ProjectOutermost(point, forward, .016f, out var depth)) return 0f;
+                return Mathf.Clamp(depth - .0032f, 0f, .006f) * ContactFade(.25f, .85f, lip);
+            }
+        }
+
         bool LiftHairCards()
         {
             var faceScale = 1f / ((Vector3)anatomy.GetRow(2)).magnitude;
+            Dictionary<Vector3, float> earInsets = null;
             var sideLift = AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, SideOutward,
                 (point, direction) => ExcludeEar(point,
                     SideburnCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), direction)),
@@ -1621,26 +1645,32 @@ internal static partial class RacesContext
                     ScalpCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), direction)),
                 cancellation, ScalpLiftLimit);
             var earInset = AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin,
-                point => -EarOutward(point), (point, _) => EarInset(point), cancellation,
-                towardInterior: true, spreadEdges: edges.Keys);
+                point => -SideOutward(point), (point, _) => EarInset(point), cancellation,
+                limit: EarInsetLimit, towardInterior: true, spreadEdges: edges.Keys);
             return sideLift || scalpLift || earInset;
 
             float ExcludeEar(Vector3 point, float lift) => lift > 0f && EarInset(point) > 0f ? 0f : lift;
 
             Vector3 SideOutward(Vector3 point) => anatomy.MultiplyPoint3x4(point).x < 0f ? -across : across;
 
-            Vector3 EarOutward(Vector3 point) => (SideOutward(point) + forward * .65f).normalized;
-
             float EarInset(Vector3 point)
             {
                 var local = anatomy.MultiplyPoint3x4(point);
                 if (Mathf.Abs(local.x) < 2.05f || local.y is < -1.45f or > 1.75f ||
                     local.z is < -4.55f or > -1.55f) return 0f;
-                var outward = EarOutward(point);
-                if (!surface.ProjectOutermost(point, outward, .019f, out var gap, out var normal) || gap < -.0042f)
-                    return 0f;
-                var frontFacing = ContactFade(.18f, .31f, Vector3.Dot(normal, forward));
-                if (frontFacing == 0f) return 0f;
+                earInsets ??= new Dictionary<Vector3, float>();
+                if (earInsets.TryGetValue(point, out var inset)) return inset;
+                inset = MeasureEarInset(point);
+                earInsets.Add(point, inset);
+                return inset;
+            }
+
+            float MeasureEarInset(Vector3 point)
+            {
+                // The rim and bowl of the ear can face sideways even when its
+                // root faces forward. Find the cavity along the skull's width.
+                var outward = SideOutward(point);
+                if (!surface.ProjectOutermost(point, outward, .019f, out var gap) || gap < -.008f) return 0f;
 
                 var contact = point - outward * gap;
                 var anchor = anatomy.MultiplyPoint3x4(contact);
@@ -1648,12 +1678,30 @@ internal static partial class RacesContext
                 // The side of the skull is also lateral in this region.
                 var temple = contact + forward * ((-2.05f - anchor.z) * faceScale);
                 if (!surface.ProjectOutermost(temple, SideOutward(contact), .024f, out var protrusion)) return 0f;
-                var prominence = ContactFade(.0011f, .0033f, protrusion) * frontFacing;
-                var overlap = Mathf.Lerp(.0012f, .0042f, prominence);
+                var prominence = ContactFade(.0011f, .0033f, protrusion);
                 var ear = ContactFade(2.05f, 2.64f, Mathf.Abs(anchor.x)) *
                           ContactFade(-1.45f, -.85f, anchor.y) * ContactFade(1.75f, 1.12f, anchor.y) *
                           ContactFade(-4.55f, -3.95f, anchor.z) * ContactFade(-1.55f, -2.18f, anchor.z);
-                return Mathf.Clamp(gap + overlap, 0f, .014f) * ear * prominence * ContactFade(.019f, .014f, gap);
+                if (ear * prominence == 0f) return 0f;
+
+                // Tuck into the gap behind the ear. A ray into the solid scalp
+                // has no nearby exit and cannot provide room for the card.
+                if (!surface.ProjectBehind(point, outward, gap, .019f, entering: false, out var earBack)) return 0f;
+                var seat = earBack + .00045f;
+                if (surface.ProjectBehind(point, outward, earBack, .024f, entering: true, out var scalp) &&
+                    seat > scalp - .0007f) return 0f;
+                return Mathf.Clamp(seat, 0f, .014f) * ear * prominence * ContactFade(.019f, .014f, gap);
+            }
+
+            float EarInsetLimit(int _, Vector3 point, Vector3 inward)
+            {
+                var tuck = EarInset(point);
+                if (tuck > 0f) return tuck;
+                // Neighbouring scalp cards can follow the tuck up to their
+                // own skin clearance, including where the ear ray misses.
+                return surface.ProjectOutermost(point, -inward, .019f, out var depth)
+                    ? Mathf.Max(0f, depth - .001f)
+                    : 0f;
             }
 
             float ScalpLiftLimit(int index, Vector3 point, Vector3 outward)

@@ -2138,10 +2138,11 @@ else {
             if($source -ceq $RetentionSource){throw 'The retention fixture did not isolate artifact deletion.'}
             function Invoke-RetentionFixtureClear {
                 param([string]$ArtifactRoot,[switch]$PruneSuperseded,[long]$MaxRetainedBytes,[string[]]$ReferencePath,[string[]]$PreserveDirectory,[switch]$Apply,[switch]$PassThru)
-                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $script:GameTestArtifactRoot -and $ArtifactRoot -cne $EvidenceRoot -and
+                $calls.retention++;$calls.argumentsExact=($ArtifactRoot -ceq $EvidenceRoot -and $ArtifactRoot -cne $script:GameTestArtifactRoot -and
                     $PruneSuperseded -and $Apply -and $PassThru -and
                     $MaxRetainedBytes -eq $MaxRetainedEvidenceBytes -and $ReferencePath.Count -eq 1 -and
-                    $ReferencePath[0] -ceq $StorageReferencePath[0] -and $PreserveDirectory.Count -eq 1 -and $PreserveDirectory[0] -ceq $run)
+                    $ReferencePath[0] -ceq $StorageReferencePath[0] -and $PreserveDirectory.Count -eq 2 -and
+                    $PreserveDirectory[0] -ceq $run -and $PreserveDirectory[1] -ceq $BuildDirectory)
                 $receipt=Join-Path $run 'Cleanup.json'
                 Write-GtJson $receipt @{policy=@{budgetSatisfied=-not $fixture['overBudget'];retainedBytes=100}}
                 return @{path=$receipt}
@@ -2160,14 +2161,14 @@ else {
                 @{name='validation only';status='PASS';validateOnly=$true;retention=0;release=0},
                 @{name='retention disabled';status='PASS';budget=0;retention=0;release=1},
                 @{name='no runtime result';status='ERROR';runtime=$false;retention=0;release=0},
-                @{name='workspace budget exceeded';status='PASS';overBudget=$true;budget=50;retention=1;release=1},
+                @{name='evidence root budget exceeded';status='PASS';overBudget=$true;budget=50;retention=1;release=1},
                 @{name='native data retained';status='PASS';keepNative=$true;retention=1;release=1}
             )) {
                 $run=Join-Path $FixtureDirectory $fixture.name;[void][IO.Directory]::CreateDirectory($run)
                 $calls=@{retention=0;release=0;argumentsExact=$true;releaseArgumentsExact=$true}
                 Import-ContractBinding @{result=@{status=$fixture.status;runtimeResult=$(if($fixture.ContainsKey('runtime') -and -not $fixture.runtime){$null}else{'Runtime/Result.json'});
                     restored=$(if($fixture.ContainsKey('restored')){$fixture.restored}else{$true})};
-                    EvidenceRoot=$FixtureDirectory;StorageReferencePath=@('CurrentInputs.json');
+                    EvidenceRoot=$FixtureDirectory;BuildDirectory=(Join-Path $FixtureDirectory 'BuildInputs');StorageReferencePath=@('CurrentInputs.json');
                     ValidateOnly=[bool]$fixture['validateOnly'];KeepNativeUserData=[bool]$fixture['keepNative'];
                     MaxRetainedEvidenceBytes=$(if($fixture.ContainsKey('budget')){$fixture.budget}else{40000000000})}
                 . ([scriptblock]::Create($source))
