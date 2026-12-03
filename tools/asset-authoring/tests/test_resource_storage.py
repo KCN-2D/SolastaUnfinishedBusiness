@@ -1228,8 +1228,10 @@ class ResourceStorageTest(unittest.TestCase):
             storage.write(output/storage.RESOURCE_FILES['packageInputs'],dict(schemaVersion=1,kind='CharacterResourcePacks',sourceSha256=fingerprint,version=PACKAGE_TEST_VERSION))
             storage.write(output/storage.RESOURCE_FILES['packs'],dict(version=PACKAGE_TEST_VERSION,catalogSha256=fingerprint,packs=[dict(file=archive.name,bytes=archive.stat().st_size,sha256=storage.sha(archive))]))
             current=dict(modified=(output/storage.RESOURCE_FILES['packs']).stat().st_mtime_ns+1)
-            self.assertIsNone(storage.published_package(output))
-            self.assertIsNone(storage.published_package(output,current,{fingerprint}))
+            with patch.object(storage,'sha',wraps=storage.sha)as digest:
+                self.assertIsNone(storage.published_package(output))
+                self.assertIsNone(storage.published_package(output,current,{fingerprint}))
+                digest.assert_not_called()
             self.assertEqual(storage.published_package(output,current,set())['kind'],'superseded-package')
 
     @unittest.skipUnless(os.name=='nt','Windows process census')

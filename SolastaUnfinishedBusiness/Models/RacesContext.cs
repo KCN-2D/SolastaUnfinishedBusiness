@@ -6561,7 +6561,7 @@ internal static partial class RacesContext
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
                 var protectScalpCover = !beard && inheritFit && primaryGrooms.Count > 0;
-                var revision = beard ? 41 : protectScalpCover ? 46 : 40;
+                var revision = beard ? 42 : protectScalpCover ? 50 : 48;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"{GroomContactKeyPrefix}{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +

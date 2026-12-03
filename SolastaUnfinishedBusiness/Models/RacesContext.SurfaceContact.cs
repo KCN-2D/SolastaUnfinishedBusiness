@@ -1858,8 +1858,18 @@ internal static partial class RacesContext
         if (repairedCards)
             LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
                 cancellation: cancellation, original: beforeInheritedFit);
-        if (beard) SeatDetachedChin();
-        else FitEarCards();
+        if (beard) FitChinAttachment();
+        else
+        {
+            FitEarCards();
+            var accepted = offsets.ToArray();
+            if (AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, SideOutward, SideScalpClearance,
+                    cancellation, (_, point, outward) => protectScalpCover
+                        ? SideScalpSupportLimit(point, outward) : SideScalpClearance(point, outward),
+                    sampleWideCards: protectScalpCover))
+                LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
+                    cancellation: cancellation, original: beforeInheritedFit, accepted: accepted);
+        }
         cancellation.ThrowIfCancellationRequested();
         var rootUv = geometry.Uv != null
             ? SeatUpperLipTexture(geometry.Uv, triangles, points, groups, distance, anatomy, landmarks, cutout)
@@ -1919,14 +1929,38 @@ internal static partial class RacesContext
             chinInset[to] = Mathf.Max(chinInset[to], inset);
         }
 
-        void SeatDetachedChin()
+        void FitChinAttachment()
         {
-            if (movable != null || !primary.Values.Any(index => IsChinBacking(index) && gaps[index] > .0012f)) return;
+            if (movable != null || !primary.Values.Any(index => chinRegion[index] > .15f && gaps[index] > .0012f))
+                return;
             var samples = new List<(Vector3 Normal, float Gap)>();
+            Vector3[] accepted = null;
             foreach (var component in GroomSurfaceComponents(points.Length, primary.Values, edges.Keys))
             {
                 cancellation.ThrowIfCancellationRequested();
                 if (component.Length < 6 || component.Any(ReachesMouthOrCheek)) continue;
+                SeatDetachedChin(component);
+                var top = component.Max(index => anatomy.MultiplyPoint3x4(points[index]).y);
+                foreach (var index in component)
+                {
+                    var height = anatomy.MultiplyPoint3x4(points[index]).y;
+                    var rootWeight = ContactFade(top - .65f, top - .15f, height) * chinRegion[index];
+                    if (rootWeight <= .05f || exterior[index] < .35f ||
+                        !surface.Project(FittedPoint(index), Vector3.zero, out var gap, out var normal) ||
+                        gap is <= .0012f or > .012f || Vector3.Dot(normal, up) > .2f) continue;
+
+                    // Ease the visible root toward the chin while retaining the length of the tuft.
+                    accepted ??= offsets.ToArray();
+                    var travel = Mathf.Min(gap - .00065f, .0048f) * rootWeight;
+                    offsets[index] -= inverse.MultiplyVector(normal * travel);
+                }
+            }
+            if (accepted != null)
+                LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
+                    cancellation: cancellation, original: beforeInheritedFit, accepted: accepted);
+
+            void SeatDetachedChin(int[] component)
+            {
                 samples.Clear();
                 foreach (var vertex in component)
                 {
@@ -1934,9 +1968,9 @@ internal static partial class RacesContext
                             out var gap, out var normal) || gap > .014f) continue;
                     samples.Add((normal, gap));
                 }
-                if (samples.Count < 3) continue;
+                if (samples.Count < 3) return;
                 var closest = samples.Min(sample => sample.Gap);
-                if (closest <= .0012f) continue;
+                if (closest <= .0012f) return;
 
                 // A disconnected tuft can translate with its backing without folding its root cards.
                 var direction = Vector3.zero;
@@ -1953,9 +1987,13 @@ internal static partial class RacesContext
                             out var gap, out var normal)) continue;
                     LimitTravel(normal, gap + .0012f);
                 }
-                if (travel <= .0008f) continue;
+                if (travel <= .0008f) return;
                 var shift = inverse.MultiplyVector(direction * travel);
-                foreach (var vertex in component) offsets[vertex] += shift;
+                foreach (var vertex in component)
+                {
+                    offsets[vertex] += shift;
+                    if (accepted != null) accepted[vertex] = offsets[vertex];
+                }
 
                 void LimitTravel(Vector3 normal, float clearance)
                 {
@@ -2030,6 +2068,39 @@ internal static partial class RacesContext
                 return Mathf.Lerp(maximumLift, limit, scalp);
             }
         }
+
+        float SideScalpClearance(Vector3 point, Vector3 outward)
+        {
+            var local = anatomy.MultiplyPoint3x4(point);
+            var height = protectScalpCover ? ContactFade(-.15f, .16f, local.y) : ContactFade(.02f, .21f, local.y);
+            var influence = height * ContactFade(1.45f, .95f, local.y) *
+                            ContactFade(-1.95f, -2.52f, local.z) * ContactFade(-4.85f, -4.15f, local.z);
+            if (influence <= .05f ||
+                !surface.ProjectOutermost(point, outward, .016f, out var gap, out var normal) ||
+                gap < (protectScalpCover ? -.0095f : -.006f) || gap >= .0047f ||
+                Vector3.Dot(normal, outward) < (protectScalpCover ? .5f : .65f)) return 0f;
+
+            // The pinna has a nearby back surface. The scalp above it needs clearance for the posed skin.
+            if (SidePinnaBack(point, outward, gap, out _)) return 0f;
+            return Mathf.Min(.0047f - gap, .006f) * influence;
+        }
+
+        float SideScalpSupportLimit(Vector3 point, Vector3 outward)
+        {
+            var local = anatomy.MultiplyPoint3x4(point);
+            if (local.y is < -.45f or > 2.25f || local.z is < -4.7f or > -1.35f ||
+                !surface.ProjectOutermost(point, outward, .022f, out var gap, out var normal) ||
+                Vector3.Dot(normal, outward) < .5f) return 0f;
+
+            // A wide card can cover the scalp between a clear corner and a corner tucked behind the ear.
+            const float maximumLift = .0065f;
+            if (SidePinnaBack(point, outward, gap, out var back))
+                return Mathf.Clamp(-back - .0008f, 0f, maximumLift);
+            return gap < -.0095f ? 0f : maximumLift;
+        }
+
+        bool SidePinnaBack(Vector3 point, Vector3 outward, float front, out float back) =>
+            surface.ProjectBehind(point, outward, front, .022f, false, out back) && back - front <= .014f;
 
         void FitEarCards()
         {
@@ -2531,7 +2602,8 @@ internal static partial class RacesContext
 
     private static bool AdjustGroomCards(Vector3[] points, int[] triangles, int[] groups, Vector3[] offsets, bool[] movable,
         Matrix4x4 toSkin, Func<Vector3, Vector3> outwardAt, Func<Vector3, Vector3, float> clearance,
-        CancellationToken cancellation, Func<int, Vector3, Vector3, float> limit = null, bool towardInterior = false)
+        CancellationToken cancellation, Func<int, Vector3, Vector3, float> limit = null, bool towardInterior = false,
+        bool sampleWideCards = false)
     {
         var fitted = points.Select((point, index) => point + toSkin.MultiplyVector(offsets[groups[index]])).ToArray();
         var correction = new float[points.Length];
@@ -2554,6 +2626,16 @@ internal static partial class RacesContext
             lift = Mathf.Max(lift, clearance((first + second) * .5f, outward));
             lift = Mathf.Max(lift, clearance((second + third) * .5f, outward));
             lift = Mathf.Max(lift, clearance((third + first) * .5f, outward));
+            if (sampleWideCards && Mathf.Max((second - first).sqrMagnitude,
+                    Mathf.Max((third - second).sqrMagnitude, (first - third).sqrMagnitude)) > .024f * .024f)
+            {
+                lift = Mathf.Max(lift, clearance(first, outward));
+                lift = Mathf.Max(lift, clearance(second, outward));
+                lift = Mathf.Max(lift, clearance(third, outward));
+                lift = Mathf.Max(lift, clearance(Vector3.LerpUnclamped(center, first, .55f), outward));
+                lift = Mathf.Max(lift, clearance(Vector3.LerpUnclamped(center, second, .55f), outward));
+                lift = Mathf.Max(lift, clearance(Vector3.LerpUnclamped(center, third, .55f), outward));
+            }
             if (lift == 0f) continue;
             correction[groups[a]] = Mathf.Max(correction[groups[a]], lift);
             correction[groups[b]] = Mathf.Max(correction[groups[b]], lift);

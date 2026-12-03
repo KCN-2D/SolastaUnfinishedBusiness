@@ -291,14 +291,16 @@ def _stored_size(path, info):
 
 def inventory_tools(root):
     """Report logical, unique and stored bytes for the entire tree."""
-    root=Path(root).resolve();identities={}
+    root=Path(root).resolve();shared={}
     def summary():
-        return dict(files=0, logicalBytes=0, identities=set(), links=collections.Counter())
-    def add(row, identity, info):
+        return dict(files=0, logicalBytes=0, singleLinkBytes=0, singleLinkStoredBytes=0, links=collections.Counter())
+    def add(row, info, identity, stored):
         row['files'] += 1
         row['logicalBytes'] += info.st_size
-        row['identities'].add(identity)
-        if info.st_nlink != 1:
+        if identity is None:
+            row['singleLinkBytes'] += info.st_size
+            row['singleLinkStoredBytes'] += stored
+        else:
             row['links'][identity] += 1
     total=summary()
     groups=collections.defaultdict(summary);extensions=collections.defaultdict(summary)
@@ -316,21 +318,27 @@ def inventory_tools(root):
                 # file identity needed to count hard-linked data once.
                 info=path.stat(follow_symlinks=False)
                 if not info.st_ino:raise ValueError('Tool storage inventory requires stable file identities')
-                identity=(info.st_dev,info.st_ino)
-                if identity not in identities:
-                    identities[identity]=(info.st_size,_stored_size(path,info),info.st_nlink)
+                identity=None
+                if info.st_nlink == 1:
+                    stored=_stored_size(path,info)
+                else:
+                    identity=(info.st_dev,info.st_ino)
+                    if identity not in shared:
+                        shared[identity]=(info.st_size,_stored_size(path,info),info.st_nlink)
+                    stored=shared[identity][1]
                 relative=path.relative_to(root)
-                add(total, identity, info)
-                add(extensions[path.suffix.lower()], identity, info)
+                add(total, info, identity, stored)
+                add(extensions[path.suffix.lower()], info, identity, stored)
                 for depth in range(1,min(4,len(relative.parts))):
-                    add(groups['/'.join(relative.parts[:depth])], identity, info)
+                    add(groups['/'.join(relative.parts[:depth])], info, identity, stored)
     def totals(row):
-        unique = stored = exclusive = 0
-        for identity in row['identities']:
-            size, stored_size, link_count = identities[identity]
+        unique = row['singleLinkBytes']
+        stored = exclusive = row['singleLinkStoredBytes']
+        for identity, links in row['links'].items():
+            size, stored_size, link_count = shared[identity]
             unique += size
             stored += stored_size
-            if link_count == 1 or row['links'][identity] == link_count:
+            if links == link_count:
                 exclusive += stored_size
         return dict(files=row['files'], logicalBytes=row['logicalBytes'], uniqueFileBytes=unique,
                     storedFileBytes=stored, exclusiveStoredFileBytes=exclusive)
@@ -707,7 +715,7 @@ def published_package(directory,adopted=None,retained_hashes=()):
     # Material-only catalog updates can reuse a released ZIP. The remote asset
     # digest, rather than the receipt's later manifest digest, owns those bytes.
     publication=read(checked_source_path(receipt))if receipt.is_file()else {}
-    assets={row['name']:row for row in publication.get('assets',[])};payloads={}
+    assets={row['name']:row for row in publication.get('assets',[])};declarations=[]
     inherited={row['name']:row for row in publication.get('inheritedPacks',[])}
     released=publication.get('status')=='PASS_PUBLISHED_MODEL_RESOURCES'and publication.get('tag')==resource_release_metadata(owner['version'])['tag_name']
     for row in specification['packs']:
@@ -715,12 +723,14 @@ def published_package(directory,adopted=None,retained_hashes=()):
         if not isinstance(name,str)or Path(name).suffix.lower()!='.zip':raise ValueError('A package has an unowned archive declaration')
         records, keys = (inherited, ('bytes','sha256','sourceVersion')) if 'sourceVersion' in row else (assets, ('bytes','sha256'))
         released=released and name in records and all(row[key]==records[name][key]for key in keys)
-        path=checked_catalog_path(directory,name)
+        declarations.append((checked_catalog_path(directory,name),row))
+    superseded=adopted and owner['sourceSha256']not in retained_hashes and max(path.stat().st_mtime_ns for path in (marker,metadata))<adopted['modified']
+    if not released and not superseded:return None
+    payloads={}
+    for path,row in declarations:
         if path.is_file():
             if path.stat().st_size!=row['bytes']or sha(checked_source_path(path),payload=pin_role(path)=='payload')!=row['sha256']:raise ValueError('A local published package changed')
             payloads[path]=row['sha256']
-    superseded=adopted and owner['sourceSha256']not in retained_hashes and max(path.stat().st_mtime_ns for path in (marker,metadata))<adopted['modified']
-    if not released and not superseded:return None
     guards=(marker,metadata,receipt)if released else(marker,metadata)
     return dict(directory=directory,owned_payloads=payloads,kind='published-package'if released else'superseded-package',
         guards=[dict(path=str(path),sha256=sha(path))for path in guards])

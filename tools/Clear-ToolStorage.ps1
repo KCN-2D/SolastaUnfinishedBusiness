@@ -1,13 +1,21 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Retirement')]
 param(
     [string]$PythonPath,
     [string]$EvidenceRoot,
+    [Parameter(ParameterSetName='Retirement')]
     [string]$ResourceBaseline,
+    [Parameter(ParameterSetName='Retirement')]
     [string[]]$PreserveDirectory=@(),
+    [Parameter(ParameterSetName='Retirement')]
     [ValidateRange(1,10)][int]$KeepAcceptedCatalogs=2,
+    [Parameter(ParameterSetName='Retirement')]
     [ValidateRange(0,36500)][double]$MaxTestAgeDays=0,
+    [Parameter(ParameterSetName='Retirement')]
     [ValidateRange(0,9223372036854775807)][long]$MaxTestBytes=40000000000,
+    [Parameter(ParameterSetName='Retirement')]
     [switch]$Apply,
+    [Parameter(Mandatory,ParameterSetName='Inventory')]
+    [switch]$InventoryOnly,
     [switch]$PassThru
 )
 $ErrorActionPreference='Stop'
@@ -53,7 +61,19 @@ function Invoke-ResourceStorageStage([string]$LogName,[string[]]$StageArguments)
 $freeBefore=([IO.DriveInfo]::new([IO.Path]::GetPathRoot($script:GameTestRepo))).AvailableFreeSpace
 $report=[ordered]@{schemaVersion=1;kind='tool-storage';evidenceDirectory=$operation;status='running';applied=[bool]$Apply;startedUtc=[datetime]::UtcNow.ToString('O');
     availableBytesBefore=$freeBefore;availableBytesAfter=$null;availableBytesChange=$null;resourceLifecycle=$null;resourceCleanup=@();testCleanup=$null}
-try{
+function Invoke-ToolInventory {
+    Invoke-ResourceStorageStage 'StorageInventory.log' @('--inventory-only')
+    $report['toolInventory']=Join-Path $operation 'StorageInventory.json'
+}
+function Invoke-ToolStorageRetirement {
+    param(
+        [string]$ResourceBaseline,
+        [string[]]$PreserveDirectory,
+        [int]$KeepAcceptedCatalogs,
+        [double]$MaxTestAgeDays,
+        [long]$MaxTestBytes,
+        [switch]$Apply
+    )
     $arguments=@('--keep-accepted',"$KeepAcceptedCatalogs")
     if($ResourceBaseline){$arguments+=@('--retirement-baseline',(Get-GtPath $ResourceBaseline))}
     foreach($directory in $PreserveDirectory){
@@ -109,8 +129,7 @@ try{
         budgetSatisfied=$testPolicy.budgetSatisfied}
     $report['metadataCleanup']=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneReports -PruneLooseFiles -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
     if($pythonAvailable){
-        Invoke-ResourceStorageStage 'StorageInventory.log' @('--inventory-only')
-        $report['toolInventory']=Join-Path $operation 'StorageInventory.json'
+        Invoke-ToolInventory
     }
     $issues=@(if($lifecycle.status -like 'retained-*'){
         "Resource retirement was deferred ($($lifecycle.status))."
@@ -126,6 +145,17 @@ try{
     })
     $report.status=if($issues.Count){'INCOMPLETE'}else{'PASS'}
     if($issues.Count){$report['issues']=$issues; Write-Warning ($issues -join ' ')}
+}
+try{
+    if($InventoryOnly){
+        $report.kind='tool-storage-inventory'
+        if(-not $pythonAvailable){throw 'Tool storage inventory requires the authoring Python environment.'}
+        Invoke-ToolInventory
+        $report.status='PASS'
+    }else{
+        Invoke-ToolStorageRetirement -ResourceBaseline $ResourceBaseline -PreserveDirectory $PreserveDirectory `
+            -KeepAcceptedCatalogs $KeepAcceptedCatalogs -MaxTestAgeDays $MaxTestAgeDays -MaxTestBytes $MaxTestBytes -Apply:$Apply
+    }
 }catch{
     $report.status='ERROR';$report.reason=$_.Exception.Message
     throw
