@@ -85,11 +85,12 @@ function Write-GtJson([string] $Path, [object] $Value) {
 
 function Get-GtHash([string] $Path) { Assert-GtFile $Path; return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 
-function Assert-GtGeneratedPayloadBatch([object[]]$Files) {
-    if (-not ('SolastaUB.Tools.GeneratedPayloadValidator' -as [type])) {
+function Initialize-GtFileStorage {
+    if (-not ('SolastaUB.Tools.FileStorage' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -97,14 +98,78 @@ using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 namespace SolastaUB.Tools {
-    public static class GeneratedPayloadValidator {
+    public sealed class FileStorage {
         [StructLayout(LayoutKind.Sequential)]
-        private struct FileIdentity {
+        internal struct FileIdentity {
             public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh,
                 WriteLow, WriteHigh, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+
+            public string Key { get { return Volume.ToString("X8") + IndexHigh.ToString("X8") + IndexLow.ToString("X8"); } }
         }
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileIdentity identity);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetCompressedFileSizeW(string path, out uint high);
+        [DllImport("kernel32.dll")]
+        private static extern void SetLastError(uint error);
+
+        internal static FileIdentity Identify(FileStream input) {
+            FileIdentity identity;
+            if (!GetFileInformationByHandle(input.SafeFileHandle, out identity))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return identity;
+        }
+
+        private long unsharedBytes;
+        private readonly Dictionary<string, long> shared = new Dictionary<string, long>();
+
+        public static FileStorage Measure(string[] roots, string[] excluded) {
+            var result = new FileStorage();
+            var omissions = new HashSet<string>(excluded, StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>(roots);
+            while (pending.Count > 0) {
+                var path = pending.Pop();
+                if (omissions.Contains(path)) continue;
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("A storage path is a reparse point: " + path);
+                if ((attributes & FileAttributes.Directory) != 0) {
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(path)) pending.Push(entry);
+                    continue;
+                }
+                using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                    var identity = Identify(stream);
+                    var key = identity.Links > 1 ? identity.Key : null;
+                    if (key != null && result.shared.ContainsKey(key)) continue;
+                    var size = ((long)identity.SizeHigh << 32) | identity.SizeLow;
+                    if ((attributes & (FileAttributes.Compressed | FileAttributes.SparseFile)) != 0) {
+                        uint high;
+                        SetLastError(0);
+                        var low = GetCompressedFileSizeW(@"\\?\" + path, out high);
+                        var error = Marshal.GetLastWin32Error();
+                        if (low == uint.MaxValue && error != 0) throw new Win32Exception(error);
+                        size = ((long)high << 32) | low;
+                    }
+                    if (key != null) result.shared.Add(key, size);
+                    else result.unsharedBytes += size;
+                }
+            }
+            return result;
+        }
+
+        public static long Total(FileStorage[] retained) {
+            long total = 0;
+            var counted = new HashSet<string>();
+            foreach (var storage in retained) {
+                total += storage.unsharedBytes;
+                foreach (var file in storage.shared)
+                    if (counted.Add(file.Key)) total += file.Value;
+            }
+            return total;
+        }
+    }
+
+    public static class GeneratedPayloadValidator {
         public static void Validate(string[] paths, long[] sizes, long[] ticks, string[] hashes) {
             var checkedFiles = new ConcurrentDictionary<string, Lazy<string>>(StringComparer.Ordinal);
             Parallel.For(0, paths.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, i => {
@@ -114,11 +179,8 @@ namespace SolastaUB.Tools {
                     throw new IOException("Generated payload changed after planning: " + paths[i]);
                 using (var input = new FileStream(paths[i], FileMode.Open, FileAccess.Read,
                     FileShare.Read, 1024 * 1024, FileOptions.SequentialScan)) {
-                    FileIdentity identity;
-                    if (!GetFileInformationByHandle(input.SafeFileHandle, out identity))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    var key = identity.Volume.ToString("X8") + identity.IndexHigh.ToString("X8") +
-                        identity.IndexLow.ToString("X8") + ":" + sizes[i] + ":" + ticks[i];
+                    var identity = FileStorage.Identify(input);
+                    var key = identity.Key + ":" + sizes[i] + ":" + ticks[i];
                     // Hardlink aliases have one file identity. Validate their data once,
                     // while still comparing each declared name, size, time and digest.
                     var observed = checkedFiles.GetOrAdd(key, _ => new Lazy<string>(() => {
@@ -136,6 +198,10 @@ namespace SolastaUB.Tools {
 }
 '@
     }
+}
+
+function Assert-GtGeneratedPayloadBatch([object[]]$Files) {
+    Initialize-GtFileStorage
     [SolastaUB.Tools.GeneratedPayloadValidator]::Validate(
         [string[]]@($Files | ForEach-Object path),[long[]]@($Files | ForEach-Object bytes),
         [long[]]@($Files | ForEach-Object lastWriteUtcTicks),[string[]]@($Files | ForEach-Object sha256))

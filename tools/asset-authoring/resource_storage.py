@@ -341,6 +341,7 @@ def inventory_tools(root):
             if links == link_count:
                 exclusive += stored_size
         return dict(files=row['files'], logicalBytes=row['logicalBytes'], uniqueFileBytes=unique,
+                    sharedPathBytes=row['logicalBytes']-unique,
                     storedFileBytes=stored, exclusiveStoredFileBytes=exclusive)
     rows=[dict(path=path,**totals(row))for path,row in groups.items()]
     types=[dict(extension=extension,**totals(row))for extension,row in extensions.items()]
@@ -2087,7 +2088,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--inventory-only', action='store_true')
     parser.add_argument('--inventory-directory', type=Path,
-                        help='Measure a directory within tools with --inventory-only.')
+                        help='Measure a directory within the repository with --inventory-only.')
     mode.add_argument('--retired-assembly-receipts', action='store_true')
     mode.add_argument('--replay-inputs-only', action='store_true',
                       help='Record inputs still used by accepted catalogs and retained work for an archive audit.')
@@ -2100,10 +2101,9 @@ def main():
     if args.inventory_directory and not args.inventory_only:
         parser.error('--inventory-directory requires --inventory-only.')
     if args.inventory_only:
-        tools_root = ROOT / 'tools'
-        directory = checked_catalog_path(args.inventory_directory or tools_root)
-        if not directory.is_relative_to(tools_root) or not directory.is_dir():
-            parser.error('The inventory directory must be an existing directory inside tools.')
+        directory = checked_catalog_path(args.inventory_directory or ROOT / 'tools')
+        if not directory.is_dir():
+            parser.error('The inventory directory must exist.')
         result=inventory_tools(directory);write(args.output/'StorageInventory.json',result)
         print(json.dumps({key:value for key,value in result.items()if key not in ('groups','extensions','skippedReparsePoints')}));return
     if args.retired_assembly_receipts:

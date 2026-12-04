@@ -2472,6 +2472,10 @@ else {
         $area=New-StorageArea 'budget-unique';$a=New-StorageRuntime $area 'oldUnique' 8 'success' 8192;$b=New-StorageRuntime $area 'newUnique' 2 'success' 8192
         $r=Invoke-StorageCleanup $area -Prune -Options @{KeepLatestPerCase=2;MaxRetainedBytes=1000} -Apply
         Add-StorageCheck 'byte budget can retire obsolete unique latest IDs' (-not(Test-Path -LiteralPath $a)-and -not(Test-Path -LiteralPath $b)-and $r.policy.budgetSatisfied)
+        $area=New-StorageArea 'shared-budget';$a=New-StorageRuntime $area 'shared-a' 8 'success' 32768;$b=New-StorageRuntime $area 'shared-b' 2 'success'
+        New-Item -ItemType HardLink -Path (Join-Path $b 'shared.bin') -Target (Join-Path $a 'payload.bin') | Out-Null
+        $r=Invoke-StorageCleanup $area -Prune -Options @{KeepLatestPerCase=2;MaxRetainedBytes=49000} -Apply
+        Add-StorageCheck 'byte budget counts shared data only once across retained runs' ((Test-Path -LiteralPath $a)-and(Test-Path -LiteralPath $b)-and $r.policy.budgetSatisfied -and $r.policy.retainedByteBasis -eq 'unique-file-storage')
         $area=New-StorageArea 'hard-budget';$a=New-StorageRuntime $area 'hard' 8 'success' 8192;$b=New-StorageRuntime $area 'soft' 2 'success' 8192
         $r=Invoke-StorageCleanup $area -Prune -Options @{KeepLatestPerCase=2;MaxRetainedBytes=1000;PreserveDirectory=@($a)} -Apply
         Add-StorageCheck 'hard preservation wins over byte budget and reports the unmet budget' ((Test-Path -LiteralPath $a)-and -not(Test-Path -LiteralPath $b)-and -not $r.policy.budgetSatisfied -and $r.policy.retainedBytes -gt 1000)

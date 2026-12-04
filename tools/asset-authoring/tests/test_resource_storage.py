@@ -828,12 +828,13 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(result['directories'],3)
             self.assertEqual(result['logicalBytes'],13)
             self.assertEqual(result['uniqueFileBytes'],8)
+            self.assertEqual(result['sharedPathBytes'],5)
             types={row['extension']:row for row in result['extensions']}
             self.assertEqual(result['storedFileBytes'],6)
             self.assertEqual(result['exclusiveStoredFileBytes'],6)
-            self.assertEqual(types['.bundle'],dict(extension='.bundle',files=2,logicalBytes=10,uniqueFileBytes=5,
+            self.assertEqual(types['.bundle'],dict(extension='.bundle',files=2,logicalBytes=10,uniqueFileBytes=5,sharedPathBytes=5,
                                                   storedFileBytes=4,exclusiveStoredFileBytes=4))
-            self.assertEqual(types['.txt'],dict(extension='.txt',files=1,logicalBytes=3,uniqueFileBytes=3,
+            self.assertEqual(types['.txt'],dict(extension='.txt',files=1,logicalBytes=3,uniqueFileBytes=3,sharedPathBytes=0,
                                                storedFileBytes=2,exclusiveStoredFileBytes=2))
             self.assertTrue(all(row['exclusiveStoredFileBytes']==0 for row in result['groups']))
             self.assertEqual(subset['files'],1)

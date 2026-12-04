@@ -671,18 +671,21 @@ try {
             Assert-GtTree $Run.path
             Assert-ReferencesCurrent
         }
-        $runBytes=@{}
         if ($MaxRetainedBytes -gt 0) {
-            foreach ($run in $runs) {
-                $bytes=[long](Get-ChildItem -LiteralPath $run.path -File -Recurse -Force | Measure-Object Length -Sum | ForEach-Object { $_.Sum })
-                if (-not $Apply) { $bytes-=[long]($actions | Where-Object { $_.kind -eq 'restored-backup' -and (Test-GtWithin $_.path $run.path) } | Measure-Object bytes -Sum | ForEach-Object { $_.Sum }) }
-                foreach ($companion in @($companionsByRun[$run.path])) { if ($null -ne $companion) { $bytes+=$companion.bytes } }
-                $runBytes[$run.path]=$bytes
-            }
+            Initialize-GtFileStorage
+            $runStorage=@{}
+            $excluded=[string[]]@()
+            if(-not $Apply) { $excluded=[string[]]@($actions | Where-Object kind -eq 'restored-backup' | ForEach-Object path) }
+            $policy['retainedByteBasis']='unique-file-storage'
             while ($true) {
                 $requiredBuilds=Get-RequiredBuild
                 $kept=@($runs | Where-Object { $retentionReasons.ContainsKey($_.path) -or ($_.caseId -eq '@Build' -and $requiredBuilds.Contains($_.buildHash)) })
-                $total=[long]($kept | ForEach-Object { $runBytes[$_.path] } | Measure-Object -Sum | ForEach-Object { $_.Sum })
+                foreach ($run in $kept) {
+                    if ($runStorage.ContainsKey($run.path)) { continue }
+                    $paths=[string[]](@($run.path)+@($companionsByRun[$run.path] | Where-Object { $null -ne $_ } | ForEach-Object path))
+                    $runStorage[$run.path]=[SolastaUB.Tools.FileStorage]::Measure($paths,$excluded)
+                }
+                $total=[SolastaUB.Tools.FileStorage]::Total(@($kept | ForEach-Object { $runStorage[$_.path] }))
                 $policy.retainedBytes=$total
                 $policy.budgetSatisfied=($total -le $MaxRetainedBytes)
                 if ($policy.budgetSatisfied) { break }

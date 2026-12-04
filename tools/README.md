@@ -35,7 +35,7 @@ Windowsで実行するコマンドと絶対パスは `\` を使います。URL�
 
 `Clear-ToolStorage.ps1 -InventoryOnly`でツールの実使用量とドライブの空き容量を計測します。生成物の整理はゲームと制作ツールを終了し、引数なしで対象を確認してから`-Apply`で実行します。必須検証を手動で実行した場合も、資源の制作記録の更新や保持範囲の縮小に応じて整理します。
 
-増加した場所を再計測する場合は、`-InventoryOnly -InventoryDirectory <tools配下のディレクトリ>`で対象を絞れます。
+`-InventoryDirectory .`でリポジトリ全体を計測します。`-Apply`と組み合わせると、整理後のリポジトリ全体を同じ実行で計測できます。`StorageInventory.json`の`sharedPathBytes`は同じファイルへの複数パスによる集計分、`storedFileBytes`は共有を除き圧縮を反映したファイル保存量、`exclusiveStoredFileBytes`は計測範囲内だけにリンクがあるファイルの保存量です。
 
 モデルのbundleと、制作記録が宣言する材質・テクスチャ等の中間データを整理します。採用中と直前のモデル、その再制作に必要な原本を保持します。継続中の作業は、整理の実行ごとに`-PreserveDirectory`で指定します。完了・失敗・中断した候補は作成日時にかかわらず整理対象です。採用の判定には、実機確認の記録と一致するcatalogのSHA256を使います。
 

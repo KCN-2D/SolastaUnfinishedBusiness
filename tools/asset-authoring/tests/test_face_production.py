@@ -53,7 +53,7 @@ class FaceProductionContracts(unittest.TestCase):
         self.assertLess(fitted[3, 2], proposal[3, 2])
         np.testing.assert_array_equal(fitted[4:], proposal[4:].astype(np.float32))
 
-    def test_relative_jaw_profile_reduces_a_second_bump_near_the_chin_end(self):
+    def test_jaw_fairing_reduces_a_bump_without_moving_the_open_rim(self):
         surface, art = build.source_owner()
         height = .06
         eyes = np.array([[-.029, -.02, height], [.029, -.02, height]])
@@ -76,24 +76,55 @@ class FaceProductionContracts(unittest.TestCase):
         triangles = np.asarray(triangles)
         groups = art.weld_groups(native)
         topology = surface.facial_surface_topology(triangles, groups)
-        native_indices, _, native_edges, _ = topology
         authored = native.copy()
         bump = .004 * np.exp(-.5 * ((z + .75 * height) / .002) ** 2) * np.maximum(np.cos(angles), 0.)
         authored[:, 1] -= bump.ravel()
 
-        corrected = surface.fair_mandibular_contours(authored, topology, groups, np.ones(len(native)),
-            native[native_indices], native_edges, eyes, mouth, height, .004)
+        ownership = surface.lower_face_region(authored, eyes, mouth, height)
+        corrected = surface.fair_facial_surface(authored, topology, groups, ownership, .004, .016)
 
         centre = (np.argmin(abs(levels + .75 * height))) * len(angles)
-        self.assertGreater(corrected[centre, 1] - authored[centre, 1], .001)
-        self.assertLess(abs(corrected[centre, 1] - native[centre, 1]), .003)
+        original_error = abs(authored[centre, 1] - native[centre, 1])
+        self.assertLess(abs(corrected[centre, 1] - native[centre, 1]), .85 * original_error)
         np.testing.assert_array_equal(corrected[-len(angles):], authored[-len(angles):])
 
-        from_native = surface.fair_mandibular_contours(authored, topology, groups, np.ones(len(native)),
-            authored[native_indices], native_edges, eyes, mouth, height, .004)
-        self.assertGreater(from_native[centre, 1] - authored[centre, 1], .001)
-        self.assertLess(abs(from_native[centre, 1] - native[centre, 1]), .0035)
-        np.testing.assert_array_equal(from_native[-len(angles):], authored[-len(angles):])
+    def test_jaw_fairing_moves_a_vertical_protrusion_and_keeps_contact_vertices(self):
+        surface, art = build.source_owner()
+        samples = np.linspace(-.01, .01, 5)
+        x, y = np.meshgrid(samples, samples)
+        points = np.column_stack((x.ravel(), y.ravel(), np.zeros(x.size)))
+        points[12, 2] = -.003
+        triangles = []
+        for row in range(4):
+            for column in range(4):
+                corner = 5 * row + column
+                triangles.extend(((corner, corner + 1, corner + 5), (corner + 6, corner + 5, corner + 1)))
+        triangles = np.asarray(triangles)
+        groups = art.weld_groups(points)
+        topology = surface.facial_surface_topology(triangles, groups)
+        ownership = np.ones(len(points))
+        ownership[11] = 0.
+
+        fitted = surface.fair_facial_surface(points, topology, groups, ownership, .004, .018)
+
+        self.assertGreater(fitted[12, 2], -.001)
+        np.testing.assert_array_equal(fitted[[0, 4, 11, 20, 24]], points[[0, 4, 11, 20, 24]])
+
+    def test_jaw_fairing_rejects_a_new_peak_in_one_camera_view(self):
+        surface, _ = build.source_owner()
+        height = .06
+        before = np.full((9, 101), -.52 * height)
+        after = before.copy()
+        after[3, 29] += .018 * height
+
+        self.assertFalse(surface.preserves_lower_face_silhouettes(before, after, height))
+        self.assertTrue(surface.preserves_lower_face_silhouettes(after, before, height))
+
+        front_before = np.zeros((6, 102))
+        front_after = front_before.copy()
+        front_after[1, 39] += .018 * height
+        self.assertFalse(surface.preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True))
+        self.assertTrue(surface.preserves_lower_face_silhouettes(front_after, front_before, height, front_profile=True))
 
     def test_character_scene_header_accepts_blender_compression(self):
         from compression import zstd
@@ -3685,6 +3716,15 @@ class FaceProductionContracts(unittest.TestCase):
         target[2,1]=-.001
         with self.assertRaisesRegex(ValueError,'0.25 mm'):
             production.retain_local_surface_areas(packet,reference,target,np.array([0.,0.,1.,0.,0.]))
+
+        target[2,1]=.00002
+        pose=reference.copy()
+        pose[2,1]=.00005
+        repaired,report=production.retain_local_surface_areas(packet,reference,target,np.array([0.,0.,1.,0.,0.]),
+                                                              additional_poses=(pose,))
+        self.assertEqual(report['guardedPoses'],2)
+        self.assertGreater(repaired[2,1]+pose[2,1]-reference[2,1],0.)
+        np.testing.assert_array_equal(repaired[[0,1,3,4]],target[[0,1,3,4]])
 
     def test_resource_refinement_rejects_lost_source_and_ocular_ownership(self):
         before='1'*64;after='2'*64

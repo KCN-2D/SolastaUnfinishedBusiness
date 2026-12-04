@@ -5140,20 +5140,24 @@ def verify_character_mesh_authoring(manifest_path, manifest, assembly, baseline=
             raise ValueError(f'The character bundle differs from its declared content: {name}')
         final_file = resources.load_serialized_bundle(path, in_memory=True)[1]
         required = {role: mesh_ids(final_file, role) for role in owners[name]}
+        all_meshes = set().union(*required.values())
         if baseline is not None and released.get(name) and (prior_path := distributed_source(name)):
             prior_file = resources.load_serialized_bundle(prior_path, in_memory=True)[1]
             for role, keys in required.items():
-                if mesh_field(final_file, keys) == mesh_field(prior_file, mesh_ids(prior_file, role)):
-                    required[role] = set()
+                previous_fields = mesh_field(prior_file, mesh_ids(prior_file, role))
+                # When a LOD is removed, the surviving layout still needs readback.
+                if previous_fields.keys() - keys:
+                    continue
+                required[role] = {identifier for identifier, data in mesh_field(final_file, keys).items()
+                                  if previous_fields.get(identifier) != data}
         owned = set().union(*required.values())
         if not owned:
-            if any(mesh_ids(final_file, role) for role in required):
+            if all_meshes:
                 continue
             raise ValueError(f'The changed character bundle has no declared face or groom renderer: {name}')
         if name not in records:
             raise ValueError(f'A changed character bundle requires a Blender export and Unity mesh readback: {name}')
 
-        all_meshes = set().union(*(mesh_ids(final_file, role) for role in owners[name]))
         remaining = owned.copy()
         declarations = records[name]
         if isinstance(declarations, dict):

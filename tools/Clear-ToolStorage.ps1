@@ -16,7 +16,6 @@ param(
     [switch]$Apply,
     [Parameter(Mandatory,ParameterSetName='Inventory')]
     [switch]$InventoryOnly,
-    [Parameter(ParameterSetName='Inventory')]
     [string]$InventoryDirectory,
     [switch]$PassThru
 )
@@ -133,7 +132,7 @@ function Invoke-ToolStorageRetirement {
         budgetSatisfied=$testPolicy.budgetSatisfied}
     $report['metadataCleanup']=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneReports -PruneLooseFiles -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
     if($pythonAvailable){
-        Invoke-ToolInventory
+        Invoke-ToolInventory $InventoryDirectory
     }
     $issues=@(if($lifecycle.status -like 'retained-*'){
         "Resource retirement was deferred ($($lifecycle.status))."
