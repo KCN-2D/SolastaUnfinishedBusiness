@@ -16,6 +16,8 @@ param(
     [switch]$Apply,
     [Parameter(Mandatory,ParameterSetName='Inventory')]
     [switch]$InventoryOnly,
+    [Parameter(ParameterSetName='Inventory')]
+    [string]$InventoryDirectory,
     [switch]$PassThru
 )
 $ErrorActionPreference='Stop'
@@ -61,8 +63,10 @@ function Invoke-ResourceStorageStage([string]$LogName,[string[]]$StageArguments)
 $freeBefore=([IO.DriveInfo]::new([IO.Path]::GetPathRoot($script:GameTestRepo))).AvailableFreeSpace
 $report=[ordered]@{schemaVersion=1;kind='tool-storage';evidenceDirectory=$operation;status='running';applied=[bool]$Apply;startedUtc=[datetime]::UtcNow.ToString('O');
     availableBytesBefore=$freeBefore;availableBytesAfter=$null;availableBytesChange=$null;resourceLifecycle=$null;resourceCleanup=@();testCleanup=$null}
-function Invoke-ToolInventory {
-    Invoke-ResourceStorageStage 'StorageInventory.log' @('--inventory-only')
+function Invoke-ToolInventory([string]$Directory) {
+    $arguments=@('--inventory-only')
+    if($Directory){$arguments+=@('--inventory-directory',(Get-GtPath $Directory))}
+    Invoke-ResourceStorageStage 'StorageInventory.log' $arguments
     $report['toolInventory']=Join-Path $operation 'StorageInventory.json'
 }
 function Invoke-ToolStorageRetirement {
@@ -150,7 +154,7 @@ try{
     if($InventoryOnly){
         $report.kind='tool-storage-inventory'
         if(-not $pythonAvailable){throw 'Tool storage inventory requires the authoring Python environment.'}
-        Invoke-ToolInventory
+        Invoke-ToolInventory -Directory $InventoryDirectory
         $report.status='PASS'
     }else{
         Invoke-ToolStorageRetirement -ResourceBaseline $ResourceBaseline -PreserveDirectory $PreserveDirectory `

@@ -935,6 +935,13 @@ internal static partial class RacesContext
         private const float BackColumnWidth = 2f * BackHalfWidth / Columns;
         private const float RowHeight = (Top - Bottom) / (Rows - 1);
         private const float HairFitStart = -2.65f;
+        private const float Turn = 2f * Mathf.PI;
+        private static readonly Vector2[] RadialDirections = Enumerable.Range(0, Columns).Select(column =>
+        {
+            var angle = column * Turn / Columns;
+            return new Vector2(Mathf.Cos(angle), Mathf.Sin(angle));
+        }).ToArray();
+        private static readonly Vector4 TempleBounds = new(-.43f, .30f, -2.23f, -1.43f);
         private static readonly int Enabled = Shader.PropertyToID("_UBGroomWardrobe");
         private static readonly int BeardMode = Shader.PropertyToID("_UBGroomWardrobeBeard");
         private static readonly int Profile = Shader.PropertyToID("_UBGroomWardrobeProfile");
@@ -942,10 +949,16 @@ internal static partial class RacesContext
         private static readonly int FromWorld = Shader.PropertyToID("_UBGroomWardrobeFromWorld");
         private static readonly int ToWorld = Shader.PropertyToID("_UBGroomWardrobeToWorld");
         private static readonly int HeadFromWorld = Shader.PropertyToID("_UBGroomWardrobeHeadFromWorld");
+        private static readonly int HasRadial = Shader.PropertyToID("_UBGroomWardrobeHasRadial");
+        private static readonly int TempleRange = Shader.PropertyToID("_UBGroomTempleRange");
+        private static readonly int TempleLeft = Shader.PropertyToID("_UBGroomTempleLeft");
+        private static readonly int TempleRight = Shader.PropertyToID("_UBGroomTempleRight");
         private static readonly int FitStart = Shader.PropertyToID("_UBGroomFitStart");
         private static readonly int Range = Shader.PropertyToID("_UBGroomWardrobeRange");
         private static readonly ConditionalWeakTable<Mesh, Dictionary<(int Head, int Neck, Matrix4x4 Anatomy), float>>
             HangingLengths = new();
+        private static readonly ConditionalWeakTable<Mesh, Dictionary<Matrix4x4, (Vector4 Left, Vector4 Right)>>
+            TempleSurfaces = new();
 
         private readonly MaterialPropertyBlock _properties = new();
         private readonly List<Material> _materials = [];
@@ -953,6 +966,8 @@ internal static partial class RacesContext
         private Texture2D _profile;
         private (SkinnedMeshRenderer Renderer, Mesh Mesh, int Level)[] _wardrobe = [];
         private (SkinnedMeshRenderer Renderer, Mesh Mesh, bool Beard)[] _groom = [];
+        private Mesh _templeSource;
+        private (Vector4 Left, Vector4 Right) _temple;
         private Transform _chest;
         private Transform _head;
         private Matrix4x4 _chestToField;
@@ -962,37 +977,35 @@ internal static partial class RacesContext
 
         internal void Refresh(GraphicsCharacter graphics, LOD[] levels, Matrix4x4 headToAnatomy, float lipHeight)
         {
-            if (!SystemInfo.SupportsTextureFormat(TextureFormat.RFloat)) return;
-            if (graphics.RulesetCharacter is RulesetCharacterHero hero &&
-                hero.CharacterInventory?.InventorySlotsByName.Values.Any(slot => slot.EquipedItem?.ItemDefinition.SlotTypes
-                    .Contains(EquipmentDefinitions.SlotTypeTorso) == true) != true)
-            {
-                // Native appearance puts a default shirt on a hero with an empty torso slot.
-                Dispose();
-                return;
-            }
             var groom = GroomRenderers(graphics.ShapeSkinnedMeshRenderersPerBodySlot)
                 .Where(part => SupportsClearance(part.Renderer, part.Beard))
                 .Select(part => (part.Renderer, part.Renderer.sharedMesh, part.Beard)).ToArray();
-            var wardrobe = CharacterPartRenderers(graphics.ArmorSkinnedMeshRenderersPerBodySlot, BodyPart.Body)
+            var hasTorso = graphics.RulesetCharacter is not RulesetCharacterHero hero ||
+                           hero.CharacterInventory?.InventorySlotsByName.Values.Any(slot =>
+                               slot.EquipedItem?.ItemDefinition.SlotTypes.Contains(EquipmentDefinitions.SlotTypeTorso)
+                               == true) == true;
+            var wardrobe = hasTorso && SystemInfo.SupportsTextureFormat(TextureFormat.RFloat)
+                ? CharacterPartRenderers(graphics.ArmorSkinnedMeshRenderersPerBodySlot, BodyPart.Body)
                 .Where(renderer => renderer && renderer.sharedMesh)
-                .Select(renderer => (Renderer: renderer, Mesh: renderer.sharedMesh, Level: Detail(renderer))).ToArray();
-            if (wardrobe.Length == 0)
-            {
-                Dispose();
-                return;
-            }
+                .Select(renderer => (Renderer: renderer, Mesh: renderer.sharedMesh, Level: Detail(renderer))).ToArray()
+                : [];
             var sameWardrobe = _wardrobe.SequenceEqual(wardrobe);
+            var face = groom.Any(part => !part.Beard) ? FacialAgeRenderers(graphics) : Enumerable.Empty<SkinnedMeshRenderer>();
+            var head = face.FirstOrDefault(renderer => Detail(renderer) == 0) ?? face.FirstOrDefault();
+            var headMesh = head ? head.sharedMesh : null;
+            var sameTemple = _templeSource == headMesh && _headToAnatomy == headToAnatomy;
             if (groom.Length == 0)
             {
                 DetachGroom();
+                _templeSource = null;
+                _temple = default;
                 if (!sameWardrobe) ReleaseProfile();
                 return;
             }
             var beardFitStart = Mathf.Min(-3.6f, lipHeight - .62f);
             var sameGroom = _groom.SequenceEqual(groom) && _headToAnatomy == headToAnatomy &&
                            _beardFitStart == beardFitStart;
-            if (sameWardrobe && sameGroom) return;
+            if (sameWardrobe && sameGroom && sameTemple) return;
             DetachGroom();
             _groom = groom;
             _headToAnatomy = headToAnatomy;
@@ -1000,15 +1013,66 @@ internal static partial class RacesContext
             MeasureGroom();
             if (!_head && graphics.Animator && graphics.Animator.isHuman)
                 _head = graphics.Animator.GetBoneTransform(HumanBodyBones.Head);
+            if (!sameTemple)
+            {
+                _templeSource = headMesh;
+                _temple = head ? MeasureTempleSurface(head) : default;
+            }
             if (!sameWardrobe)
             {
                 ReleaseProfile();
                 _wardrobe = wardrobe;
-                BuildWardrobeProfile(graphics);
+                if (wardrobe.Length != 0) BuildWardrobeProfile(graphics);
             }
             Apply(true);
 
             int Detail(Renderer renderer) => Array.FindIndex(levels, level => level.renderers.Contains(renderer));
+        }
+
+        private (Vector4 Left, Vector4 Right) MeasureTempleSurface(SkinnedMeshRenderer head)
+        {
+            var mesh = head.sharedMesh;
+            var rest = ReadBodyShapeRest(mesh);
+            var index = Array.IndexOf(head.bones, _head);
+            if (index < 0 || index >= rest.BindPoses.Length) return default;
+            var frame = _headToAnatomy * rest.BindPoses[index];
+            var profiles = TempleSurfaces.GetOrCreateValue(mesh);
+            if (profiles.TryGetValue(frame, out var profile)) return profile;
+
+            var inverse = frame.inverse;
+            var across = ((Vector3)frame.GetRow(0)).normalized;
+            const float sampleWidth = 2.75f;
+            const float reach = .025f;
+            var region = new Bounds(inverse.MultiplyPoint3x4(new Vector3(-sampleWidth, TempleBounds.x, TempleBounds.z)),
+                Vector3.zero);
+            for (var corner = 0; corner < 8; corner++)
+            {
+                var x = (corner & 4) == 0 ? -sampleWidth : sampleWidth;
+                var y = (corner & 2) == 0 ? TempleBounds.x : TempleBounds.y;
+                var z = (corner & 1) == 0 ? TempleBounds.z : TempleBounds.w;
+                region.Encapsulate(inverse.MultiplyPoint3x4(new Vector3(x, y, z)));
+            }
+            var surface = new ContactSurface(rest.Vertices, SurfaceTriangles(mesh, head, true), reach, region);
+            profile = (SampleSide(-1f), SampleSide(1f));
+            profiles.Add(frame, profile);
+            return profile;
+
+            Vector4 SampleSide(float side)
+            {
+                var outward = across * side;
+                var result = Vector4.zero;
+                for (var corner = 0; corner < 4; corner++)
+                {
+                    var y = corner < 2 ? TempleBounds.x : TempleBounds.y;
+                    var z = (corner & 1) == 0 ? TempleBounds.z : TempleBounds.w;
+                    var point = inverse.MultiplyPoint3x4(new Vector3(sampleWidth * side, y, z));
+                    if (!surface.ProjectOutermost(point, outward, reach, out var gap) ||
+                        surface.ProjectBehind(point, outward, gap, .022f, false, out var back) &&
+                        back - gap <= .012f) return Vector4.zero;
+                    result[corner] = side * frame.MultiplyPoint3x4(point - outward * gap).x;
+                }
+                return result;
+            }
         }
 
         private void MeasureGroom()
@@ -1106,7 +1170,7 @@ internal static partial class RacesContext
                 sectionKeys.Add($"{CharacterModelFingerprint(mesh)}:{string.Join(",", slots)}:{string.Join(",", coordinates)}");
             }
             if (sections.Count == 0) return;
-            var key = "groom-wardrobe:2:" + string.Join("|", sectionKeys);
+            var key = "groom-wardrobe:4:" + string.Join("|", sectionKeys);
             var data = CharacterModelPresentation.RetainSourceData(_profileKeys, key, () => BuildProfile(sections), null);
             _profile = (Texture2D)data[0];
 
@@ -1130,6 +1194,7 @@ internal static partial class RacesContext
         {
             var back = new float[Columns * Rows];
             var front = new float[Columns * Rows];
+            var radial = SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat) ? new float[Columns * Rows] : null;
             foreach (var (mesh, toField, slots) in sections)
             {
                 var rest = ReadBodyShapeRest(mesh);
@@ -1152,24 +1217,52 @@ internal static partial class RacesContext
                         Intersect(b, c, height, ref start, ref end, ref intersections);
                         Intersect(c, a, height, ref start, ref end, ref intersections);
                         if (intersections != 2) continue;
-                        var edge = end - start;
-                        if (Mathf.Abs(edge.x) <= 1e-6f) continue;
-                        var left = Mathf.Max(0, Mathf.CeilToInt(Column(Mathf.Min(start.x, end.x))));
-                        var right = Mathf.Min(Columns - 1, Mathf.FloorToInt(Column(Mathf.Max(start.x, end.x))));
-                        for (var column = left; column <= right; column++)
-                        {
-                            var at = (column + .5f) * BackColumnWidth - BackHalfWidth;
-                            var depth = Mathf.LerpUnclamped(start.y, end.y, (at - start.x) / edge.x);
-                            var pixel = y * Columns + column;
-                            back[pixel] = Mathf.Max(back[pixel], -depth);
-                            front[pixel] = Mathf.Max(front[pixel], depth);
-                        }
+                        TraceContour(start, end, y, back, front);
+                        if (radial != null) TraceRadialContour(start, end, y, radial);
                     }
                 }
             }
-            return [CreateContourTexture(SmoothContour(back), front)];
+            return [CreateContourTexture(SmoothContour(back), front, radial)];
 
             static float Column(float side) => (side + BackHalfWidth) / BackColumnWidth - .5f;
+
+            static void TraceContour(Vector2 start, Vector2 end, int row, float[] negative, float[] positive)
+            {
+                var width = end.x - start.x;
+                if (Mathf.Abs(width) <= 1e-6f) return;
+                var first = Mathf.Max(0, Mathf.CeilToInt(Column(Mathf.Min(start.x, end.x))));
+                var last = Mathf.Min(Columns - 1, Mathf.FloorToInt(Column(Mathf.Max(start.x, end.x))));
+                for (var column = first; column <= last; column++)
+                {
+                    var at = (column + .5f) * BackColumnWidth - BackHalfWidth;
+                    var depth = Mathf.LerpUnclamped(start.y, end.y, (at - start.x) / width);
+                    var pixel = row * Columns + column;
+                    negative[pixel] = Mathf.Max(negative[pixel], -depth);
+                    positive[pixel] = Mathf.Max(positive[pixel], depth);
+                }
+            }
+
+            static void TraceRadialContour(Vector2 start, Vector2 end, int row, float[] radii)
+            {
+                var first = Mathf.Atan2(start.y, start.x) * Columns / Turn;
+                var last = Mathf.Atan2(end.y, end.x) * Columns / Turn;
+                if (last - first > Columns / 2f) last -= Columns;
+                else if (first - last > Columns / 2f) last += Columns;
+                var edge = end - start;
+                var intercept = Cross(start, edge);
+                var segmentStart = Mathf.CeilToInt(Mathf.Min(first, last));
+                var segmentEnd = Mathf.FloorToInt(Mathf.Max(first, last));
+                for (var angle = segmentStart; angle <= segmentEnd; angle++)
+                {
+                    var column = WrapColumn(angle);
+                    var denominator = Cross(RadialDirections[column], edge);
+                    if (Mathf.Abs(denominator) <= 1e-7f) continue;
+                    var pixel = row * Columns + column;
+                    radii[pixel] = Mathf.Max(radii[pixel], intercept / denominator);
+                }
+
+                static float Cross(Vector2 a, Vector2 b) => a.x * b.y - a.y * b.x;
+            }
 
             static void Intersect(Vector3 a, Vector3 b, float height, ref Vector2 first, ref Vector2 last, ref int count)
             {
@@ -1181,20 +1274,25 @@ internal static partial class RacesContext
             }
         }
 
-        private static Texture2D CreateContourTexture(float[] back, float[] front)
+        private static Texture2D CreateContourTexture(float[] back, float[] front, float[] radial)
         {
             var format = TextureFormat.RFloat;
             var values = back;
-            if (SystemInfo.SupportsTextureFormat(TextureFormat.RGFloat))
+            var useRadial = radial != null;
+            if (useRadial || SystemInfo.SupportsTextureFormat(TextureFormat.RGFloat))
             {
-                format = TextureFormat.RGFloat;
+                format = useRadial ? TextureFormat.RGBAFloat : TextureFormat.RGFloat;
+                var stride = useRadial ? 4 : 2;
                 // Shoulder motion widens the posed front contour around the collar.
                 SmoothContour(front, 4, .003f);
-                values = new float[back.Length * 2];
+                if (useRadial) SmoothContour(radial, 2, .006f, wrap: true);
+                values = new float[back.Length * stride];
                 for (var index = 0; index < back.Length; index++)
                 {
-                    values[2 * index] = back[index];
-                    values[2 * index + 1] = front[index];
+                    var pixel = index * stride;
+                    values[pixel] = back[index];
+                    values[pixel + 1] = front[index];
+                    if (useRadial) values[pixel + 2] = radial[index];
                 }
             }
 
@@ -1202,7 +1300,8 @@ internal static partial class RacesContext
             {
                 name = "Groom equipment contours",
                 filterMode = FilterMode.Bilinear,
-                wrapMode = TextureWrapMode.Clamp
+                wrapModeU = useRadial ? TextureWrapMode.Repeat : TextureWrapMode.Clamp,
+                wrapModeV = TextureWrapMode.Clamp
             };
             try
             {
@@ -1217,7 +1316,10 @@ internal static partial class RacesContext
             }
         }
 
-        private static float[] SmoothContour(float[] contour, int radius = 2, float falloff = .008f)
+        private static int WrapColumn(int column) => (column + Columns) % Columns;
+
+        private static float[] SmoothContour(float[] contour, int radius = 2, float falloff = .008f,
+            bool wrap = false)
         {
             var vertical = new float[contour.Length];
             for (var row = 0; row < Rows; row++)
@@ -1253,12 +1355,14 @@ internal static partial class RacesContext
             }
             return contour;
 
-            static int Index(int value) => Mathf.Clamp(value, 0, Columns - 1);
+            int Index(int column) => wrap ? WrapColumn(column) : Mathf.Clamp(column, 0, Columns - 1);
         }
 
         internal void Apply(bool initializing = false)
         {
-            if (!_chest || !_profile) return;
+            var contour = _chest ? _profile : null;
+            var hasTemple = _temple.Left != Vector4.zero || _temple.Right != Vector4.zero;
+            if (!contour && !hasTemple) return;
 
             // Cloth can replace the rendered mesh after the wardrobe is attached.
             var meshChanged = false;
@@ -1276,18 +1380,18 @@ internal static partial class RacesContext
             if (!_head || !initializing && !_groom.Any(part =>
                     part.Renderer && part.Renderer.enabled && part.Renderer.isVisible)) return;
 
-            var fromWorld = _chestToField * _chest.worldToLocalMatrix;
-            var toWorld = fromWorld.inverse;
+            var fromWorld = contour ? _chestToField * _chest.worldToLocalMatrix : Matrix4x4.identity;
+            var toWorld = contour ? fromWorld.inverse : Matrix4x4.identity;
             var anatomy = _headToAnatomy * _head.worldToLocalMatrix;
             foreach (var (renderer, _, beard) in _groom)
             {
                 if (!renderer || !renderer.enabled || !initializing && !renderer.isVisible) continue;
-                Write(renderer, _profile, beard, fromWorld, toWorld, anatomy);
+                Write(renderer, contour, beard, fromWorld, toWorld, anatomy, hasTemple && !beard);
             }
         }
 
         private void Write(SkinnedMeshRenderer renderer, Texture2D profile, bool beard = false, Matrix4x4 fromWorld = default,
-            Matrix4x4 toWorld = default, Matrix4x4 anatomy = default)
+            Matrix4x4 toWorld = default, Matrix4x4 anatomy = default, bool fitTemple = false)
         {
             renderer.GetSharedMaterials(_materials);
             renderer.GetPropertyBlock(_properties);
@@ -1307,12 +1411,16 @@ internal static partial class RacesContext
             {
                 _properties.SetFloat(Enabled, profile ? 1f : 0f);
                 _properties.SetFloat(BeardMode, beard ? 1f : 0f);
+                _properties.SetVector(TempleLeft, fitTemple ? _temple.Left : Vector4.zero);
+                _properties.SetVector(TempleRight, fitTemple ? _temple.Right : Vector4.zero);
+                _properties.SetVector(TempleRange, TempleBounds);
+                _properties.SetMatrix(HeadFromWorld, anatomy);
                 _properties.SetTexture(Profile, profile ? profile : Texture2D.blackTexture);
                 if (!profile) return;
+                _properties.SetFloat(HasRadial, profile.format == TextureFormat.RGBAFloat ? 1f : 0f);
                 _properties.SetVector(ProfileGrid, new Vector4(1f / profile.width, 1f / profile.height, profile.width, profile.height));
                 _properties.SetMatrix(FromWorld, fromWorld);
                 _properties.SetMatrix(ToWorld, toWorld);
-                _properties.SetMatrix(HeadFromWorld, anatomy);
                 _properties.SetFloat(FitStart, beard ? _beardFitStart : HairFitStart);
                 _properties.SetVector(Range, new Vector4(Bottom, Top, BackHalfWidth, _hangingLength));
             }
@@ -1320,7 +1428,7 @@ internal static partial class RacesContext
 
         internal void DetachGroom()
         {
-            if (_profile)
+            if (_profile || _temple.Left != Vector4.zero || _temple.Right != Vector4.zero)
                 foreach (var (renderer, _, _) in _groom)
                     if (renderer) Write(renderer, null);
             _groom = [];
@@ -1339,6 +1447,8 @@ internal static partial class RacesContext
         {
             DetachGroom();
             ReleaseProfile();
+            _templeSource = null;
+            _temple = default;
             _materials.Clear();
             _properties.Clear();
         }

@@ -106,7 +106,8 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
                 // Reopening the same close-up would sample the animated head again
                 // and move the framing on every selection.
                 return !RacesContext.IsFaceOrGroomShape(elementCategory) ||
-                       !viewport.CanBeRotated || viewport.target != CharacterViewport.Target.HeadSlowLerp ||
+                       !viewport.CanBeRotated ||
+                       viewport.target is not (CharacterViewport.Target.Head or CharacterViewport.Target.HeadSlowLerp) ||
                        !viewport.virtualCamera || viewport.virtualCamera.Priority <= 0;
             }
 

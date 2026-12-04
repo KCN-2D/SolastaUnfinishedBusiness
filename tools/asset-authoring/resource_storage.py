@@ -290,7 +290,7 @@ def _stored_size(path, info):
 
 
 def inventory_tools(root):
-    """Report logical, unique and stored bytes for the entire tree."""
+    """Report logical, unique and stored bytes for the selected tree."""
     root=Path(root).resolve();shared={}
     def summary():
         return dict(files=0, logicalBytes=0, singleLinkBytes=0, singleLinkStoredBytes=0, links=collections.Counter())
@@ -310,13 +310,13 @@ def inventory_tools(root):
         with os.scandir(folder)as entries:
             for entry in entries:
                 path=Path(entry.path);info=entry.stat(follow_symlinks=False)
-                if getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT or path.is_symlink():
+                if getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(info.st_mode):
                     links.append(str(path.relative_to(root)));continue
-                if entry.is_dir(follow_symlinks=False):stack.append(path);continue
-                if not entry.is_file(follow_symlinks=False):continue
-                # Windows DirEntry caches st_ino=0. Path.stat supplies the stable
-                # file identity needed to count hard-linked data once.
-                info=path.stat(follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):stack.append(path);continue
+                if not stat.S_ISREG(info.st_mode):continue
+                # Windows DirEntry can omit the identity and link count.
+                if not info.st_ino or not info.st_nlink:
+                    info=path.stat(follow_symlinks=False)
                 if not info.st_ino:raise ValueError('Tool storage inventory requires stable file identities')
                 identity=None
                 if info.st_nlink == 1:
@@ -2086,6 +2086,8 @@ def main():
     parser.add_argument("--keep-accepted", type=int, default=2, choices=range(1, 11))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--inventory-only', action='store_true')
+    parser.add_argument('--inventory-directory', type=Path,
+                        help='Measure a directory within tools with --inventory-only.')
     mode.add_argument('--retired-assembly-receipts', action='store_true')
     mode.add_argument('--replay-inputs-only', action='store_true',
                       help='Record inputs still used by accepted catalogs and retained work for an archive audit.')
@@ -2095,8 +2097,14 @@ def main():
     args = parser.parse_args()
     if args.replay_inputs_only and args.apply:
         parser.error('--replay-inputs-only is read-only.')
+    if args.inventory_directory and not args.inventory_only:
+        parser.error('--inventory-directory requires --inventory-only.')
     if args.inventory_only:
-        result=inventory_tools(ROOT/'tools');write(args.output/'StorageInventory.json',result)
+        tools_root = ROOT / 'tools'
+        directory = checked_catalog_path(args.inventory_directory or tools_root)
+        if not directory.is_relative_to(tools_root) or not directory.is_dir():
+            parser.error('The inventory directory must be an existing directory inside tools.')
+        result=inventory_tools(directory);write(args.output/'StorageInventory.json',result)
         print(json.dumps({key:value for key,value in result.items()if key not in ('groups','extensions','skippedReparsePoints')}));return
     if args.retired_assembly_receipts:
         plan_retired_assembly_receipts(args.output)

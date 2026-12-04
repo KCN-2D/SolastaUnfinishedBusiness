@@ -823,6 +823,7 @@ class ResourceStorageTest(unittest.TestCase):
             os.link(original,root/'B/payload.bundle')
             with patch.object(storage,'_stored_size',side_effect=lambda _,info:info.st_size-1):
                 result=storage.inventory_tools(root)
+                subset=storage.inventory_tools(root/'A')
             self.assertEqual(result['files'],3)
             self.assertEqual(result['directories'],3)
             self.assertEqual(result['logicalBytes'],13)
@@ -835,6 +836,9 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(types['.txt'],dict(extension='.txt',files=1,logicalBytes=3,uniqueFileBytes=3,
                                                storedFileBytes=2,exclusiveStoredFileBytes=2))
             self.assertTrue(all(row['exclusiveStoredFileBytes']==0 for row in result['groups']))
+            self.assertEqual(subset['files'],1)
+            self.assertEqual(subset['storedFileBytes'],4)
+            self.assertEqual(subset['exclusiveStoredFileBytes'],0)
 
     @contextlib.contextmanager
     def owned_workspace(self,*,canonical=False):

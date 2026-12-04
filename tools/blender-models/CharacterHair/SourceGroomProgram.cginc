@@ -24,6 +24,8 @@
         float4x4 _UBGroomWardrobeFromWorld, _UBGroomWardrobeToWorld;
         float4x4 _UBGroomWardrobeHeadFromWorld;
         float4 _UBGroomWardrobeRange, _UBGroomWardrobeProfile_TexelSize;
+        float _UBGroomWardrobeHasRadial;
+        float4 _UBGroomTempleRange, _UBGroomTempleLeft, _UBGroomTempleRight;
         float _UBGroomFitStart;
         #ifdef SOURCE_GROOM_ROLE_PROOF
         float _RoleDebug, _RoleOnly;
@@ -209,52 +211,67 @@
             return float2(t * t * (3 - 2 * t), 6 * t * (1 - t) / width);
         }
 
-        void FitFrontLock(float3 position, float drop, float3 dropSlope, inout float3 offset,
+        void FitGarmentContact(float3 position, float drop, float3 dropSlope, inout float3 offset,
             inout float3 columnX, inout float3 columnY, inout float3 columnZ)
         {
             float3 fitted = position + offset;
-            if (position.z <= .004 || drop <= .014 || abs(fitted.x) >= _UBGroomWardrobeRange.z ||
+            if (drop <= .014 ||
                 fitted.y <= _UBGroomWardrobeRange.x || fitted.y >= _UBGroomWardrobeRange.y) return;
 
+            bool radial = _UBGroomWardrobeHasRadial > .5;
+            float distance = radial ? length(fitted.xz) : fitted.z;
+            if (distance <= .014 || (!radial && abs(fitted.x) >= _UBGroomWardrobeRange.z)) return;
+            const float turn = 6.28318530718;
+            float2 texel = _UBGroomWardrobeProfile_TexelSize.xy;
             float2 uv = WardrobeFieldUV(fitted.x, fitted.y);
-            float front = tex2Dlod(_UBGroomWardrobeProfile, float4(uv, 0, 0)).g;
-            float gap = front + .0045 - fitted.z;
-            if (front < .025 || gap <= 0) return;
+            float3 direction = radial ? float3(fitted.x, 0, fitted.z) / distance : float3(0, 0, 1);
+            float3 tangent = radial ? float3(-direction.z, 0, direction.x) : float3(1, 0, 0);
+            if (radial) uv.x = frac(atan2(fitted.z, fitted.x) / turn + .5 * texel.x);
+            float4 contour = tex2Dlod(_UBGroomWardrobeProfile, float4(uv, 0, 0));
+            float depth = radial ? contour.b : contour.g;
+            float gap = depth + .0045 - distance;
+            if (depth < .025 || gap <= 0) return;
 
-            // Follow the actual front of the garment below the hair's attachment.
             float2 hanging = GroomClearanceBlend(drop, .014, .034);
-            float2 anterior = GroomClearanceBlend(position.z, .004, .018);
             float2 bottom = GroomClearanceBlend(fitted.y, _UBGroomWardrobeRange.x, .027);
             float2 top = GroomClearanceBlend(_UBGroomWardrobeRange.y - fitted.y, 0, .022);
             float height = bottom.x * top.x;
-            float weight = hanging.x * anterior.x * height;
-            const float maximum = .082;
+            float weight = hanging.x * height;
+            // Follow the nearby garment surface without pulling a whole lock to the outside of a plate.
+            float2 rear = GroomClearanceBlend(-direction.z, .20, .45);
+            const float outerLimit = .019;
+            const float rearLimit = .009;
+            float maximum = lerp(outerLimit, rearLimit, rear.x);
             const float contactBand = .006;
             float contact = saturate(gap / contactBand);
             float movement = min(gap, maximum) * contact * (2 - contact);
-            offset.z += weight * movement;
+            offset += direction * (weight * movement);
 
             float3 heightSlope = (bottom.y * top.x - bottom.x * top.y) *
                 float3(columnX.y, columnY.y, columnZ.y);
-            float3 weightSlope = hanging.y * anterior.x * height * dropSlope + hanging.x * anterior.x * heightSlope;
-            weightSlope.z += hanging.x * anterior.y * height;
+            float3 weightSlope = hanging.y * height * dropSlope + hanging.x * heightSlope;
             float3 adjustment = movement * weightSlope;
+            float3 tangentSlope = float3(dot(tangent, columnX), dot(tangent, columnY), dot(tangent, columnZ));
             if (gap < maximum)
             {
-                float2 texel = _UBGroomWardrobeProfile_TexelSize.xy;
-                float sampleX = tex2Dlod(_UBGroomWardrobeProfile, float4(uv + float2(texel.x, 0), 0, 0)).g;
-                float sampleY = tex2Dlod(_UBGroomWardrobeProfile, float4(uv + float2(0, texel.y), 0, 0)).g;
-                float width = 2 * _UBGroomWardrobeRange.z * texel.x;
+                float4 nextColumn = tex2Dlod(_UBGroomWardrobeProfile, float4(uv + float2(texel.x, 0), 0, 0));
+                float4 nextRow = tex2Dlod(_UBGroomWardrobeProfile, float4(uv + float2(0, texel.y), 0, 0));
+                float width = (radial ? turn * distance : 2 * _UBGroomWardrobeRange.z) * texel.x;
                 float rowHeight = (_UBGroomWardrobeRange.y - _UBGroomWardrobeRange.x) /
                     max(_UBGroomWardrobeProfile_TexelSize.w - 1, 1);
-                float3 contourSlope = float3((sampleX - front) / width, (sampleY - front) / rowHeight, -1);
+                float acrossSlope = ((radial ? nextColumn.b : nextColumn.g) - depth) / width;
+                float heightDifference = ((radial ? nextRow.b : nextRow.g) - depth) / rowHeight;
+                float3 contourSlope = tangent * acrossSlope + float3(0, heightDifference, 0) - direction;
                 float contactSlope = contact * (4 - 3 * contact);
                 adjustment += weight * contactSlope * float3(dot(contourSlope, columnX), dot(contourSlope, columnY),
                     dot(contourSlope, columnZ));
             }
-            columnX.z += adjustment.x;
-            columnY.z += adjustment.y;
-            columnZ.z += adjustment.z;
+            else if (radial)
+                adjustment += weight * (outerLimit - rearLimit) * rear.y * (tangent.z / distance) * tangentSlope;
+            float turnAmount = radial ? weight * movement / distance : 0;
+            columnX += direction * adjustment.x + tangent * (turnAmount * tangentSlope.x);
+            columnY += direction * adjustment.y + tangent * (turnAmount * tangentSlope.y);
+            columnZ += direction * adjustment.z + tangent * (turnAmount * tangentSlope.z);
         }
 
         void FitHangingGroom(inout SourceGroomVertex groom, float3 position, float headY, bool beard)
@@ -269,16 +286,19 @@
             const float start = .018;
             const float rise = .062;
             const float core = .047;
-            float lengthScale = beard ? .20 : .20 + .035 * saturate(_UBGroomWardrobeDrape) +
+            float2 rear = GroomClearanceBlend(-position.z, .015, .055);
+            float rearLength = .155 + .035 * saturate(_UBGroomWardrobeDrape) +
                 .025 * saturate(_UBGroomWardrobeShoulderLift);
+            float lengthScale = beard ? .10 : .045 + rearLength * rear.x;
             float reach = (beard ? .154 : .168) - start;
             float fraction = saturate((drop - start) / reach);
             float coverage = fraction * fraction * (3 - 2 * fraction);
             float coverageSlope = 6 * fraction * (1 - fraction) / reach;
             float inverseRadius = rsqrt(dot(position.xz, position.xz) + core * core);
-            float retreat = beard ? .020 : .026;
+            float retreat = beard ? .002 : .006 + .011 * rear.x;
             float inset = retreat * coverage * inverseRadius;
-            float lift = lengthScale * (drop < rise ? .5 * drop * drop / rise : drop - .5 * rise);
+            float lengthCurve = drop < rise ? .5 * drop * drop / rise : drop - .5 * rise;
+            float lift = lengthScale * lengthCurve;
             float3 across = float3(.76 * position.x, 0, position.z);
             float3 offset = float3(-across.x * inset, lift, -across.z * inset);
 
@@ -287,10 +307,15 @@
             float3 insetSlope = retreat * inverseRadius *
                 (coverageSlope * dropSlope - coverage * inverseRadius * inverseRadius * float3(position.x, 0, position.z));
             float3 liftSlope = lengthScale * min(1, drop / rise) * dropSlope;
+            if (!beard)
+            {
+                insetSlope.z -= .011 * rear.y * coverage * inverseRadius;
+                liftSlope.z -= rearLength * rear.y * lengthCurve;
+            }
             float3 columnX = float3(1 - .76 * inset, liftSlope.x, 0) - across * insetSlope.x;
             float3 columnY = float3(0, 1 + liftSlope.y, 0) - across * insetSlope.y;
             float3 columnZ = float3(0, liftSlope.z, 1 - inset) - across * insetSlope.z;
-            if (!beard) FitFrontLock(position, drop, dropSlope, offset, columnX, columnY, columnZ);
+            FitGarmentContact(position, drop, dropSlope, offset, columnX, columnY, columnZ);
             groom.vertex.xyz += mul((float3x3)unity_WorldToObject,
                 mul((float3x3)_UBGroomWardrobeToWorld, offset));
             float3 normal = mul(UnityObjectToWorldNormal(groom.normal), (float3x3)_UBGroomWardrobeToWorld);
@@ -304,13 +329,41 @@
             groom.tangent.xyz = SourceGroomSafeNormal(mul((float3x3)unity_WorldToObject, tangent));
         }
 
+        void FitTempleRoot(inout SourceGroomVertex groom, float3 head)
+        {
+            float side = head.x < 0 ? -1 : 1;
+            float4 surface = side < 0 ? _UBGroomTempleLeft : _UBGroomTempleRight;
+            if (surface.x <= 0 || abs(head.x) < 1.6) return;
+            float4 range = _UBGroomTempleRange;
+            float cover = smoothstep(range.x - .18, range.x + .19, head.y) *
+                (1 - smoothstep(range.y + .12, range.y + .48, head.y)) *
+                smoothstep(range.z - .33, range.z + .02, head.z) *
+                (1 - smoothstep(range.w - .09, range.w + .19, head.z));
+            if (cover <= 0) return;
+
+            float y = saturate((head.y - range.x) / (range.y - range.x));
+            float z = saturate((head.z - range.z) / (range.w - range.z));
+            float skin = lerp(lerp(surface.x, surface.y, z), lerp(surface.z, surface.w, z), y);
+            float gap = side * head.x - skin;
+            // Shape the attachment in the live head frame, including free cloth vertices near the root.
+            float lift = clamp(.074 - gap, 0, .19) * smoothstep(-.29, -.13, gap);
+            float seat = clamp(gap - .24, 0, .18) * (1 - smoothstep(.59, .81, gap));
+            float3 axis = _UBGroomWardrobeHeadFromWorld[0].xyz;
+            float3 delta = axis * (side * cover * (lift - seat) / max(dot(axis, axis), 1e-6));
+            groom.vertex.xyz += mul((float3x3)unity_WorldToObject, delta);
+        }
+
         void FitEquipment(inout SourceGroomVertex groom)
         {
-            if (_UBGroomWardrobe == 0 || _UBGroomFitStart >= 0) return;
+            bool fitTemple = _UBGroomTempleLeft.x > 0 || _UBGroomTempleRight.x > 0;
+            bool fitWardrobe = _UBGroomWardrobe != 0 && _UBGroomFitStart < 0;
+            if (!fitTemple && !fitWardrobe) return;
             float4 world = mul(unity_ObjectToWorld, groom.vertex);
+            float3 head = mul(_UBGroomWardrobeHeadFromWorld, world).xyz;
+            if (fitTemple) FitTempleRoot(groom, head);
+            if (!fitWardrobe) return;
             float3 position = mul(_UBGroomWardrobeFromWorld, world).xyz;
-            float headY = mul(_UBGroomWardrobeHeadFromWorld, world).y;
-            FitHangingGroom(groom, position, headY, _UBGroomWardrobeBeard > .5);
+            FitHangingGroom(groom, position, head.y, _UBGroomWardrobeBeard > .5);
         }
 
         float3 SourceGroomBackFaceNormal(float3 normal, float3 support, float3 view, float facing)
