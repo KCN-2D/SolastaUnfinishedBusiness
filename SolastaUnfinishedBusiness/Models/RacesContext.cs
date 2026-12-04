@@ -6037,8 +6037,9 @@ internal static partial class RacesContext
                 var dependency = dependencies.TryGetValue(skin, out var pairs)
                     ? string.Join("|", pairs.OrderBy(value => value, StringComparer.Ordinal))
                     : string.Empty;
-                var retained = RetainDerivedData("skin-joint:6:" + skin.Fingerprint + ":" + CharacterModelFingerprint(baseline) + ":" +
-                    (frameRepair.Normals != null) + ":" + dependency, () =>
+                var key = "skin-joint:6:" + skin.Fingerprint + ":" + CharacterModelFingerprint(baseline) + ":" +
+                          (frameRepair.Normals != null) + ":" + dependency;
+                var retained = RetainDerivedData(key, () =>
                 {
                     Mesh readable = null, owned = null;
                     try
@@ -6108,7 +6109,7 @@ internal static partial class RacesContext
                 var replacement = (Mesh)retained[0];
                 if (row.Value.Count == 0)
                 {
-                    skin.SetAuthored(replacement);
+                    skin.SetAuthored(replacement, key);
                     continue;
                 }
                 var boundarySource = retained.Length == 1 ? baseline : (Mesh)retained[1];
@@ -6135,7 +6136,7 @@ internal static partial class RacesContext
                     binding?.RendererToPrefab ?? Matrix4x4.identity, sourceTangents, vertices,
                     boundarySource, declared, nativeFrame >= 0 ? boundarySource.GetBlendShapeName(nativeFrame) : null,
                     positionOverrides, null, declaredBlendShapePositions, skinEncodingSource: binding, authoredBase: binding?.AuthoredBase);
-                skin.SetAuthored(replacement);
+                skin.SetAuthored(replacement, key);
             }
             return;
 

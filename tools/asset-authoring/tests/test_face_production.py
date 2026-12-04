@@ -126,6 +126,38 @@ class FaceProductionContracts(unittest.TestCase):
         self.assertFalse(surface.preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True))
         self.assertTrue(surface.preserves_lower_face_silhouettes(front_after, front_before, height, front_profile=True))
 
+    def test_jaw_proportion_recovery_moves_the_subdivision_with_native_controls(self):
+        surface, art = build.source_owner()
+        x, z = np.meshgrid(np.linspace(-.02, .02, 5), np.linspace(-.055, -.015, 5))
+        native = np.column_stack((x.ravel(), np.full(x.size, -.02), z.ravel()))
+        count = len(native)
+        triangles = []
+        for row in range(4):
+            for column in range(4):
+                corner = row * 5 + column
+                for face in ((corner, corner + 1, corner + 5), (corner + 6, corner + 5, corner + 1)):
+                    if {11, 12}.issubset(face):
+                        shared = next(i for i in range(3) if {face[i], face[(i+1) % 3]} == {11, 12})
+                        first, second, other = np.roll(face, -shared)
+                        triangles.extend(((first, count, other), (count, second, other)))
+                    else:
+                        triangles.append(face)
+        triangles = np.asarray(triangles)
+        prepared = native.copy()
+        prepared[[11, 12, 13], 1] += .004
+        prepared = np.vstack((prepared, prepared[[11, 12]].mean(axis=0)))
+        groups = art.weld_groups(prepared)
+        topology = surface.facial_surface_topology(triangles, groups)
+        mobility = np.ones(len(prepared))
+        mobility[13] = 0.
+
+        corrected = surface.restore_lower_face_controls(native, prepared, triangles, topology, groups,
+                                                          mobility, np.zeros(3), .06)
+
+        np.testing.assert_allclose(corrected[[11, 12]], native[[11, 12]], atol=1.e-10)
+        self.assertLess(corrected[count, 1], prepared[count, 1] - .001)
+        np.testing.assert_array_equal(corrected[[0, 13, 24]], prepared[[0, 13, 24]])
+
     def test_character_scene_header_accepts_blender_compression(self):
         from compression import zstd
 

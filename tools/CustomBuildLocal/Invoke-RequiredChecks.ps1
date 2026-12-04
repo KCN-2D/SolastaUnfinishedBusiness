@@ -178,8 +178,10 @@ try {
         $zipPath = Join-Path $script:GameTestBuildRoot 'SolastaUnfinishedBusiness.zip'
         $formalOutput = Join-Path $script:GameTestBuildRoot 'Output/SolastaUnfinishedBusiness'
         $cachedSourceCurrent = $cached -and $cached.status -eq 'PASS' -and (Test-GtSourceContent $cached.source $environment.source)
+        $lastCompleted = Get-GtLastCompletedBuild (Join-Path $script:GameTestArtifactRoot 'LastCompletedBuild.json') '' ([datetime]::UtcNow)
         $candidates = @(if ($cachedSourceCurrent) { $cached.buildDirectory }
-            if (-not $cachedSourceCurrent -or $cached.buildDirectory -ine $plan.buildDirectory) { $plan.buildDirectory })
+            if ($lastCompleted) { $lastCompleted.path }
+            $plan.buildDirectory) | Select-Object -Unique
         $build = $null
         foreach ($directory in $candidates) {
             if (-not $directory -or -not [IO.File]::Exists((Join-Path $directory 'Build.json'))) { continue }

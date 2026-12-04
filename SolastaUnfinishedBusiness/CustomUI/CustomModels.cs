@@ -4315,22 +4315,31 @@ public static class CustomModels
                 var authored = binding.AuthoredBase; var count = original.vertexCount;
                 var shapeCount = original.blendShapeCount;
                 if (!authored || !authored.isReadable || authored.vertexCount != count || binding.Vertices.Length < count ||
-                    original.subMeshCount != authored.subMeshCount || !original.bindposes.SequenceEqual(authored.bindposes) ||
-                    !original.boneWeights.SequenceEqual(authored.boneWeights) || shapeCount != authored.blendShapeCount)
+                    original.subMeshCount != authored.subMeshCount || shapeCount != authored.blendShapeCount)
+                    throw new InvalidOperationException("An authored base has no exact native topology, skin and physical source layout.");
+                using var buffers = SurfaceValidationBuffers.Rent(count);
+                original.GetBindposes(buffers.SourcePoses); authored.GetBindposes(buffers.TargetPoses);
+                original.GetBoneWeights(buffers.SourceWeights); authored.GetBoneWeights(buffers.TargetWeights);
+                if (!buffers.SourcePoses.SequenceEqual(buffers.TargetPoses) || !buffers.SourceWeights.SequenceEqual(buffers.TargetWeights))
                     throw new InvalidOperationException("An authored base has no exact native topology, skin and physical source layout.");
                 var proofOwner = binding.SkinEncodingSource;
                 var cache = proofOwner.CacheAuthoredBaseValidation && ReferenceEquals(proofOwner.AuthoredBase, authored);
                 if (cache && proofOwner.BaseProof?.Matches(original, authored, binding) == true) return;
                 RacesContext.ReadNativeRestMesh(original, source =>
                 {
-                    var positions = source.vertices; var normals = source.normals; var tangents = binding.SourceTangents;
-                    var targetPositions = authored.vertices; var targetNormals = authored.normals; var targetTangents = authored.tangents;
-                    if (positions.Length != count || normals.Length != count || tangents.Length != count ||
-                        targetPositions.Length != count || targetNormals.Length != count || targetTangents.Length != count)
+                    var positions = buffers.SourceVectors; var normals = buffers.SourceNormalVectors; var tangents = binding.SourceTangents;
+                    var targetPositions = buffers.TargetVectors; var targetNormals = buffers.TargetNormalVectors; var targetTangents = buffers.TargetAttributes;
+                    source.GetVertices(positions); source.GetNormals(normals);
+                    authored.GetVertices(targetPositions); authored.GetNormals(targetNormals); authored.GetTangents(targetTangents);
+                    if (positions.Count != count || normals.Count != count || tangents.Length != count ||
+                        targetPositions.Count != count || targetNormals.Count != count || targetTangents.Count != count)
                         throw new InvalidOperationException("An authored base has incomplete geometric frames.");
                     for (var slot = 0; slot < source.subMeshCount; slot++)
-                        if (source.GetTopology(slot) != authored.GetTopology(slot) || !source.GetIndices(slot).SequenceEqual(authored.GetIndices(slot)))
+                    {
+                        source.GetIndices(buffers.SourceIndices, slot); authored.GetIndices(buffers.TargetIndices, slot);
+                        if (source.GetTopology(slot) != authored.GetTopology(slot) || !buffers.SourceIndices.SequenceEqual(buffers.TargetIndices))
                             throw new InvalidOperationException("An authored base changed native submesh topology.");
+                    }
                     for (var index = 0; index < count; index++)
                     {
                         var vertex = binding.Vertices[index];
@@ -4358,7 +4367,7 @@ public static class CustomModels
                             !SameSurface(Transfer(vertex.Normal), targetNormals[index]) || !SameSurface(Transfer(vertex.Tangent), (Vector3)targetTangents[index]))
                             throw new InvalidOperationException("An authored base differs from its declared native frame reconstruction.");
                     }
-                    var a = new List<Vector4>(); var b = new List<Vector4>();
+                    var a = buffers.SourceAttributes; var b = buffers.TargetAttributes;
                     for (var channel = 0; channel < 8; channel++)
                     {
                         source.GetUVs(channel, a); authored.GetUVs(channel, b);
@@ -4367,13 +4376,14 @@ public static class CustomModels
                             authored.GetVertexAttributeDimension((VertexAttribute)((int)VertexAttribute.TexCoord0 + channel)))
                             throw new InvalidOperationException("An authored base changed a native UV channel.");
                     }
-                    if (!source.colors.SequenceEqual(authored.colors)) throw new InvalidOperationException("An authored base changed native colours.");
+                    source.GetColors(buffers.SourceColors); authored.GetColors(buffers.TargetColors);
+                    if (!buffers.SourceColors.SequenceEqual(buffers.TargetColors)) throw new InvalidOperationException("An authored base changed native colours.");
                     return true;
                 });
                 if (shapeCount > 0)
                 {
-                    var sp = new Vector3[count]; var sn = new Vector3[count]; var st = new Vector3[count];
-                    var tp = new Vector3[count]; var tn = new Vector3[count]; var tt = new Vector3[count];
+                    var sp = buffers.SourcePositions; var sn = buffers.SourceNormals; var st = buffers.SourceTangents;
+                    var tp = buffers.TargetPositions; var tn = buffers.TargetNormals; var tt = buffers.TargetTangents;
                     for (var channel = 0; channel < shapeCount; channel++)
                     {
                         var frames = original.GetBlendShapeFrameCount(channel);
@@ -4415,11 +4425,16 @@ public static class CustomModels
             private static void ValidateSurfaceSources(Mesh original, Mesh authored, SurfaceBinding binding, int supplementalExpressions)
             {
                 var nativeCount = original.vertexCount;
-                if (nativeCount <= 0 || binding.Vertices.Length < nativeCount || authored.vertexCount != binding.Vertices.Length ||
-                    !(binding.PaletteAdditions is { Length: > 0 }
-                        ? authored.bindposes.Length == original.bindposes.Length + binding.PaletteAdditions.Length &&
-                          original.bindposes.SequenceEqual(authored.bindposes.Take(original.bindposes.Length))
-                        : original.bindposes.SequenceEqual(authored.bindposes)) || binding.SourceTangents.Length != nativeCount)
+                var targetCount = authored.vertexCount;
+                if (nativeCount <= 0 || binding.Vertices.Length < nativeCount || targetCount != binding.Vertices.Length ||
+                    binding.SourceTangents.Length != nativeCount)
+                    throw new InvalidOperationException("A multi-source surface changed its native prefix or bind poses.");
+                using var buffers = SurfaceValidationBuffers.Rent(targetCount);
+                original.GetBindposes(buffers.SourcePoses); authored.GetBindposes(buffers.TargetPoses);
+                if (!(binding.PaletteAdditions is { Length: > 0 }
+                        ? buffers.TargetPoses.Count == buffers.SourcePoses.Count + binding.PaletteAdditions.Length &&
+                          buffers.SourcePoses.SequenceEqual(buffers.TargetPoses.Take(buffers.SourcePoses.Count))
+                        : buffers.SourcePoses.SequenceEqual(buffers.TargetPoses)))
                     throw new InvalidOperationException("A multi-source surface changed its native prefix or bind poses.");
                 for (var index = 0; index < binding.Vertices.Length; index++)
                 {
@@ -4447,11 +4462,12 @@ public static class CustomModels
                 }
                 RacesContext.ReadNativeRestMesh(original, readable =>
                 {
-                    var positions = readable.vertices; var normals = readable.normals;
-                    var tangents = binding.SourceTangents;
-                    var targetPositions = authored.vertices; var targetNormals = authored.normals; var targetTangents = authored.tangents;
-                    if (positions.Length != nativeCount || normals.Length != nativeCount || targetPositions.Length != authored.vertexCount ||
-                        targetNormals.Length != authored.vertexCount || targetTangents.Length != authored.vertexCount)
+                    var positions = buffers.SourceVectors; var normals = buffers.SourceNormalVectors; var tangents = binding.SourceTangents;
+                    var targetPositions = buffers.TargetVectors; var targetNormals = buffers.TargetNormalVectors; var targetTangents = buffers.TargetAttributes;
+                    readable.GetVertices(positions); readable.GetNormals(normals);
+                    authored.GetVertices(targetPositions); authored.GetNormals(targetNormals); authored.GetTangents(targetTangents);
+                    if (positions.Count != nativeCount || normals.Count != nativeCount || targetPositions.Count != targetCount ||
+                        targetNormals.Count != targetCount || targetTangents.Count != targetCount)
                         throw new InvalidOperationException("A multi-source surface has incomplete geometric frames.");
                     for (var index = 0; index < binding.Vertices.Length; index++)
                     {
@@ -4489,29 +4505,35 @@ public static class CustomModels
                     }
                     // V2 appends samples; every original UV/color sample remains owned
                     // by the immutable native prefix, independent of the new topology.
-                    var sourceUv = new List<Vector4>(); var targetUv = new List<Vector4>();
+                    var sourceUv = buffers.SourceAttributes; var targetUv = buffers.TargetAttributes;
                     for (var channel = 0; channel < 8; channel++)
                     {
                         readable.GetUVs(channel, sourceUv); authored.GetUVs(channel, targetUv);
                         if (sourceUv.Count == 0 && targetUv.Count == 0) continue;
-                        if (sourceUv.Count != nativeCount || targetUv.Count != authored.vertexCount ||
+                        if (sourceUv.Count != nativeCount || targetUv.Count != targetCount ||
                             readable.GetVertexAttributeDimension((VertexAttribute)((int)VertexAttribute.TexCoord0 + channel)) !=
                             authored.GetVertexAttributeDimension((VertexAttribute)((int)VertexAttribute.TexCoord0 + channel)) ||
                             sourceUv.Where((value, index) => !value.Equals(targetUv[index])).Any())
                             throw new InvalidOperationException("A multi-source surface changed a native UV sample or channel.");
                     }
-                    var colors = readable.colors; var targetColors = authored.colors;
-                    if (colors.Length != 0 || targetColors.Length != 0)
-                        if (colors.Length != nativeCount || targetColors.Length != authored.vertexCount ||
+                    var colors = buffers.SourceColors; var targetColors = buffers.TargetColors;
+                    readable.GetColors(colors); authored.GetColors(targetColors);
+                    if (colors.Count != 0 || targetColors.Count != 0)
+                        if (colors.Count != nativeCount || targetColors.Count != targetCount ||
                             colors.Where((value, index) => !value.Equals(targetColors[index])).Any())
                             throw new InvalidOperationException("A multi-source surface changed a native color sample.");
                     return true;
                 });
-                if (original.blendShapeCount + supplementalExpressions != authored.blendShapeCount)
+                var shapeCount = original.blendShapeCount;
+                if (shapeCount + supplementalExpressions != authored.blendShapeCount)
                     throw new InvalidOperationException("A multi-source surface changed its native physical channels.");
-                var sourcePosition = new Vector3[nativeCount]; var sourceNormal = new Vector3[nativeCount]; var sourceTangent = new Vector3[nativeCount];
-                var targetPosition = new Vector3[authored.vertexCount]; var targetNormal = new Vector3[authored.vertexCount]; var targetTangent = new Vector3[authored.vertexCount];
-                for (var shape = 0; shape < original.blendShapeCount; shape++)
+                if (shapeCount == 0) return;
+
+                using var nativeBuffers = nativeCount == targetCount ? null : SurfaceValidationBuffers.Rent(nativeCount);
+                var sourceFrame = nativeBuffers ?? buffers;
+                var sourcePosition = sourceFrame.SourcePositions; var sourceNormal = sourceFrame.SourceNormals; var sourceTangent = sourceFrame.SourceTangents;
+                var targetPosition = buffers.TargetPositions; var targetNormal = buffers.TargetNormals; var targetTangent = buffers.TargetTangents;
+                for (var shape = 0; shape < shapeCount; shape++)
                 {
                     var frames = original.GetBlendShapeFrameCount(shape);
                     if (original.GetBlendShapeName(shape) != authored.GetBlendShapeName(shape) || frames != authored.GetBlendShapeFrameCount(shape))
@@ -4523,7 +4545,7 @@ public static class CustomModels
                             throw new InvalidOperationException("A multi-source surface changed its physical frame weight.");
                         original.GetBlendShapeFrameVertices(shape, frame, sourcePosition, sourceNormal, sourceTangent);
                         authored.GetBlendShapeFrameVertices(shape, frame, targetPosition, targetNormal, targetTangent);
-                        for (var index = 0; index < authored.vertexCount; index++)
+                        for (var index = 0; index < targetCount; index++)
                         {
                             if (!Finite(targetPosition[index]) || !Finite(targetNormal[index]) || !Finite(targetTangent[index]) ||
                                 index < nativeCount && (!sourcePosition[index].Equals(targetPosition[index]) ||
@@ -4544,10 +4566,10 @@ public static class CustomModels
             {
                 if (names == null || names.Length == 0 || names.Length > mesh.blendShapeCount)
                     throw new InvalidOperationException("A supplemental expression has no declared frame.");
-                var positions = new Vector3[mesh.vertexCount];
-                var normals = new Vector3[mesh.vertexCount];
-                var tangents = new Vector3[mesh.vertexCount];
-                var protectedVertices = boundary == null ? null : new HashSet<int>(boundary);
+                using var buffers = SurfaceValidationBuffers.Rent(mesh.vertexCount);
+                var positions = buffers.TargetPositions;
+                var normals = buffers.TargetNormals;
+                var tangents = buffers.TargetTangents;
                 for (var offset = 0; offset < names.Length; offset++)
                 {
                     var index = mesh.blendShapeCount - names.Length + offset;
@@ -4556,26 +4578,30 @@ public static class CustomModels
                         throw new InvalidOperationException("A supplemental expression changed the native frame layout.");
                     mesh.GetBlendShapeFrameVertices(index, 0, positions, normals, tangents);
                     for (var vertex = 0; vertex < positions.Length; vertex++)
-                        if (!Finite(positions[vertex]) || !Finite(normals[vertex]) || !Finite(tangents[vertex]) ||
-                            protectedVertices?.Contains(vertex) == true &&
-                            (!positions[vertex].Equals(Vector3.zero) || !normals[vertex].Equals(Vector3.zero) ||
-                             !tangents[vertex].Equals(Vector3.zero)))
+                        if (!Finite(positions[vertex]) || !Finite(normals[vertex]) || !Finite(tangents[vertex]))
+                            throw new InvalidOperationException("A supplemental expression contains a nonfinite sample.");
+                    if (boundary == null) continue;
+                    foreach (var vertex in boundary)
+                        if ((uint)vertex >= (uint)positions.Length || !positions[vertex].Equals(Vector3.zero) ||
+                            !normals[vertex].Equals(Vector3.zero) || !tangents[vertex].Equals(Vector3.zero))
                             throw new InvalidOperationException("A supplemental expression invalidated a protected boundary.");
                 }
             }
 
-            private sealed class BoundaryValidationBuffers(int vertexCount) : IDisposable
+            private sealed class SurfaceValidationBuffers(int vertexCount) : IDisposable
             {
                 private const int MaximumRetainedVertices = 65536;
                 private const int MaximumRetainedBuffers = 8;
 
-                [ThreadStatic] private static List<BoundaryValidationBuffers> _available;
+                [ThreadStatic] private static List<SurfaceValidationBuffers> _available;
                 [ThreadStatic] private static int _retainedVertices;
 
                 private readonly int _vertexCount = vertexCount;
                 internal readonly List<Matrix4x4> OriginalPoses = [], SourcePoses = [], TargetPoses = [];
                 internal readonly List<Vector3> SourceVectors = [], TargetVectors = [];
+                internal readonly List<Vector3> SourceNormalVectors = [], TargetNormalVectors = [];
                 internal readonly List<Vector4> SourceAttributes = [], TargetAttributes = [];
+                internal readonly List<Color> SourceColors = [], TargetColors = [];
                 internal readonly List<BoneWeight> SourceWeights = [], TargetWeights = [];
                 internal readonly List<int> SourceIndices = [], TargetIndices = [];
                 private Vector3[] _sourcePositions, _sourceNormals, _sourceTangents;
@@ -4588,7 +4614,7 @@ public static class CustomModels
                 internal Vector3[] TargetNormals => _targetNormals ??= new Vector3[_vertexCount];
                 internal Vector3[] TargetTangents => _targetTangents ??= new Vector3[_vertexCount];
 
-                internal static BoundaryValidationBuffers Rent(int count)
+                internal static SurfaceValidationBuffers Rent(int count)
                 {
                     if (_available != null)
                         for (var index = _available.Count - 1; index >= 0; index--)
@@ -4599,7 +4625,7 @@ public static class CustomModels
                             _retainedVertices -= count;
                             return buffers;
                         }
-                    return new BoundaryValidationBuffers(count);
+                    return new SurfaceValidationBuffers(count);
                 }
 
                 public void Dispose()
@@ -4607,7 +4633,7 @@ public static class CustomModels
                     if (_vertexCount > MaximumRetainedVertices) return;
                     if (SourceIndices.Capacity > 6 * MaximumRetainedVertices ||
                         TargetIndices.Capacity > 6 * MaximumRetainedVertices) return;
-                    _available ??= new List<BoundaryValidationBuffers>();
+                    _available ??= new List<SurfaceValidationBuffers>();
                     while (_available.Count >= MaximumRetainedBuffers ||
                            _retainedVertices + _vertexCount > MaximumRetainedVertices)
                     {
@@ -4625,7 +4651,7 @@ public static class CustomModels
                 if (!source) throw new InvalidOperationException("A boundary attachment has no source mesh.");
                 var vertexCount = source.vertexCount;
                 var submeshCount = source.subMeshCount;
-                using var buffers = BoundaryValidationBuffers.Rent(vertexCount);
+                using var buffers = SurfaceValidationBuffers.Rent(vertexCount);
                 original.GetBindposes(buffers.OriginalPoses);
                 source.GetBindposes(buffers.SourcePoses);
                 authored.GetBindposes(buffers.TargetPoses);

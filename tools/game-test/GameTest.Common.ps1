@@ -105,67 +105,225 @@ namespace SolastaUB.Tools {
                 WriteLow, WriteHigh, Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
 
             public string Key { get { return Volume.ToString("X8") + IndexHigh.ToString("X8") + IndexLow.ToString("X8"); } }
+            public long Index { get { return ((long)IndexHigh << 32) | IndexLow; } }
         }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DirectoryEntry {
+            public uint NextOffset, Index;
+            public long Creation, Access, Write, Change, Length, Allocation;
+            public uint Attributes, NameBytes, EaSize;
+            public byte ShortNameLength;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 12)]
+            public string ShortName;
+            public long FileId;
+            public char Name;
+        }
+
+        private struct FileKey : IEquatable<FileKey> {
+            private readonly uint volume;
+            private readonly long index;
+
+            public FileKey(uint volume, long index) {
+                this.volume = volume;
+                this.index = index;
+            }
+
+            public bool Equals(FileKey other) { return volume == other.volume && index == other.index; }
+            public override bool Equals(object other) { return other is FileKey && Equals((FileKey)other); }
+            public override int GetHashCode() { return unchecked((int)volume * 397 ^ index.GetHashCode()); }
+        }
+
+        private const int DirectoryBufferSize = 64 * 1024;
+        private static readonly int NameOffset = (int)Marshal.OffsetOf(typeof(DirectoryEntry), "Name");
+        private static readonly int NameBytesOffset = (int)Marshal.OffsetOf(typeof(DirectoryEntry), "NameBytes");
+        private static readonly int AttributesOffset = (int)Marshal.OffsetOf(typeof(DirectoryEntry), "Attributes");
+        private static readonly int LengthOffset = (int)Marshal.OffsetOf(typeof(DirectoryEntry), "Length");
+        private static readonly int FileIdOffset = (int)Marshal.OffsetOf(typeof(DirectoryEntry), "FileId");
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileIdentity identity);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int informationClass,
+            IntPtr buffer, int size);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+            IntPtr security, FileMode mode, uint flags, IntPtr template);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern uint GetCompressedFileSizeW(string path, out uint high);
         [DllImport("kernel32.dll")]
         private static extern void SetLastError(uint error);
 
-        internal static FileIdentity Identify(FileStream input) {
+        internal static FileIdentity Identify(FileStream input) { return Identify(input.SafeFileHandle); }
+
+        private static FileIdentity Identify(SafeFileHandle handle) {
             FileIdentity identity;
-            if (!GetFileInformationByHandle(input.SafeFileHandle, out identity))
+            if (!GetFileInformationByHandle(handle, out identity))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return identity;
         }
 
         private long unsharedBytes;
-        private readonly Dictionary<string, long> shared = new Dictionary<string, long>();
+        private readonly Dictionary<FileKey, long> files = new Dictionary<FileKey, long>();
 
         public static FileStorage Measure(string[] roots, string[] excluded) {
             var result = new FileStorage();
-            var omissions = new HashSet<string>(excluded, StringComparer.OrdinalIgnoreCase);
-            var pending = new Stack<string>(roots);
+            var omissions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in excluded) omissions.Add(Path.GetFullPath(path));
+            foreach (var path in roots) {
+                var root = Path.GetFullPath(path);
+                if (omissions.Contains(root)) continue;
+                var attributes = File.GetAttributes(root);
+                AssertPlain(root, attributes);
+                var volume = Path.GetPathRoot(root);
+                if ((attributes & FileAttributes.Directory) != 0 && !volume.StartsWith(@"\\") &&
+                    new DriveInfo(volume).DriveFormat == "NTFS")
+                    result.MeasureNtfs(root, omissions);
+                else
+                    result.MeasureByHandle(root, omissions);
+            }
+            return result;
+        }
+
+        private static void AssertPlain(string path, FileAttributes attributes) {
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("A storage path is a reparse point: " + path);
+        }
+
+        private void MeasureNtfs(string root, HashSet<string> omissions) {
+            const uint listDirectory = 0x0001;
+            const uint directoryHandleFlags = 0x02200000; // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            const int fileIdBothDirectoryInfo = 10;
+            const int noMoreFiles = 18;
+            var pending = new Stack<string>();
+            pending.Push(root);
+            var buffer = Marshal.AllocHGlobal(DirectoryBufferSize);
+            try {
+                while (pending.Count > 0) {
+                    var directory = pending.Pop();
+                    using (var handle = CreateFileW(LongPath(directory), listDirectory,
+                        FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero, FileMode.Open,
+                        directoryHandleFlags, IntPtr.Zero)) {
+                        if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error(), directory);
+                        var identity = Identify(handle);
+                        AssertPlain(directory, (FileAttributes)identity.Attributes);
+                        while (GetFileInformationByHandleEx(handle, fileIdBothDirectoryInfo, buffer, DirectoryBufferSize)) {
+                            int position = 0;
+                            while (true) {
+                                var entry = IntPtr.Add(buffer, position);
+                                var next = Marshal.ReadInt32(entry);
+                                var nameBytes = Marshal.ReadInt32(entry, NameBytesOffset);
+                                var limit = next == 0 ? DirectoryBufferSize - position : next;
+                                if (nameBytes <= 0 || (nameBytes & 1) != 0 ||
+                                    limit > DirectoryBufferSize - position || nameBytes > limit - NameOffset)
+                                    throw new IOException("Invalid directory entry: " + directory);
+                                var name = Marshal.PtrToStringUni(IntPtr.Add(entry, NameOffset), nameBytes / 2);
+                                if (name != "." && name != "..") {
+                                    var path = Path.Combine(directory, name);
+                                    if (!omissions.Contains(path)) {
+                                        var attributes = (FileAttributes)Marshal.ReadInt32(entry, AttributesOffset);
+                                        AssertPlain(path, attributes);
+                                        if ((attributes & FileAttributes.Directory) != 0)
+                                            pending.Push(path);
+                                        else
+                                            Include(path, attributes, identity.Volume, Marshal.ReadInt64(entry, FileIdOffset),
+                                                Marshal.ReadInt64(entry, LengthOffset));
+                                    }
+                                }
+                                if (next == 0) break;
+                                position += next;
+                            }
+                        }
+                        var error = Marshal.GetLastWin32Error();
+                        if (error != noMoreFiles) throw new Win32Exception(error, directory);
+                    }
+                }
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        private void MeasureByHandle(string root, HashSet<string> omissions) {
+            var pending = new Stack<string>();
+            pending.Push(root);
             while (pending.Count > 0) {
                 var path = pending.Pop();
                 if (omissions.Contains(path)) continue;
                 var attributes = File.GetAttributes(path);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("A storage path is a reparse point: " + path);
+                AssertPlain(path, attributes);
                 if ((attributes & FileAttributes.Directory) != 0) {
                     foreach (var entry in Directory.EnumerateFileSystemEntries(path)) pending.Push(entry);
                     continue;
                 }
                 using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
                     var identity = Identify(stream);
-                    var key = identity.Links > 1 ? identity.Key : null;
-                    if (key != null && result.shared.ContainsKey(key)) continue;
-                    var size = ((long)identity.SizeHigh << 32) | identity.SizeLow;
-                    if ((attributes & (FileAttributes.Compressed | FileAttributes.SparseFile)) != 0) {
-                        uint high;
-                        SetLastError(0);
-                        var low = GetCompressedFileSizeW(@"\\?\" + path, out high);
-                        var error = Marshal.GetLastWin32Error();
-                        if (low == uint.MaxValue && error != 0) throw new Win32Exception(error);
-                        size = ((long)high << 32) | low;
-                    }
-                    if (key != null) result.shared.Add(key, size);
-                    else result.unsharedBytes += size;
+                    Include(path, attributes, identity.Volume, identity.Index,
+                        ((long)identity.SizeHigh << 32) | identity.SizeLow);
                 }
             }
-            return result;
+        }
+
+        private static string LongPath(string path) {
+            if (path.StartsWith(@"\\?\")) return path;
+            return path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
+        }
+
+        private void Include(string path, FileAttributes attributes, uint volume, long index, long logicalSize) {
+            var key = new FileKey(volume, index);
+            if (index != 0 && files.ContainsKey(key)) return;
+            long size = logicalSize;
+            if ((attributes & (FileAttributes.Compressed | FileAttributes.SparseFile)) != 0) {
+                uint high;
+                SetLastError(0);
+                var low = GetCompressedFileSizeW(LongPath(path), out high);
+                var error = Marshal.GetLastWin32Error();
+                if (low == uint.MaxValue && error != 0) throw new Win32Exception(error, path);
+                size = ((long)high << 32) | low;
+            }
+            if (index == 0) unsharedBytes += size;
+            else files.Add(key, size);
+        }
+
+        public sealed class Retained {
+            private struct Reference {
+                public int Count;
+                public long Bytes;
+            }
+
+            private readonly Dictionary<FileKey, Reference> references = new Dictionary<FileKey, Reference>();
+            public long Bytes { get; private set; }
+
+            public void Add(FileStorage storage) {
+                Bytes += storage.unsharedBytes;
+                foreach (var file in storage.files) {
+                    Reference entry;
+                    if (!references.TryGetValue(file.Key, out entry)) {
+                        entry.Bytes = file.Value;
+                        Bytes += file.Value;
+                    }
+                    else if (entry.Bytes != file.Value)
+                        throw new IOException("A shared storage file changed size during measurement.");
+                    entry.Count++;
+                    references[file.Key] = entry;
+                }
+            }
+
+            public void Remove(FileStorage storage) {
+                Bytes -= storage.unsharedBytes;
+                foreach (var file in storage.files) {
+                    var entry = references[file.Key];
+                    if (--entry.Count > 0) references[file.Key] = entry;
+                    else {
+                        references.Remove(file.Key);
+                        Bytes -= entry.Bytes;
+                    }
+                }
+            }
         }
 
         public static long Total(FileStorage[] retained) {
-            long total = 0;
-            var counted = new HashSet<string>();
-            foreach (var storage in retained) {
-                total += storage.unsharedBytes;
-                foreach (var file in storage.shared)
-                    if (counted.Add(file.Key)) total += file.Value;
-            }
-            return total;
+            var total = new Retained();
+            foreach (var storage in retained) total.Add(storage);
+            return total.Bytes;
         }
     }
 

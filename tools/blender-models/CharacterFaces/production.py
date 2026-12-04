@@ -2548,7 +2548,7 @@ def surface_basis(reference, positions, source_normals, source_tangents, triangl
     if fitted_normals is not None:
         # At a sliver, the incident area normals can nearly cancel even when
         # each triangle keeps its winding. Use the supported surface patch there.
-        unstable = np.einsum('ij,ij->i', initial, final) < -.95
+        unstable = np.einsum('ij,ij->i', initial, final) < 0.
         source = native[unstable]
         patch = fitted_normals[unstable].copy()
         alignment = np.einsum('ij,ij->i', source, patch)
@@ -7328,6 +7328,28 @@ def fair_facial_surface(reference, topology, groups, ownership, normal_limit, ra
     return reference + (offsets * factor[:, None])[groups]
 
 
+def restore_lower_face_controls(native_points, points, triangles, topology, groups, mobility, mouth, height):
+    """Carry source jaw proportions through the prepared surface's subdivision."""
+    count = len(native_points)
+    representatives, _, _, boundary = topology
+    strength = facial_surface_mobility(groups, mobility, len(representatives), boundary)[groups]
+    below_mouth = art.smooth((mouth[2] + .02 * height - points[:count, 2]) / (.43 * height))
+    amount = np.minimum(1., np.sqrt(strength[:count]) * 1.2) * below_mouth
+    source_offset = native_points - points[:count]
+    length = np.linalg.norm(source_offset, axis=1)
+    amount *= np.minimum(1., .12 * height / np.maximum(length, 1.e-16))
+    # Native UV splits can share a physical vertex with an added subdivision.
+    # Give every copy the same control before transporting the field.
+    controls = np.zeros((len(representatives), 3))
+    inhabitants = np.bincount(groups[:count], minlength=len(controls))
+    np.add.at(controls, groups[:count], source_offset * amount[:, None])
+    controls /= np.maximum(inhabitants[:, None], 1)
+    target = points.copy()
+    target[:count] += controls[groups[:count]]
+    recovered, _, _ = transport_prepared_surface(points, target, count, triangles, strength == 0.)
+    return recovered
+
+
 def lower_face_region(points, eyes, mouth, height):
     """Select the lateral cheek, mandibular turn and chin on each source face."""
     eye_centre = (eyes[0] + eyes[1]) * .5
@@ -7439,7 +7461,6 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     if not np.any(selected):
         return assembled, dict(fairedVertices=0, preservedMorphPositionDeltas=True)
     topology = facial_surface_topology(triangles, groups)
-    target = fair_facial_surface(points, topology, groups, mobility, height * .058, height * .40)
     # A single displacement field is shared by the rest and every authored
     # expression. Limit individual welded groups against the whole pose set.
     poses = []
@@ -7451,10 +7472,8 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     posed_points = [art.points(pose, transform) for pose in poses]
     to_local = np.linalg.inv(transform[:3, :3]).T
     representatives, welded_triangles, edges, boundary = topology
-    before = lower_face_silhouettes(points[representatives], edges, eyes, mouth, height)
-    front_before = front_jaw_profiles(points[representatives], edges, mouth, height)
-    for scale in (1., .5, .25):
-        proposal = points + scale * (target - points)
+
+    def retain_authored_poses(proposal):
         tissue = None
         try:
             # Adjust neighboring corners of thin polygons before restricting
@@ -7467,14 +7486,28 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
         proposal = reference + (proposal - points) @ to_local
         position, facing = preserve_surface_orientation(reference, proposal, triangles, transform,
             groups=groups, group_falloff=height * .14, additional_poses=poses)
-        fitted_points = art.points(position[representatives], transform)
-        after = lower_face_silhouettes(fitted_points, edges, eyes, mouth, height)
-        front_after = front_jaw_profiles(fitted_points, edges, mouth, height)
+        return position, facing, tissue
+
+    native_points = art.points(native['vertices'], transform)
+    recovered = restore_lower_face_controls(native_points, points, triangles, topology, groups, mobility, mouth, height)
+    accepted = retain_authored_poses(recovered)
+    restored = art.points(accepted[0], transform)
+    restored_mm = float(np.linalg.norm(restored - points, axis=1).max() * 1000)
+    target = fair_facial_surface(restored, topology, groups, np.sqrt(mobility), height * .058, height * .448)
+    before = lower_face_silhouettes(restored[representatives], edges, eyes, mouth, height)
+    front_before = front_jaw_profiles(restored[representatives], edges, mouth, height)
+    fitted_points = restored[representatives]
+    silhouette_scale = 0.
+    for scale in (.75, .375, .1875):
+        candidate = retain_authored_poses(restored + scale * (target - restored))
+        candidate_points = art.points(candidate[0][representatives], transform)
+        after = lower_face_silhouettes(candidate_points, edges, eyes, mouth, height)
+        front_after = front_jaw_profiles(candidate_points, edges, mouth, height)
         if (preserves_lower_face_silhouettes(before, after, height) and
                 preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True)):
+            accepted, fitted_points, silhouette_scale = candidate, candidate_points, scale
             break
-    else:
-        return assembled, dict(fairedVertices=0, preservedMorphPositionDeltas=True, silhouetteScale=0.)
+    position, facing, tissue = accepted
     offset = position - reference
     changed_groups = np.unique(groups[np.any(position != reference, axis=1)])
     changed = np.isin(groups, changed_groups)
@@ -7508,7 +7541,8 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     result['sourceFingerprint'] = fingerprint(result)[0]
     result['bounds'] = physical_mesh_bounds(result)
     return result, dict(fairedVertices=int(changed.sum()), lowerFaceVertices=int(np.count_nonzero(changed & (lower_face > .5))),
-        preservedMorphPositionDeltas=True, authoredPoses=1 + len(poses), orientation=facing, tissue=tissue, silhouetteScale=scale,
+        preservedMorphPositionDeltas=True, authoredPoses=1 + len(poses), orientation=facing, tissue=tissue,
+        silhouetteScale=silhouette_scale, restoredLowerFaceDisplacementMm=restored_mm,
         maximumDisplacementMm=float(np.max(np.linalg.norm(offset @ transform[:3, :3].T, axis=1)) * 1000))
 
 

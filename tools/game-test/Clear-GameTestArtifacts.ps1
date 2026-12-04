@@ -636,13 +636,14 @@ try {
             }
             return ,$hashes
         }
-        function Get-RemainingRequiredBuild {
+        function Get-RemainingRequiredBuild([long]$ReceiptLength=-1) {
             $hashes=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($directory in @(Get-ArtifactBoundary $script:GameTestArtifactRoot)) {
                 if ($buildDirectories.Contains($directory.FullName)) { continue }
                 if (-not $Apply -and $plannedConsumers.Contains($directory.FullName)) { continue }
                 $path=[IO.Path]::Combine($directory.FullName,'Build.json')
-                if (-not [IO.File]::Exists($path)) { continue }
+                $receipt=[IO.FileInfo]::new($path)
+                if (-not $receipt.Exists -or ($ReceiptLength -ge 0 -and $receipt.Length -ne $ReceiptLength)) { continue }
                 if ([IO.File]::Exists([IO.Path]::Combine($directory.FullName,'Result.json')) -or
                     [IO.File]::Exists([IO.Path]::Combine($directory.FullName,'Transaction.json'))) {
                     [void]$hashes.Add((Get-GtHash $path))
@@ -674,18 +675,28 @@ try {
         if ($MaxRetainedBytes -gt 0) {
             Initialize-GtFileStorage
             $runStorage=@{}
+            $retainedStorage=[SolastaUB.Tools.FileStorage+Retained]::new()
             $excluded=[string[]]@()
             if(-not $Apply) { $excluded=[string[]]@($actions | Where-Object kind -eq 'restored-backup' | ForEach-Object path) }
             $policy['retainedByteBasis']='unique-file-storage'
             while ($true) {
                 $requiredBuilds=Get-RequiredBuild
                 $kept=@($runs | Where-Object { $retentionReasons.ContainsKey($_.path) -or ($_.caseId -eq '@Build' -and $requiredBuilds.Contains($_.buildHash)) })
+                $keptPaths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                 foreach ($run in $kept) {
+                    [void]$keptPaths.Add($run.path)
                     if ($runStorage.ContainsKey($run.path)) { continue }
                     $paths=[string[]](@($run.path)+@($companionsByRun[$run.path] | Where-Object { $null -ne $_ } | ForEach-Object path))
-                    $runStorage[$run.path]=[SolastaUB.Tools.FileStorage]::Measure($paths,$excluded)
+                    $storage=[SolastaUB.Tools.FileStorage]::Measure($paths,$excluded)
+                    $retainedStorage.Add($storage)
+                    $runStorage[$run.path]=$storage
                 }
-                $total=[SolastaUB.Tools.FileStorage]::Total(@($kept | ForEach-Object { $runStorage[$_.path] }))
+                foreach ($path in @($runStorage.Keys)) {
+                    if ($keptPaths.Contains($path)) { continue }
+                    $retainedStorage.Remove($runStorage[$path])
+                    $runStorage.Remove($path)
+                }
+                $total=$retainedStorage.Bytes
                 $policy.retainedBytes=$total
                 $policy.budgetSatisfied=($total -le $MaxRetainedBytes)
                 if ($policy.budgetSatisfied) { break }
@@ -771,7 +782,8 @@ try {
                 Save-CleanupReport $action
                 if ($Apply) {
                     Assert-RunDeletionReady $run
-                    if ($run.kind -eq 'build' -and (Get-RemainingRequiredBuild).Contains($run.buildHash)) {
+                    if ($run.kind -eq 'build' -and
+                        (Get-RemainingRequiredBuild ([IO.FileInfo]::new($run.identityPath).Length)).Contains($run.buildHash)) {
                         $retentionReasons[$run.path]='retained-run-build';$action.kind='retained';$action.bytes=0
                         Write-CleanupEvent ([ordered]@{event='action-cancelled';index=$actions.IndexOf($action);reason='retained-run-build'});$journal.Flush($true);$journalState.flushes++;continue
                     }
