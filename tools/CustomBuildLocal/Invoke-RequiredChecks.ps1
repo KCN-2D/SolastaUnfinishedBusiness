@@ -70,8 +70,35 @@ function Read-StorageCleanupEvidence([string]$Path, [string]$StorageRoot) {
     $catalog = if ($result.resourceLifecycle -and $result.resourceLifecycle.PSObject.Properties['adoptedManifestSha256']) {
         $result.resourceLifecycle.adoptedManifestSha256
     }
+    $verificationLimit = if ($result.PSObject.Properties['testRetention']) { $result.testRetention.limitBytes }
     [pscustomobject]@{path=$Path;status=$result.status;catalogSha256=$catalog;startedUtc=$result.startedUtc;
-        completedUtc=$result.completedUtc;reusableUtc=(Get-GtStorageCleanupCompletedUtc $result)}
+        completedUtc=$result.completedUtc;reusableUtc=(Get-GtStorageCleanupCompletedUtc $result);
+        verificationLimitBytes=$verificationLimit}
+}
+
+function Read-VerificationCleanupEvidence([string]$Path, [string]$ArtifactRoot, [long]$Limit) {
+    if (-not $Path) { return }
+    $Path = Get-GtPath $Path
+    if ((Split-Path -Parent $Path) -ine $ArtifactRoot -or
+        [IO.Path]::GetFileName($Path) -notmatch '^Storage-Cleanup-\d{8}-\d{6}-\d{3}-[a-f0-9]{8}\.json$' -or
+        -not [IO.File]::Exists($Path)) { return }
+    Assert-GtFile $Path
+    $result = Read-GtObject $Path
+    if ($result.schemaVersion -eq 1 -and $result.completed -eq $true -and $result.applied -eq $true -and
+        $result.policy.maxRetainedBytes -eq $Limit -and $result.policy.retainedByteBasis -ceq 'unique-file-storage') {
+        [pscustomobject]@{path=$Path;utc=$result.utc;budgetSatisfied=$result.policy.budgetSatisfied}
+    }
+}
+
+function Get-RequiredCleanupScope([bool]$WorkspaceCurrent, $VerificationCompletedUtc, [string[]]$VerificationActivity) {
+    if (-not $WorkspaceCurrent) { return 'Workspace' }
+    $completed = ConvertTo-GtUtcDate $VerificationCompletedUtc
+    foreach ($path in $VerificationActivity) {
+        if (-not [IO.File]::Exists($path)) { continue }
+        Assert-GtPlainPath $path
+        if ([IO.File]::GetLastWriteTimeUtc($path) -gt $completed) { return 'Verification' }
+    }
+    return 'None'
 }
 
 try {
@@ -326,7 +353,9 @@ try {
         $cleanupSources = @($cleanupSourcePaths | ForEach-Object { [ordered]@{path=$_;sha256=(Get-GtHash $_)} })
         # Wrapper changes revalidate the check contracts; cleanup reuse follows its own owners.
         $cleanupOwners = @($cleanupSources | Where-Object { $_.path -ine $PSCommandPath })
-        $activityFiles = @('StorageReferences.json','LastCompletedBuild.json','VerificationActivity.json','AuthoringActivity.json' |
+        $workspaceActivity = @('StorageReferences.json','AuthoringActivity.json' |
+            ForEach-Object { Join-Path $script:GameTestArtifactRoot $_ })
+        $verificationActivity = @('LastCompletedBuild.json','VerificationActivity.json' |
             ForEach-Object { Join-Path $script:GameTestArtifactRoot $_ })
         $storageRoot = Join-Path $script:GameTestArtifactRoot 'ToolStorage'
         $storageCatalog = if ($resourceBaseline) { Get-GtHash $resourceBaseline } else {
@@ -336,8 +365,10 @@ try {
             if ([IO.File]::Exists($packIndex)) { (Read-GtObject $packIndex).catalogSha256 }
             elseif ([IO.File]::Exists($modelManifest)) { Get-GtHash $modelManifest }
         }
-        $cleanupResult = if ($cached -and $cached.PSObject.Properties['cleanupResult'] -and $cached.cleanupResult) {
-            Read-StorageCleanupEvidence $cached.cleanupResult.path $storageRoot
+        $cleanupResult = $null
+        if ($cached -and $cached.PSObject.Properties['cleanupResult'] -and $cached.cleanupResult -and
+            $cached.cleanupResult.PSObject.Properties['path']) {
+            $cleanupResult = Read-StorageCleanupEvidence $cached.cleanupResult.path $storageRoot
         }
         if (-not $cleanupResult -and $cached -and [IO.File]::Exists($cleanupPlan)) {
             # Earlier gates logged the applied report without keeping its identity in the cache.
@@ -353,31 +384,52 @@ try {
                 $cached.cleanupCompletedUtc = $cleanupResult.reusableUtc
             }
         }
-        $cleanupCurrent = $storageCatalog -and $cleanupResult -and $cleanupResult.reusableUtc -and
+        $cleanupCurrent = $storageCatalog -and $cleanupResult -and $cleanupResult.reusableUtc -and $cleanupResult.verificationLimitBytes -gt 0 -and
             $cleanupResult.catalogSha256 -ieq $storageCatalog -and
-            (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $activityFiles)
+            (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $workspaceActivity)
         $cleanupCompletedUtc = if ($cleanupCurrent) { $cached.cleanupCompletedUtc } else { $null }
+        $verificationCleanup = $null
+        if ($cleanupCurrent -and $cached.PSObject.Properties['verificationCleanup'] -and $cached.verificationCleanup -and
+            $cached.verificationCleanup.PSObject.Properties['path']) {
+            $verificationCleanup = Read-VerificationCleanupEvidence $cached.verificationCleanup.path $script:GameTestArtifactRoot $cleanupResult.verificationLimitBytes
+        }
+        $verificationCompletedUtc = if ($verificationCleanup) { $verificationCleanup.utc } else { $cleanupCompletedUtc }
+        $cleanupScope = Get-RequiredCleanupScope $cleanupCurrent $verificationCompletedUtc $verificationActivity
         $receipt = [ordered]@{schemaVersion=1;status='PASS';utc=[datetime]::UtcNow.ToString('O');buildDirectory=$buildDirectory;
             nativeResult=$nativePath;nativeInputs=$nativeInputs;source=$environment.source;packageSha256=$build.zipSha256;
             event=$eventName;workDirectories=$workDirectories;cleanupSources=$cleanupSources;
-            cleanupCompletedUtc=$cleanupCompletedUtc;cleanupResult=$cleanupResult}
+            cleanupCompletedUtc=$cleanupCompletedUtc;cleanupResult=$cleanupResult;verificationCleanup=$verificationCleanup}
         # Keep successful build and runtime receipts if cleanup is interrupted.
         Write-GtJson $cachePath $receipt
-        if ($eventName -in @('Manual','Stop') -and -not $cleanupCurrent) {
+        if ($eventName -in @('Manual','Stop') -and $cleanupScope -ne 'None') {
             $cleanupPath = Join-Path $evidenceRoot 'RunRequiredCleanup.ps1'
             $cleanup = @'
 $p = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json
 $arguments = @{PreserveDirectory = @($p.preserve); Apply = $true; PassThru = $true}
-if ($p.resourceBaseline) { $arguments.ResourceBaseline = $p.resourceBaseline }
-& $p.workspaceRunner @arguments
+if ($p.verificationOnly) {
+    $result = & $p.verificationRunner @arguments -PruneSuperseded -MaxRetainedBytes $p.verificationLimitBytes
+    $result.path
+} else {
+    if ($p.resourceBaseline) { $arguments.ResourceBaseline = $p.resourceBaseline }
+    & $p.workspaceRunner @arguments
+}
 '@
             [IO.File]::WriteAllText($cleanupPath,$cleanup,[Text.UTF8Encoding]::new($true))
             Write-GtJson $cleanupPlan ([ordered]@{workspaceRunner=(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1');
+                verificationRunner=(Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1');
+                verificationOnly=($cleanupScope -eq 'Verification');
+                verificationLimitBytes=$(if ($cleanupCurrent) { $cleanupResult.verificationLimitBytes });
                 preserve=@($buildDirectory,(Split-Path -Parent $nativePath))+$workDirectories;resourceBaseline=$resourceBaseline})
             $cleanupOutput = @(Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$cleanupPath,$cleanupPlan))
-            $receipt.cleanupResult = Read-StorageCleanupEvidence ($cleanupOutput | Select-Object -Last 1) $storageRoot
-            if ($storageCatalog -and $receipt.cleanupResult -and $receipt.cleanupResult.catalogSha256 -ieq $storageCatalog) {
-                $receipt.cleanupCompletedUtc = $receipt.cleanupResult.reusableUtc
+            $reportPath = $cleanupOutput | Select-Object -Last 1
+            if ($cleanupScope -eq 'Verification') {
+                $receipt.verificationCleanup = Read-VerificationCleanupEvidence $reportPath $script:GameTestArtifactRoot $cleanupResult.verificationLimitBytes
+                if (-not $receipt.verificationCleanup) { throw "実機検証の生成物の整理が未完了です。$reportPath" }
+            } else {
+                $receipt.cleanupResult = Read-StorageCleanupEvidence $reportPath $storageRoot
+                if ($storageCatalog -and $receipt.cleanupResult -and $receipt.cleanupResult.catalogSha256 -ieq $storageCatalog) {
+                    $receipt.cleanupCompletedUtc = $receipt.cleanupResult.reusableUtc
+                }
             }
             Write-GtJson $cachePath $receipt
             if (-not $receipt.cleanupCompletedUtc) {

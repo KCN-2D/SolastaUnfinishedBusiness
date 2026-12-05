@@ -156,6 +156,31 @@ try {
         $results.Add([pscustomobject]@{name=('storage activity: '+[IO.Path]::GetFileName($activityFile));passed=$true})
         [IO.File]::SetLastWriteTimeUtc($activityFile, $completed.AddSeconds(-5))
     }
+    $tokens = $null; $errors = $null
+    $entry = [Management.Automation.Language.Parser]::ParseFile($scriptPath,[ref]$tokens,[ref]$errors)
+    if ($errors) { throw 'The required checks script contains parse errors.' }
+    $selector = $entry.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-RequiredCleanupScope'
+    },$true)
+    . ([scriptblock]::Create($selector.Extent.Text))
+    $workspaceActivity = @($activityFiles | Where-Object { [IO.Path]::GetFileName($_) -in @('StorageReferences.json','AuthoringActivity.json') })
+    $verificationActivity = @($activityFiles | Where-Object { $_ -notin $workspaceActivity })
+    foreach ($scenario in @(
+        @{name='unchanged workspace'; expected='None'; activity=$null},
+        @{name='new formal build'; expected='Verification'; activity='LastCompletedBuild.json'},
+        @{name='new game run'; expected='Verification'; activity='VerificationActivity.json'},
+        @{name='new resource work'; expected='Workspace'; activity='StorageReferences.json'},
+        @{name='new authoring work'; expected='Workspace'; activity='AuthoringActivity.json'}
+    )) {
+        $path = if ($scenario.activity) { Join-Path $temporary $scenario.activity }
+        if ($path) { [IO.File]::SetLastWriteTimeUtc($path,$completed.AddSeconds(5)) }
+        $workspaceCurrent = Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept) $workspaceActivity
+        $scope = Get-RequiredCleanupScope $workspaceCurrent $completed $verificationActivity
+        if ($scope -cne $scenario.expected) { throw "Wrong cleanup scope: $($scenario.name) -> $scope" }
+        $results.Add([pscustomobject]@{name=('cleanup scope: '+$scenario.name);passed=$true})
+        if ($path) { [IO.File]::SetLastWriteTimeUtc($path,$completed.AddSeconds(-5)) }
+    }
     $results.Add([pscustomobject]@{name='changed cleanup owners and new producer work require cleanup';passed=$true})
     $cache.cleanupCompletedUtc = $null
     if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept) $activityFiles) {
