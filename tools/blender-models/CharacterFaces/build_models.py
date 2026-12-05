@@ -6024,7 +6024,7 @@ def face_resource_profile_authority(proof,documents=None):
 
 
 def prepare_resource_faces(source,index_path,output,census_path,*,selected_assets=(),profiles_path=None,
-        restore_native_only=False,previous_profiles_path=None,fair_current=False,restore_ocular_sockets=False):
+        restore_native_only=False,previous_profiles_path=None,fair_current=False,restore_ocular_sockets=False,chin_only=False):
     """Finish all native face resources and their shared Main fields in one catalog."""
     from functools import lru_cache
     import inspect
@@ -6129,6 +6129,7 @@ def prepare_resource_faces(source,index_path,output,census_path,*,selected_asset
     if profiles_path is not None:geometry_owner['sourceProfiles']=dict(path=str(Path(profiles_path).resolve()),sha256=sha(profiles_path))
     if previous_profiles_path is not None:geometry_owner['faceMode']='source-guide-revision'
     if fair_current:geometry_owner['faceMode']='assembled-contour-fairing'
+    if chin_only:geometry_owner['chinOnly']=True
     if restore_ocular_sockets:geometry_owner['faceMode']='native-ocular-socket-recovery'
     if checkpoint.exists():
         saved=read(checkpoint)
@@ -6319,7 +6320,8 @@ def prepare_resource_faces(source,index_path,output,census_path,*,selected_asset
                         if marks:
                             low_guard=shape.humanoid_face_contact_guard(npacket,context,marks['eyeContactRegions'])
                             strength=np.minimum(strength,low_guard)
-                        packet,proof=shape.fair_assembled_face(npacket,cpacket,context,strength,contacts,marks=marks)
+                        packet,proof=shape.fair_assembled_face(npacket,cpacket,context,strength,contacts,marks=marks,
+                            chin_only=chin_only)
                     else:
                         packet,proof=shape.refine_native_face_contours(npacket,cpacket,context,marks,contacts,
                             refined=guided['authored']if guided else None,guide_report=guided['details']if guided else None,
@@ -9764,13 +9766,15 @@ def prepare_native_face_resources():
     mode.add_argument('--restore-native-only',action='store_true')
     mode.add_argument('--fair-current',action='store_true')
     mode.add_argument('--restore-ocular-sockets',action='store_true')
+    parser.add_argument('--chin-only',action='store_true',help='Fair the chin on an already assembled face.')
     parser.add_argument('--previous-profiles',type=Path)
     args=parser.parse_args()
     if args.previous_profiles and args.profiles is None:raise ValueError('A guide revision requires next and previous profiles.')
+    if args.chin_only and not args.fair_current:parser.error('--chin-only requires --fair-current.')
     geometry_only = args.fair_current or args.restore_ocular_sockets
     geometry=prepare_resource_faces(args.source,args.native_index,args.output,args.census,selected_assets=args.assets,
         profiles_path=args.profiles,restore_native_only=args.restore_native_only,previous_profiles_path=args.previous_profiles,
-        fair_current=args.fair_current,restore_ocular_sockets=args.restore_ocular_sockets)
+        fair_current=args.fair_current,restore_ocular_sockets=args.restore_ocular_sockets,chin_only=args.chin_only)
     if args.previous_profiles is None and not geometry_only:finish_resource_pigments(geometry,args.output)
     assembly=geometry['assembly'];manifest=geometry['manifest']
     write(args.output/(Path('Catalog')/RESOURCE_FILES['manifest']),manifest)

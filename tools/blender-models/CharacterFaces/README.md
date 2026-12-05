@@ -14,6 +14,8 @@
 
 制作済みの顔で目の開口が狭まった場合は、`refine-native-faces --restore-ocular-sockets`で各LODの目の周囲を原本の形に合わせます。まぶたを動かす頂点には、制作済みの表情と骨の設定を使います。
 
+制作済みの顔で顎先や顎下に段差が出た場合は、`refine-native-faces --fair-current --chin-only`で輪郭を整えます。表情の変位と首の接続点は各LODで保持します。
+
 `face-designs.json`には、種族・性別・フェイスタイプと個々の原本の輪郭、頬、鼻、口、顎の調整量をミリメートルで保存します。`compile-face-designs --census <原本Mesh>/Census.json --reference-index <参照姿勢JSON> --fixtures <対象一覧JSON> --output <新しい出力先>`で、各原本と参照姿勢に対応した`Profiles.json`を作ります。参照姿勢にはゲーム内の中立姿勢と原本prefabの姿勢を使い、`coordinateDomain`で座標系を記録します。上下の唇が接する範囲は一体として移動し、眼球とまぶたの接触面を保ちます。
 
 造形用の原本は、元bundleからMeshの数値データを直接取り出します。`extract --native-index <元資源の対応表JSON> --census <元モデル一覧JSON> --output <原本Mesh>`で取得し、以降の`--census`には`<原本Mesh>/Census.json`を指定します。描画部品と骨の対応、元bundleのSHA256とMeshの物理IDを記録します。

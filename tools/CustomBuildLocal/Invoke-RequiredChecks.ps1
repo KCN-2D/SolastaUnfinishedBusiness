@@ -125,6 +125,7 @@ try {
         if (-not $plan -or $plan.schemaVersion -ne 1) { throw '必須検証の設定形式が不正です。' }
     }
     . (Join-Path $repositoryRoot 'tools/game-test/GameTest.Common.ps1')
+    . (Join-Path $repositoryRoot 'tools/game-test/GameTest.Build.ps1')
     $commitCheck = $gitWrite -and $gitWrite.action -eq 'commit'
     $workDirectories = @()
     if ($plan -and $plan.PSObject.Properties['workDirectories']) {
@@ -211,7 +212,7 @@ try {
         })
         Write-GtJson (Join-Path $evidenceRoot 'ScriptAnalysis.json') ([ordered]@{warningsAndErrors=$analysis.Count;files=@($scriptFiles | Sort-Object -Unique);findings=@($analysis | Select-Object ScriptName,Line,RuleName,Message)})
         if ($analysis.Count -gt 0) { throw (($analysis | ForEach-Object { "$($_.ScriptName):$($_.Line) $($_.RuleName): $($_.Message)" }) -join "`n") }
-        $contractFiles = $maintainedScripts + 'tools/game-test/GameTest.Common.ps1' +
+        $contractFiles = $maintainedScripts + 'tools/game-test/GameTest.Common.ps1' + 'tools/game-test/GameTest.Build.ps1' +
             'tools/CustomBuildLocal/internal/PackagedBlenderModels.ps1' + 'SolastaUnfinishedBusiness/BlenderModels.Packaging.props' +
             @(Invoke-GtGit @('ls-files','--','tools/localization/*.py'))
         $contractSources = @($contractFiles | Sort-Object -Unique | ForEach-Object { [ordered]@{path=$_;sha256=(Get-GtHash (Join-Path $repositoryRoot $_))} })
@@ -228,29 +229,16 @@ try {
         $cachePath = Join-Path $evidenceRoot 'RequiredChecks.json'
         $cached = if ([IO.File]::Exists($cachePath)) { Read-GtObject $cachePath } else { $null }
         $zipPath = Join-Path $script:GameTestBuildRoot 'SolastaUnfinishedBusiness.zip'
-        $formalOutput = Join-Path $script:GameTestBuildRoot 'Output/SolastaUnfinishedBusiness'
         $cachedSourceCurrent = $cached -and $cached.status -eq 'PASS' -and (Test-GtSourceContent $cached.source $environment.source)
         $lastCompleted = Get-GtLastCompletedBuild (Join-Path $script:GameTestArtifactRoot 'LastCompletedBuild.json') '' ([datetime]::UtcNow)
         $candidates = @(if ($cachedSourceCurrent) { $cached.buildDirectory }
             if ($lastCompleted) { $lastCompleted.path }
-            $plan.buildDirectory) | Select-Object -Unique
-        $build = $null
-        foreach ($directory in $candidates) {
-            if (-not $directory -or -not [IO.File]::Exists((Join-Path $directory 'Build.json'))) { continue }
-            $candidate = Read-GtObject (Join-Path $directory 'Build.json')
-            if ($candidate.status -eq 'PASS' -and
-                (Test-GtSourceContent $candidate.environment.source $environment.source) -and
-                $candidate.environment.gameExe -ieq $environment.gameExe -and $candidate.environment.gameSha256 -ieq $environment.gameSha256 -and
-                ($candidate.environment.assemblies | ConvertTo-Json -Depth 8 -Compress) -ceq ($environment.assemblies | ConvertTo-Json -Depth 8 -Compress) -and
-                ($candidate.environment.buildInputs | ConvertTo-Json -Depth 8 -Compress) -ceq ($environment.buildInputs | ConvertTo-Json -Depth 8 -Compress) -and
-                ($candidate.environment.sdks | ConvertTo-Json -Compress) -ceq ($environment.sdks | ConvertTo-Json -Compress) -and
-                (Test-GtBuildPayload $candidate $directory $formalOutput $zipPath)) {
-                $build = $candidate
-                $buildDirectory = $directory
-                break
-            }
-        }
-        if (-not $build) {
+            $plan.buildDirectory)
+        $reusable = Find-GtVerifiedBuild $environment $candidates
+        if ($reusable) {
+            $build = $reusable.receipt
+            $buildDirectory = $reusable.path
+        } else {
             $output = Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                 (Join-Path $repositoryRoot 'tools/game-test/New-GameTestBuild.ps1'),'-GameExePath',$plan.gameExe,'-EvidenceRoot',(Join-Path $evidenceRoot 'Builds'))
             $buildDirectory = [string]($output | Select-Object -Last 1)
@@ -268,6 +256,13 @@ try {
         $observation = $inputCase.observation.enabled
         if ($observation -isnot [bool]) { throw 'Observation selection must be a Boolean.' }
         $nativeFiles = @($plan.native.casePath,$plan.native.validator) + @($plan.native.sources) + @($plan.native.references)
+        if ($inputCase.operation.PSObject.Properties['inventoryInputsPath']) {
+            $inventoryInputs = Get-GtPath $inputCase.operation.inventoryInputsPath
+            if ((Get-GtHash $inventoryInputs) -ine $inputCase.operation.inventoryInputsSha256) {
+                throw '実ゲーム検証の入力がケースに記録された内容と一致していません。'
+            }
+            $nativeFiles += $inventoryInputs
+        }
         if ($inputCase.initialState.PSObject.Properties['settingsFile']) { $nativeFiles += $inputCase.initialState.settingsFile }
         if ($inputCase.initialState.PSObject.Properties['savePath']) { $nativeFiles += $inputCase.initialState.savePath }
         if ($inputCase.initialState.PSObject.Properties['nativePreferences']) { $nativeFiles += @($inputCase.initialState.nativePreferences | ForEach-Object path) }

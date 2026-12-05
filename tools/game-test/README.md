@@ -16,6 +16,8 @@ $build = & .\tools\game-test\New-GameTestBuild.ps1 -GameExePath "$game\Solasta.e
 
 別のビルドを作成した後も、保存済みのビルドを指定して再検証できます。実行前後に、指定した `Stage/` の内容を `Build.json` と照合します。
 
+`New-GameTestBuild.ps1 -ReuseVerifiedBuild` は、ソース、ゲーム、ビルド入力、正式出力が直近の成功記録と一致した場合に、そのビルドの保存先を返します。
+
 配布ZIPのハッシュは `Build.json` に記録し、証跡への重複コピーは省きます。ZIPも証跡へ残す場合は `New-GameTestBuild.ps1` に `-KeepPackageArchive` を追加します。
 
 `Build.json` にブランチ、対象コミット、ステージ済み差分、作業ツリー差分、変更ファイル、ゲーム・UMM DLL、wrapper、runtime patch、成果物の識別情報を保存します。`tools/` は製品ソースの識別から除き、ビルド入力とテストツールをそれぞれのハッシュで記録します。ビルド中のソース変更、実行時のソース・ゲーム DLL・ステージングの不一致は中断理由になります。

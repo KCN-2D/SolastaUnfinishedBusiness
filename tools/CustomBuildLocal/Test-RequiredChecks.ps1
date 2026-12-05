@@ -20,6 +20,7 @@ if ($PlanPath) { $cases += @{name='verified project';event='Stop';expected='allo
 $results = [Collections.Generic.List[object]]::new()
 try {
     . (Join-Path $PSScriptRoot '../game-test/GameTest.Common.ps1')
+    . (Join-Path $PSScriptRoot '../game-test/GameTest.Build.ps1')
     . (Join-Path $PSScriptRoot 'internal/PackagedBlenderModels.ps1')
     $modelCatalog = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.manifest.json'
     $modelPacks = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.packs.json'
@@ -110,6 +111,16 @@ try {
         [IO.File]::WriteAllText($changedFile,$original)
     }
     $results.Add([pscustomobject]@{name='build reuse requires matching staged files, output and archive';passed=$true})
+    $buildEnvironment = [ordered]@{
+        source = [ordered]@{state=[ordered]@{head='head';targetCommit='head';branch='branch';overlayFiles=@()}}
+        gameExe = 'Solasta.exe'; gameSha256 = 'game'; assemblies = @(); sdks = @('9.0')
+        buildInputs = @([ordered]@{path='BuildCustomLocalPackage.cmd';sha256='wrapper'})
+    }
+    $recorded = ($buildEnvironment | ConvertTo-Json -Depth 8) | ConvertFrom-Json
+    if (-not (Test-GtBuildEnvironment $recorded $buildEnvironment)) { throw 'A matching build environment was rejected.' }
+    $recorded.buildInputs[0].sha256 = 'different'
+    if (Test-GtBuildEnvironment $recorded $buildEnvironment) { throw 'A build with a different wrapper was reused.' }
+    $results.Add([pscustomobject]@{name='manual and required checks share build input validation';passed=$true})
     $registeredWork = Join-Path $temporary 'StorageReferences.json'
     Write-GtJson $registeredWork ([ordered]@{schemaVersion=1;paths=@()})
     $completed = [DateTime]::UtcNow.AddMinutes(-2)

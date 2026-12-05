@@ -6424,7 +6424,7 @@ internal static partial class RacesContext
         {
             if (UsesCompleteCharacterModels && _faceAgeFrame.Scale > 0f)
                 _groomWardrobe.Refresh(_graphics, CharacterModelLodStates.TryGetValue(_graphics, out var lod) ?
-                    lod.Levels : SkinJointLods(_graphics), _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity),
+                    lod.Levels : SkinJointLods(_graphics), _skins, _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity),
                     _faceAgeFrame.LipHeight);
         }
 
@@ -6516,7 +6516,7 @@ internal static partial class RacesContext
 
             var grooms = GroomRenderers(graphics.ShapeSkinnedMeshRenderersPerBodySlot).GroupBy(entry => entry.Renderer)
                 .ToDictionary(entries => entries.Key, entries => entries.Any(entry => entry.Beard));
-            var surfaces = new Dictionary<CharacterModelSkin, Lazy<ContactSurface>>();
+            var surfaces = new Dictionary<CharacterModelSkin, (BodyShapeRest SkinRest, Lazy<ContactSurface> Surface)>();
             var requested = new HashSet<string>(StringComparer.Ordinal);
             void WaitForFit(CharacterModelSkin skin, string key)
             {
@@ -6589,7 +6589,7 @@ internal static partial class RacesContext
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
                 var protectScalpCover = !beard && inheritFit && primaryGrooms.Count > 0;
-                var revision = beard ? 42 : protectScalpCover ? 50 : 48;
+                var revision = beard ? 42 : protectScalpCover ? 51 : 49;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"{GroomContactKeyPrefix}{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
@@ -6619,14 +6619,16 @@ internal static partial class RacesContext
                 {
                     var geometry = CaptureGroomContactGeometry(source, weights, cutout.Mask != null);
                     if (geometry == null) continue;
-                    var skinRest = ReadBodyShapeRest(head.Authored);
-                    var contactRig = CaptureBeardContactRig(source, skinRest, palette);
-                    if (!surfaces.TryGetValue(head, out var surface))
+                    if (!surfaces.TryGetValue(head, out var contactInput))
                     {
+                        var rest = ReadBodyShapeRest(head.Authored);
                         var triangles = SurfaceTriangles(head.Authored, head.Renderer, true);
-                        surface = new Lazy<ContactSurface>(() => new ContactSurface(skinRest.Vertices, triangles, GroomContactReach));
-                        surfaces.Add(head, surface);
+                        contactInput = (rest, new Lazy<ContactSurface>(() => new ContactSurface(rest.Vertices, triangles,
+                            GroomContactReach)));
+                        surfaces.Add(head, contactInput);
                     }
+                    var contactRig = CaptureBeardContactRig(source, contactInput.SkinRest, palette);
+                    var surface = contactInput.Surface;
                     var anatomy = frame.AnatomicalCoordinates(face.Bind);
                     var landmarks = frame.Landmarks;
                     var shapeHairEnds = !beard && clothRoots == null && source.subMeshCount == 1;
@@ -9779,10 +9781,16 @@ internal static partial class RacesContext
                     .Distinct().ToList();
                 if (!FieldSourcesCurrent(graphics, field, FieldInputs(), supplemental))
                 {
+                    // A mesh owner or an active preview can change the inputs when released.
+                    var recapture = HasSources || _previewDeadline != 0f;
                     Release(false);
                     if (HasSources) throw new InvalidOperationException("Native body sources have not finished restoring.");
-                    rows = CaptureBodyShapeRenderers(graphics, supplemental);
-                    sources = HighestDetailRows(graphics, rows.Where(row => row.CalibrationSource && row.UseNativeFrame && NativeBodyShapeFrame(row.Original) >= 0));
+                    if (recapture)
+                    {
+                        rows = CaptureBodyShapeRenderers(graphics, supplemental);
+                        sources = HighestDetailRows(graphics, rows.Where(row =>
+                            row.CalibrationSource && row.UseNativeFrame && NativeBodyShapeFrame(row.Original) >= 0));
+                    }
                     _baseField = field;
                     _supplemental = supplemental;
                     _fieldRig = graphics.Animator;

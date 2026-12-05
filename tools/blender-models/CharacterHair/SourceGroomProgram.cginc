@@ -211,14 +211,14 @@
             return float2(t * t * (3 - 2 * t), 6 * t * (1 - t) / width);
         }
 
-        void FitGarmentContact(float3 position, float drop, float3 dropSlope, inout float3 offset,
+        void FitGarmentProjection(float3 position, float drop, float3 dropSlope, bool radial, inout float3 offset,
             inout float3 columnX, inout float3 columnY, inout float3 columnZ)
         {
             float3 fitted = position + offset;
             if (drop <= .014 ||
                 fitted.y <= _UBGroomWardrobeRange.x || fitted.y >= _UBGroomWardrobeRange.y) return;
 
-            bool radial = _UBGroomWardrobeHasRadial > .5;
+
             float distance = radial ? length(fitted.xz) : fitted.z;
             if (distance <= .014 || (!radial && abs(fitted.x) >= _UBGroomWardrobeRange.z)) return;
             const float turn = 6.28318530718;
@@ -274,6 +274,36 @@
             columnZ += direction * adjustment.z + tangent * (turnAmount * tangentSlope.z);
         }
 
+        void FitGarmentContact(float3 position, float drop, float3 dropSlope, bool beard, inout float3 offset,
+            inout float3 columnX, inout float3 columnY, inout float3 columnZ)
+        {
+            if (beard || _UBGroomWardrobeHasRadial <= .5)
+            {
+                FitGarmentProjection(position, drop, dropSlope, false, offset, columnX, columnY, columnZ);
+                return;
+            }
+
+            // Follow the front of the chest for the front locks and the local shoulder contour at the sides and back.
+            float2 front = GroomClearanceBlend(position.z + offset.z, .014, .022);
+            if (front.x == 0 || front.x == 1)
+            {
+                FitGarmentProjection(position, drop, dropSlope, front.x == 0, offset, columnX, columnY, columnZ);
+                return;
+            }
+
+            // The derivatives include the blend so a single lock keeps its shading across the transition.
+            float3 transition = front.y * float3(columnX.z, columnY.z, columnZ.z);
+            float3 frontOffset = offset;
+            float3 frontX = columnX, frontY = columnY, frontZ = columnZ;
+            FitGarmentProjection(position, drop, dropSlope, false, frontOffset, frontX, frontY, frontZ);
+            FitGarmentProjection(position, drop, dropSlope, true, offset, columnX, columnY, columnZ);
+            float3 offsetStep = frontOffset - offset;
+            offset = lerp(offset, frontOffset, front.x);
+            columnX = lerp(columnX, frontX, front.x) + transition.x * offsetStep;
+            columnY = lerp(columnY, frontY, front.x) + transition.y * offsetStep;
+            columnZ = lerp(columnZ, frontZ, front.x) + transition.z * offsetStep;
+        }
+
         void FitHangingGroom(inout SourceGroomVertex groom, float3 position, float headY, bool beard)
         {
             // Keep the hairline and beard attachment fixed. Scale the free length and ease
@@ -315,7 +345,7 @@
             float3 columnX = float3(1 - .76 * inset, liftSlope.x, 0) - across * insetSlope.x;
             float3 columnY = float3(0, 1 + liftSlope.y, 0) - across * insetSlope.y;
             float3 columnZ = float3(0, liftSlope.z, 1 - inset) - across * insetSlope.z;
-            FitGarmentContact(position, drop, dropSlope, offset, columnX, columnY, columnZ);
+            FitGarmentContact(position, drop, dropSlope, beard, offset, columnX, columnY, columnZ);
             groom.vertex.xyz += mul((float3x3)unity_WorldToObject,
                 mul((float3x3)_UBGroomWardrobeToWorld, offset));
             float3 normal = mul(UnityObjectToWorldNormal(groom.normal), (float3x3)_UBGroomWardrobeToWorld);

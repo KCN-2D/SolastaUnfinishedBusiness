@@ -1050,7 +1050,7 @@ function Invoke-BuildStageContracts($CommonAst,[string]$Directory) {
     } $CommonAst $Directory
 }
 
-function Invoke-BuildDiagnosticContracts([object]$Ast,[object]$CommonAst,[string]$Directory) {
+function Invoke-BuildDiagnosticContracts([object]$Ast,[object]$CommonAst,[string]$HelperPath,[string]$Directory) {
     $packagePath=Join-Path $script:GameTestBuildRoot 'internal/BuildCustomLocalPackage.ps1'
     $packageTokens=$null; $packageErrors=$null
     $packageAst=[Management.Automation.Language.Parser]::ParseFile($packagePath,[ref]$packageTokens,[ref]$packageErrors)
@@ -1118,11 +1118,13 @@ $tempRoot=Join-Path $PSScriptRoot 'NeverCreated'
         [IO.File]::WriteAllText($packageProbe,($packageHeader+[Environment]::NewLine+$packageLockSource+[Environment]::NewLine+$packageGate[0].Extent.Text+[Environment]::NewLine+$packageTry),[Text.UTF8Encoding]::new($true))
         $commonSource=@'
 $ErrorActionPreference='Stop'
+$script:GameTestBuildRoot = $PSScriptRoot
 function New-GtDirectory($EvidenceRoot) { [void][IO.Directory]::CreateDirectory($EvidenceRoot); return $EvidenceRoot }
 function Get-GtEnvironment { [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'EnvironmentTouched'),'called'); throw 'Fixture reached the environment.' }
 function Write-GtJson($Path,$Value) { $Value | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Path -Encoding UTF8 }
 '@ + [Environment]::NewLine + $lockSource
         [IO.File]::WriteAllText((Join-Path $fixture 'GameTest.Common.ps1'),$commonSource,[Text.UTF8Encoding]::new($true))
+        [IO.File]::Copy($HelperPath,(Join-Path $fixture 'GameTest.Build.ps1'))
         $buildProbe=Join-Path $fixture 'New-GameTestBuild.ps1'
         [IO.File]::WriteAllText($buildProbe,$Ast.Extent.Text,[Text.UTF8Encoding]::new($true))
         $ready=Join-Path $fixture 'Ready'; $release=Join-Path $fixture 'Release'
@@ -3737,6 +3739,7 @@ try {
         'tools/runtime-verification/Invoke-SolastaSemiAutoTest.ps1',
         'tools/runtime-verification/Probes/PresentationCapture.cs',
         'tools/game-test/GameTest.Common.ps1',
+        'tools/game-test/GameTest.Build.ps1',
         'tools/game-test/New-GameTestBuild.ps1',
         'tools/game-test/Clear-GameTestArtifacts.ps1',
         'tools/game-test/Invoke-GameTest.ps1',
@@ -3774,7 +3777,7 @@ try {
     $runner = Read-ContractSource $archived['tools/game-test/Invoke-GameTest.ps1']
     $result.packageManifest=Invoke-PackageManifestContracts (Join-Path $run 'PackageManifest') $runner $archived['tools/runtime-verification/Invoke-RuntimeVerification.ps1']
     $buildScript=Read-ContractSource $archived['tools/game-test/New-GameTestBuild.ps1']
-    $result.buildDiagnostics=Invoke-BuildDiagnosticContracts $buildScript $common (Join-Path $run 'BuildDiagnostics')
+    $result.buildDiagnostics=Invoke-BuildDiagnosticContracts $buildScript $common $archived['tools/game-test/GameTest.Build.ps1'] (Join-Path $run 'BuildDiagnostics')
     $result.buildStage=Invoke-BuildStageContracts $common (Join-Path $run 'BuildStage')
     $result.buildAssetRetention=Invoke-BuildAssetRetentionContracts (Join-Path $run 'BuildAssetRetention')
     $result.sourceIdentity=Invoke-SourceIdentityContracts $common (Join-Path $run 'SourceIdentity')

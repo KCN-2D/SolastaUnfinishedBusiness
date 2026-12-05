@@ -989,7 +989,7 @@ internal static partial class RacesContext
         private readonly HashSet<string> _profileKeys = new(StringComparer.Ordinal);
         private Texture2D _profile;
         private (SkinnedMeshRenderer Renderer, Mesh Mesh, int Level)[] _wardrobe = [];
-        private (SkinnedMeshRenderer Renderer, Mesh Mesh, bool Beard)[] _groom = [];
+        private (SkinnedMeshRenderer Renderer, Mesh Mesh, Transform[] Bones, bool Beard)[] _groom = [];
         private Mesh _templeSource;
         private (Vector4 Left, Vector4 Right) _temple;
         private Transform _chest;
@@ -999,11 +999,17 @@ internal static partial class RacesContext
         private float _hangingLength;
         private float _beardFitStart;
 
-        internal void Refresh(GraphicsCharacter graphics, LOD[] levels, Matrix4x4 headToAnatomy, float lipHeight)
+        internal void Refresh(GraphicsCharacter graphics, LOD[] levels, List<CharacterModelSkin> skins,
+            Matrix4x4 headToAnatomy, float lipHeight)
         {
             var groom = GroomRenderers(graphics.ShapeSkinnedMeshRenderersPerBodySlot)
                 .Where(part => SupportsClearance(part.Renderer, part.Beard))
-                .Select(part => (part.Renderer, part.Renderer.sharedMesh, part.Beard)).ToArray();
+                .Select(part =>
+                {
+                    var skin = skins.Find(candidate => candidate.Renderer == part.Renderer);
+                    return (part.Renderer, Mesh: skin?.RestMesh ?? part.Renderer.sharedMesh, Bones: skin?.RestBones,
+                        part.Beard);
+                }).ToArray();
             var hasTorso = graphics.RulesetCharacter is not RulesetCharacterHero hero ||
                            hero.CharacterInventory?.InventorySlotsByName.Values.Any(slot =>
                                slot.EquipedItem?.ItemDefinition.SlotTypes.Contains(EquipmentDefinitions.SlotTypeTorso)
@@ -1102,10 +1108,10 @@ internal static partial class RacesContext
         private void MeasureGroom()
         {
             _hangingLength = 0f;
-            foreach (var (renderer, mesh, beard) in _groom)
+            foreach (var (renderer, mesh, restBones, beard) in _groom)
             {
                 if (!renderer || !mesh) continue;
-                var bones = renderer.bones;
+                var bones = restBones ?? renderer.bones;
                 var head = Array.FindIndex(bones, bone => bone && bone.name == "Bip001 Head");
                 if (head < 0) continue;
 
@@ -1388,26 +1394,13 @@ internal static partial class RacesContext
             var hasTemple = _temple.Left != Vector4.zero || _temple.Right != Vector4.zero;
             if (!contour && !hasTemple) return;
 
-            // Cloth can replace the rendered mesh after the wardrobe is attached.
-            var meshChanged = false;
-            for (var index = 0; index < _groom.Length; index++)
-            {
-                var (renderer, previous, beard) = _groom[index];
-                if (!renderer) continue;
-
-                var mesh = renderer.sharedMesh;
-                if (mesh == previous) continue;
-                _groom[index] = (renderer, mesh, beard);
-                meshChanged = true;
-            }
-            if (meshChanged) MeasureGroom();
             if (!_head || !initializing && !_groom.Any(part =>
                     part.Renderer && part.Renderer.enabled && part.Renderer.isVisible)) return;
 
             var fromWorld = contour ? _chestToField * _chest.worldToLocalMatrix : Matrix4x4.identity;
             var toWorld = contour ? fromWorld.inverse : Matrix4x4.identity;
             var anatomy = _headToAnatomy * _head.worldToLocalMatrix;
-            foreach (var (renderer, _, beard) in _groom)
+            foreach (var (renderer, _, _, beard) in _groom)
             {
                 if (!renderer || !renderer.enabled || !initializing && !renderer.isVisible) continue;
                 Write(renderer, contour, beard, fromWorld, toWorld, anatomy, hasTemple && !beard);
@@ -1441,7 +1434,7 @@ internal static partial class RacesContext
                 _properties.SetMatrix(HeadFromWorld, anatomy);
                 _properties.SetTexture(Profile, profile ? profile : Texture2D.blackTexture);
                 if (!profile) return;
-                _properties.SetFloat(HasRadial, profile.format == TextureFormat.RGBAFloat ? 1f : 0f);
+                _properties.SetFloat(HasRadial, !beard && profile.format == TextureFormat.RGBAFloat ? 1f : 0f);
                 _properties.SetVector(ProfileGrid, new Vector4(1f / profile.width, 1f / profile.height, profile.width, profile.height));
                 _properties.SetMatrix(FromWorld, fromWorld);
                 _properties.SetMatrix(ToWorld, toWorld);
@@ -1453,7 +1446,7 @@ internal static partial class RacesContext
         internal void DetachGroom()
         {
             if (_profile || _temple.Left != Vector4.zero || _temple.Right != Vector4.zero)
-                foreach (var (renderer, _, _) in _groom)
+                foreach (var (renderer, _, _, _) in _groom)
                     if (renderer) Write(renderer, null);
             _groom = [];
             _head = null;
@@ -2176,7 +2169,7 @@ internal static partial class RacesContext
             var scalpLift = AdjustGroomCards(points, triangles, groups, offsets, movable, toSkin, ScalpOutward,
                 (point, direction) => ExcludeEar(point,
                     ScalpCardClearance(point, surface, anatomy.MultiplyPoint3x4(point), direction)),
-                cancellation, ScalpLiftLimit);
+                cancellation, ScalpLiftLimit, sampleWideCards: true);
             return sideLift || scalpLift;
 
             float ExcludeEar(Vector3 point, float lift)

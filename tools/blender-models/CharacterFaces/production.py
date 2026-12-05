@@ -7603,7 +7603,7 @@ def untangle_face_subdivisions(native, assembled, points, triangles, topology, g
     return candidate, proof
 
 
-def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, marks=None):
+def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, marks=None, chin_only=False):
     """Fair the saved head and update the shading of its authored poses."""
     transform = art.CONVERT @ art.matrix(skin['rendererToPrefab'])
     reference = np.asarray(assembled['vertices'], dtype=float).reshape(-1, 3)
@@ -7629,6 +7629,11 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     mobility *= 1. - socket_skin
     lower_face = lower_face_region(points, eyes, mouth, height)
     mobility *= lower_face
+    if chin_only:
+        lateral, depth, vertical = ((points - mouth) / height).T
+        chin = (art.smooth((-vertical - .25) / .35) * art.smooth((vertical + 1.03) / .20) *
+                art.smooth((.70 - np.abs(lateral)) / .34) * art.smooth((.95 - depth) / .40))
+        mobility = np.minimum(1., 1.7 * np.sqrt(mobility) * chin)
     protected = np.unique(points[:count][strength == 0.], axis=0)
     if len(reference) > count and len(protected):
         contact_distance = np.concatenate([
@@ -7675,24 +7680,33 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
             groups=groups, group_falloff=height * .14, additional_poses=guarded_poses)
         return position, facing, tissue
 
-    native_points = art.points(native['vertices'], transform)
-    recovered = restore_lower_face_controls(native_points, repaired, triangles, topology, groups, mobility, mouth, height)
+    if chin_only:
+        recovered = repaired
+    else:
+        native_points = art.points(native['vertices'], transform)
+        recovered = restore_lower_face_controls(native_points, repaired, triangles, topology, groups, mobility, mouth, height)
     accepted = retain_authored_poses(recovered)
     restored = art.points(accepted[0], transform)
     restored_mm = float(np.linalg.norm(restored - repaired, axis=1).max() * 1000)
-    target = fair_facial_surface(restored, topology, groups, np.sqrt(mobility), height * .058, height * .448)
+    if chin_only:
+        target = fair_facial_surface(restored, topology, groups, mobility, height * .055, height * .25)
+    else:
+        target = fair_facial_surface(restored, topology, groups, np.sqrt(mobility), height * .058, height * .448)
     before = lower_face_silhouettes(restored[representatives], edges, eyes, mouth, height)
-    front_before = front_jaw_profiles(restored[representatives], edges, mouth, height)
+    front_before = None if chin_only else front_jaw_profiles(restored[representatives], edges, mouth, height)
     silhouette_scale = 0.
-    for scale in (.75, .375, .1875):
+    for scale in ((1., .75, .375, .1875) if chin_only else (.75, .375, .1875)):
         candidate = retain_authored_poses(restored + scale * (target - restored))
         candidate_points = art.points(candidate[0][representatives], transform)
         after = lower_face_silhouettes(candidate_points, edges, eyes, mouth, height)
-        front_after = front_jaw_profiles(candidate_points, edges, mouth, height)
-        if (preserves_lower_face_silhouettes(before, after, height) and
-                preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True)):
-            accepted, silhouette_scale = candidate, scale
-            break
+        if not preserves_lower_face_silhouettes(before, after, height):
+            continue
+        if front_before is not None:
+            front_after = front_jaw_profiles(candidate_points, edges, mouth, height)
+            if not preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True):
+                continue
+        accepted, silhouette_scale = candidate, scale
+        break
     position, facing, tissue = accepted
     # Bringing the native controls back toward their original positions also
     # changes the chart. Recheck that chart at the final, rounded positions.
