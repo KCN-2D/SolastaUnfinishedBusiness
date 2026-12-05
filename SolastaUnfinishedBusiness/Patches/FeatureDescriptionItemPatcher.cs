@@ -276,8 +276,11 @@ public static class FeatureDescriptionItemPatcher
             hasBackgroundTool = true;
             descriptionChanged = item.featureDescription.Text != description ||
                                  !item.featureDescription.gameObject.activeSelf;
-            item.featureDescription.Text = description;
-            item.featureDescription.gameObject.SetActive(true);
+            if (descriptionChanged)
+            {
+                item.featureDescription.Text = description;
+                item.featureDescription.gameObject.SetActive(true);
+            }
         }
 
         var selectionItem = IsSelectionFeatureItem(item);
@@ -373,9 +376,13 @@ public static class FeatureDescriptionItemPatcher
 
     private static bool RefreshFeatureChoiceControls(FeatureDescriptionItem item, RectTransform itemRect)
     {
+        var dropdown = item.choiceDropdown;
+        var selector = item.choiceSelector;
+        var fitDropdown = dropdown && dropdown.gameObject.activeInHierarchy && dropdown.captionText;
+        var fitSelector = selector && selector.gameObject.activeInHierarchy && selector.currentLabel?.TMP_Text;
         var features = AvailableFeaturesRef(item);
 
-        if (features is not { Count: > 0 })
+        if ((!fitDropdown && !fitSelector) || features is not { Count: > 0 })
         {
             return false;
         }
@@ -388,9 +395,7 @@ public static class FeatureDescriptionItemPatcher
         }
 
         var changed = false;
-        var dropdown = item.choiceDropdown;
-
-        if (dropdown && dropdown.gameObject.activeInHierarchy && dropdown.captionText)
+        if (fitDropdown)
         {
             var control = dropdown.transform as RectTransform;
             var caption = dropdown.captionText;
@@ -456,9 +461,7 @@ public static class FeatureDescriptionItemPatcher
             }
         }
 
-        var selector = item.choiceSelector;
-
-        if (selector && selector.gameObject.activeInHierarchy && selector.currentLabel?.TMP_Text)
+        if (fitSelector)
         {
             changed |= ResizeFeatureChoiceControl(selector.transform as RectTransform,
                 selector.currentLabel.TMP_Text, titles, itemRect);
@@ -801,9 +804,8 @@ public static class FeatureDescriptionItemPatcher
     internal static bool IsSelectionFeatureItem(FeatureDescriptionItem item)
     {
         return item &&
-               (item.GetComponentsInParent<CharacterStageRaceSelectionPanel>(true).Length > 0 ||
-                item.GetComponentsInParent<CharacterStageClassSelectionPanel>(true).Length > 0 ||
-                item.GetComponentsInParent<CharacterStageSubclassSelectionPanel>(true).Length > 0);
+               UiTextHelpers.FindAncestorComponent<CharacterStagePanel>(item) is CharacterStageRaceSelectionPanel or
+                   CharacterStageClassSelectionPanel or CharacterStageSubclassSelectionPanel;
     }
 
     internal static bool RefreshSpeciesBaseWalkSpeedDescription(FeatureDescriptionItem item)
@@ -821,11 +823,13 @@ public static class FeatureDescriptionItemPatcher
             return false;
         }
 
-        var changed = item.featureDescription.Text != description;
+        if (item.featureDescription.Text == description)
+        {
+            return false;
+        }
 
         item.featureDescription.Text = description;
-
-        return changed;
+        return true;
     }
 
     private static bool PlaceSelectionFeatureText(GuiLabel label, RectTransform itemRect, ref float cursor)

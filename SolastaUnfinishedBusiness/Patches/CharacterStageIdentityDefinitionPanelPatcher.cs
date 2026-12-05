@@ -10,6 +10,7 @@ using SolastaUnfinishedBusiness.Api.Helpers;
 using SolastaUnfinishedBusiness.Models;
 using UnityEngine;
 using UnityEngine.UI;
+using Stopwatch = System.Diagnostics.Stopwatch;
 
 namespace SolastaUnfinishedBusiness.Patches;
 
@@ -170,6 +171,10 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
     [UsedImplicitly]
     public static class EnterStage_Patch
     {
+        private static readonly AccessTools.FieldRef<ScrollRect, bool> ScrollLayoutReady =
+            AccessTools.DeclaredField(typeof(ScrollRect), "m_HasRebuiltLayout") is { } field &&
+            field.FieldType == typeof(bool) ? AccessTools.FieldRefAccess<ScrollRect, bool>(field) : null;
+
         [UsedImplicitly]
         internal static void Prefix(
             CharacterStageIdentityDefinitionPanel __instance,
@@ -178,7 +183,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             __state = null;
             ToolsContext.FunctorRespec.RestoreAppearance(__instance.CharacterBuildingService, __instance.currentHero);
             var screen = __instance.GetComponentInParent<CharacterEditionScreen>();
-            CancelCustomizationPools(screen);
+            CancelCustomizationPreparation(screen);
             __state = UiHelpers.BeginNativePanelInitialization(screen, __instance,
                 () => screen.currentStagePanel == __instance && __instance.currentHero != null);
         }
@@ -200,7 +205,39 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
 
             code[sites[0]].opcode = OpCodes.Call;
             code[sites[0]].operand = new Action<GameObject, bool>(UiHelpers.RestorePreparedPanelActive).Method;
-            return code;
+            return code.ReplaceCalls(AccessTools.PropertySetter(typeof(ScrollRect), nameof(ScrollRect.normalizedPosition)),
+                1, "CharacterStageIdentityDefinitionPanel.EnterStage.ScrollPosition",
+                new CodeInstruction(OpCodes.Ldarg_0),
+                new CodeInstruction(OpCodes.Call,
+                    new Action<ScrollRect, Vector2, CharacterStageIdentityDefinitionPanel>(
+                        SetScrollPositionAfterLayout).Method));
+        }
+
+        private static void SetScrollPositionAfterLayout(ScrollRect scroll, Vector2 position,
+            CharacterStageIdentityDefinitionPanel panel)
+        {
+            if (ScrollLayoutReady == null || !scroll.isActiveAndEnabled || scroll.content != panel.globalTable)
+            {
+                scroll.normalizedPosition = position;
+                return;
+            }
+
+            // EnterStage has laid out this content. PostLayout updates the scrollbars,
+            // whose callbacks can read the layout before Unity marks it ready.
+            scroll.Rebuild(CanvasUpdate.Prelayout);
+            ref var ready = ref ScrollLayoutReady(scroll);
+            var previous = ready;
+            ready = true;
+            try
+            {
+                scroll.Rebuild(CanvasUpdate.PostLayout);
+                scroll.normalizedPosition = position;
+            }
+            catch
+            {
+                ready = previous;
+                throw;
+            }
         }
 
         [UsedImplicitly]
@@ -499,7 +536,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         {
             var modifier = panel.modifiers[index];
             if (!modifier || modifier.transform != panel.modifiersTable.GetChild(index) ||
-                modifier.GetComponentInParent<CharacterStageIdentityDefinitionPanel>() != panel)
+                UiTextHelpers.FindAncestorComponent<CharacterStageIdentityDefinitionPanel>(modifier) != panel)
             {
                 return false;
             }
@@ -511,7 +548,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
     private static bool OwnsChoiceGroup(CharacterCustomizationModifier modifier, Transform group,
         System.Collections.IList choices)
     {
-        var panel = modifier ? modifier.GetComponentInParent<CharacterStageIdentityDefinitionPanel>() : null;
+        var panel = UiTextHelpers.FindAncestorComponent<CharacterStageIdentityDefinitionPanel>(modifier);
         if (_releasingCustomizationChoices || !panel || !group || choices == null ||
             choices.Count != group.childCount ||
             (!panel.modifiers.Contains(modifier) && panel.voiceModifier != modifier && panel.backstoryModifier != modifier))
@@ -751,7 +788,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         private static void Postfix(CharacterStageIdentityDefinitionPanel __instance,
             ref System.Collections.IEnumerator __result)
         {
-            CancelCustomizationPools(__instance.GetComponentInParent<CharacterEditionScreen>());
+            CancelCustomizationPreparation(UiTextHelpers.FindAncestorComponent<CharacterEditionScreen>(__instance));
             __result = ReleaseAfterUnload(__instance, __result);
         }
 
@@ -807,22 +844,21 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         }
     }
 
-    private static WeakReference<CustomizationPoolPreparation> _customizationPoolPreparation;
+    private static WeakReference<CustomizationPreparation> _customizationPreparation;
 
-    private static CustomizationPoolPreparation ActiveCustomizationPoolPreparation() =>
-        _customizationPoolPreparation != null && _customizationPoolPreparation.TryGetTarget(out var preparation)
-            ? preparation : null;
+    private static CustomizationPreparation ActiveCustomizationPreparation() =>
+        _customizationPreparation?.TryGetTarget(out var preparation) == true ? preparation : null;
 
-    internal static void PrepareCustomizationPools(CharacterEditionScreen screen, CharacterStagePanel entered)
+    internal static void PrepareCustomizationControls(CharacterEditionScreen screen, CharacterStagePanel entered)
     {
         if (screen is not CharacterCreationScreen || screen.currentHero == null ||
-            !CustomizationPoolPreparation.BeforeIdentity(screen, entered))
+            !CustomizationPreparation.BeforeIdentity(screen, entered))
         {
-            CancelCustomizationPools(screen);
+            CancelCustomizationPreparation(screen);
             return;
         }
 
-        var active = ActiveCustomizationPoolPreparation();
+        var active = ActiveCustomizationPreparation();
         if (active?.Owner == screen)
         {
             return;
@@ -830,7 +866,7 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
 
         if (active != null)
         {
-            CancelCustomizationPools(active.Owner);
+            CancelCustomizationPreparation(active.Owner);
         }
 
         var identity = screen.RelevantStagePanels.OfType<CharacterStageIdentityDefinitionPanel>().SingleOrDefault();
@@ -839,20 +875,20 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             return;
         }
 
-        var preparation = new CustomizationPoolPreparation(screen, identity, screen.currentHero);
-        _customizationPoolPreparation = new WeakReference<CustomizationPoolPreparation>(preparation);
+        var preparation = new CustomizationPreparation(screen, identity, screen.currentHero);
+        _customizationPreparation = new WeakReference<CustomizationPreparation>(preparation);
         preparation.Routine = screen.StartCoroutine(preparation.Run());
     }
 
-    internal static void CancelCustomizationPools(CharacterEditionScreen screen)
+    internal static void CancelCustomizationPreparation(CharacterEditionScreen screen)
     {
-        var preparation = ActiveCustomizationPoolPreparation();
+        var preparation = ActiveCustomizationPreparation();
         if (preparation == null || !ReferenceEquals(preparation.Owner, screen))
         {
             return;
         }
 
-        _customizationPoolPreparation = null;
+        _customizationPreparation = null;
         preparation.Cancelled = true;
         if (screen && preparation.Routine != null)
         {
@@ -860,28 +896,32 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
         }
     }
 
-    private static List<string> ReadCustomizationPoolOptions(ICharacterBuildingService service,
-        CustomizationPoolPreparation.Selection selection, MorphotypeElementDefinition.ElementCategory category)
+    private static bool AddInactiveControl<T>(GameObject prefab, Transform table, List<T> controls) where T : Component
     {
-        return service.BuildMorphotypeOptionsList(category, selection.Sex, selection.Race, selection.SubRace,
-            category == MorphotypeElementDefinition.ElementCategory.Origin ? string.Empty : selection.Origin,
-            selection.Face, selection.Subclass, true);
+        // The stock pool establishes hierarchy and position while the panel is hidden.
+        // The normal binding path activates each control with the current hero's choices.
+        var element = Gui.GetPrefabFromPool(prefab, table);
+        if (!element.TryGetComponent<T>(out var control))
+        {
+            Gui.GuiService.PrefabPoolManager.ReturnElement(element);
+            return false;
+        }
+
+        element.SetActive(false);
+        controls.Add(control);
+        return true;
     }
 
-    private static void GrowCustomizationPool(GameObject prefab, PrefabPool pool)
-    {
-        // Native growth leaves each new element inactive and owned by its pool.
-        pool.IncreasePool(prefab, 1);
-    }
-
-    private sealed class CustomizationPoolPreparation(
+    private sealed class CustomizationPreparation(
         CharacterEditionScreen owner, CharacterStageIdentityDefinitionPanel panel, RulesetCharacterHero hero)
     {
+        private static readonly long PreparationBudget = Stopwatch.Frequency / 500;
+
         internal readonly CharacterEditionScreen Owner = owner;
         internal Coroutine Routine;
         internal bool Cancelled;
 
-        internal struct Selection
+        private struct Selection
         {
             internal CharacterRaceDefinition Race, SubRace;
             internal CharacterClassDefinition Class;
@@ -897,12 +937,11 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
                 string.Equals(Face, other.Face, StringComparison.Ordinal);
         }
 
-        private sealed class Demand(GameObject prefab, int count)
+        private sealed class ChoiceGroup(int count, Func<bool> addControl)
         {
-            internal readonly GameObject Prefab = prefab;
-            internal readonly int Count = count;
-            internal PrefabPool Pool;
-            internal int Limit;
+            internal int Remaining { get; private set; } = count;
+
+            internal void PrepareNext() => Remaining = addControl() ? Remaining - 1 : 0;
         }
 
         internal static bool BeforeIdentity(CharacterEditionScreen screen, CharacterStagePanel stage)
@@ -922,7 +961,8 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
 
         private bool Current() => !Cancelled && Owner && Owner.Visible && !Owner.Hiding &&
             Owner.gameObject.activeInHierarchy && panel && ReferenceEquals(Owner.currentHero, hero) &&
-            ReferenceEquals(panel.currentHero, hero) && BeforeIdentity(Owner, Owner.currentStagePanel);
+            !panel.gameObject.activeInHierarchy && ReferenceEquals(panel.currentHero, hero) &&
+            BeforeIdentity(Owner, Owner.currentStagePanel);
 
         private bool ReadSelection(ICharacterBuildingService service, out Selection selection)
         {
@@ -951,22 +991,30 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             return true;
         }
 
-        private List<Demand> BuildDemand(Selection selection,
+        private static List<string> ReadCustomizationOptions(ICharacterBuildingService service,
+            Selection selection, MorphotypeElementDefinition.ElementCategory category)
+        {
+            return service.BuildMorphotypeOptionsList(category, selection.Sex, selection.Race, selection.SubRace,
+                category == MorphotypeElementDefinition.ElementCategory.Origin ? string.Empty : selection.Origin,
+                selection.Face, selection.Subclass, true);
+        }
+
+        private List<ChoiceGroup> ChoiceGroups(Selection selection,
             Dictionary<MorphotypeElementDefinition.ElementCategory, List<string>> options)
         {
-            if (!OwnsCustomizationModifiers(panel)) return null;
-            var prototype = panel.modifierPrefab.GetComponent<CharacterCustomizationModifier>();
-            if (!prototype) return null;
-            var needed = new Dictionary<GameObject, int>();
-            void Add(GameObject prefab, int count)
+            var groups = new List<ChoiceGroup>();
+
+            void Add<T>(CharacterCustomizationModifier modifier, Transform table, GameObject prefab, List<T> controls,
+                int count) where T : ChoiceToggle
             {
-                if (!prefab || count <= 0) return;
-                needed.TryGetValue(prefab, out var existing);
-                needed[prefab] = checked(existing + count);
+                var missing = count - controls.Count;
+                if (prefab && missing > 0 && OwnsChoiceGroup(modifier, table, controls))
+                {
+                    groups.Add(new ChoiceGroup(missing, () => AddInactiveControl(prefab, table, controls)));
+                }
             }
 
             var categories = MorphotypeElementDefinition.CommonCategories;
-            Add(panel.modifierPrefab, Math.Max(0, categories.Length - panel.modifiers.Count));
             for (var index = 0; index < categories.Length; index++)
             {
                 var category = categories[index];
@@ -982,29 +1030,25 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
                         dependency[0] == definition.DependencyNoneEntry) continue;
                 }
 
-                var modifier = index < panel.modifiers.Count ? panel.modifiers[index] : prototype;
-                var owned = index < panel.modifiers.Count;
+                var modifier = panel.modifiers[index];
                 switch (definition.ChoiceForm)
                 {
                     case MorphotypeCategoryDefinition.Form.Color:
-                        Add(modifier.colorChoicePrefab, Math.Max(0, values.Count -
-                            (owned && OwnsChoiceGroup(modifier, modifier.colorsGroup, modifier.colorChoiceToggles)
-                                ? modifier.colorChoiceToggles.Count : 0)));
+                        Add(modifier, modifier.colorsGroup, modifier.colorChoicePrefab, modifier.colorChoiceToggles,
+                            values.Count);
                         break;
                     case MorphotypeCategoryDefinition.Form.Image:
-                        Add(modifier.imageChoicePrefab, Math.Max(0, values.Count -
-                            (owned && OwnsChoiceGroup(modifier, modifier.imagesGroup, modifier.imageChoiceToggles)
-                                ? modifier.imageChoiceToggles.Count : 0)));
+                        Add(modifier, modifier.imagesGroup, modifier.imageChoicePrefab, modifier.imageChoiceToggles,
+                            values.Count);
                         break;
                     case MorphotypeCategoryDefinition.Form.Label:
-                        Add(modifier.labelChoicePrefab, Math.Max(0, values.Count -
-                            (owned && OwnsChoiceGroup(modifier, modifier.labelsGroup, modifier.labelChoiceToggles)
-                                ? modifier.labelChoiceToggles.Count : 0)));
+                        Add(modifier, modifier.labelsGroup, modifier.labelChoicePrefab, modifier.labelChoiceToggles,
+                            values.Count);
                         break;
                 }
             }
 
-            return needed.Select(pair => new Demand(pair.Key, pair.Value)).ToList();
+            return groups;
         }
 
         internal System.Collections.IEnumerator Run()
@@ -1012,15 +1056,15 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
             try
             {
                 yield return null;
-                if (!Current()) yield break;
+                if (!Current() || !OwnsCustomizationModifiers(panel)) yield break;
                 var service = Owner.CharacterBuildingService;
                 var categories = MorphotypeElementDefinition.CommonCategories;
                 var options = new Dictionary<MorphotypeElementDefinition.ElementCategory, List<string>>();
                 Selection selection = default;
                 var selected = false;
                 var categoryIndex = 0;
-                List<Demand> demand = null;
-                var demandIndex = 0;
+                List<ChoiceGroup> groups = null;
+                var groupIndex = 0;
                 while (Current())
                 {
                     if (Owner.Showing || Owner.InTransition)
@@ -1031,76 +1075,59 @@ public static class CharacterStageIdentityDefinitionPanelPatcher
 
                     if (!ReadSelection(service, out var now))
                     {
-                        options.Clear(); demand = null; selected = false; categoryIndex = demandIndex = 0;
+                        selected = false;
                         yield return null;
                         continue;
                     }
 
                     if (!selected || !selection.Same(now))
                     {
-                        selection = now; selected = true; options.Clear(); demand = null;
-                        categoryIndex = demandIndex = 0;
+                        selection = now;
+                        selected = true;
+                        options.Clear();
+                        groups = null;
+                        categoryIndex = groupIndex = 0;
                     }
 
-                    if (categoryIndex < categories.Length)
+                    var started = Stopwatch.GetTimestamp();
+                    do
                     {
-                        var category = categories[categoryIndex++];
-                        options[category] = MorphotypeElementDefinition.IsModifiedBySlider(category)
-                            ? new List<string> { category.ToString() }
-                            : ReadCustomizationPoolOptions(service, selection, category);
-                        if (options[category] == null) yield break;
-                        yield return null;
-                        continue;
-                    }
-
-                    if (demand == null)
-                    {
-                        demand = BuildDemand(selection, options);
-                        if (demand == null) yield break;
-                        yield return null;
-                        continue;
-                    }
-
-                    if (demandIndex < demand.Count)
-                    {
-                        var item = demand[demandIndex];
-                        if (!item.Prefab) yield break;
-                        if (!item.Pool)
+                        if (panel.modifiers.Count < categories.Length)
                         {
-                            // A seed borrow can itself create one native instance. Return it
-                            // before yielding, and leave any further growth for another frame.
-                            var manager = Gui.GuiService.PrefabPoolManager;
-                            GameObject seed = null;
-                            try
-                            {
-                                seed = manager.GetElement(item.Prefab, false);
-                                item.Pool = seed.GetComponent<PrefabPoolElement>().Pool;
-                            }
-                            finally
-                            {
-                                if (seed) manager.ReturnElement(seed);
-                            }
-
-                            item.Limit = checked(item.Pool.PoolSize + Math.Max(0, item.Count - item.Pool.Count));
+                            if (!AddInactiveControl(panel.modifierPrefab, panel.modifiersTable, panel.modifiers))
+                                yield break;
                         }
-                        else if (item.Pool.Count < item.Count && item.Pool.PoolSize < item.Limit)
+                        else if (categoryIndex < categories.Length)
                         {
-                            GrowCustomizationPool(item.Prefab, item.Pool);
+                            var category = categories[categoryIndex++];
+                            if (MorphotypeElementDefinition.IsModifiedBySlider(category))
+                            {
+                                options[category] = [category.ToString()];
+                            }
+                            else
+                            {
+                                var values = ReadCustomizationOptions(service, selection, category);
+                                if (values == null) yield break;
+                                options[category] = values;
+                            }
                         }
-                        else demandIndex++;
-                    }
+                        else
+                        {
+                            groups ??= ChoiceGroups(selection, options);
+                            if (groups == null || groupIndex >= groups.Count) yield break;
 
-                    if (demandIndex == demand.Count)
-                    {
-                        yield break;
-                    }
+                            var group = groups[groupIndex];
+                            group.PrepareNext();
+                            if (group.Remaining == 0) groupIndex++;
+                        }
+                    } while (Stopwatch.GetTimestamp() - started < PreparationBudget);
 
                     yield return null;
                 }
             }
             finally
             {
-                if (ReferenceEquals(ActiveCustomizationPoolPreparation(), this)) _customizationPoolPreparation = null;
+                if (ReferenceEquals(ActiveCustomizationPreparation(), this)) _customizationPreparation = null;
             }
         }
     }

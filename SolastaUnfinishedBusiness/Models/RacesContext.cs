@@ -953,6 +953,14 @@ internal static partial class RacesContext
         graphics.CharacterType == GraphicsCharacterDefinitions.CharacterType.Photo &&
         graphics.RulesetCharacter is { } actor && AppearanceEdits.TryGetValue(actor, out var edit) && edit.ApplyingFace;
 
+    private static bool UsesStagedAppearanceFit(GraphicsCharacter graphics) =>
+        ApplyingAppearanceEdit(graphics) != null || UsesCompleteCharacterModels &&
+        (IsFaceEditPortrait(graphics) || graphics is GraphicsCharacterHero &&
+            graphics.CharacterType is (GraphicsCharacterDefinitions.CharacterType.Inventory or
+                GraphicsCharacterDefinitions.CharacterType.ActiveCharacter or GraphicsCharacterDefinitions.CharacterType.Photo) &&
+            ReferenceEquals(graphics.RulesetCharacter,
+                ServiceRepository.GetService<ICharacterBuildingService>()?.CurrentLocalHeroCharacter));
+
     private static bool IsSupersededAppearancePreview(GraphicsCharacter graphics) =>
         ApplyingAppearanceEdit(graphics) is { } edit && edit.Revision != edit.ApplyingRevision;
 
@@ -5632,6 +5640,7 @@ internal static partial class RacesContext
         private GraphicsCharacterFactoryManager _sourcePreparationFactory;
         private int _sourcePreparationRequest;
         private bool _busy, _suspended, _initializationFailed, _refreshPending, _awaitingNativeParts;
+        private int _wardrobeRequestedFrame = -1;
         private int _materialRefreshDepth;
         private bool _materialRefreshPending, _materialRefreshFailed;
         private int _initializationDepth;
@@ -5641,7 +5650,8 @@ internal static partial class RacesContext
         internal bool WaitingForGroomGeometry => IsPreparingAppearanceFit &&
             _groomContactWork.Values.Any(work => !work.Result.IsCompleted);
         internal bool HasPendingGroomFit => _groomContactWork.Count != 0;
-        internal bool IsPending => _refreshPending || IsPreparingAppearanceFit || HasPendingGroomFit;
+        internal bool IsPending => _refreshPending || IsPreparingAppearanceFit || HasPendingGroomFit ||
+                                   _wardrobeRequestedFrame >= 0;
         internal bool HasSources => _skins.Count != 0 || _materials.Count != 0 || _packs.Count != 0 || _nativeSources.Count != 0;
         internal bool HasCatalogSources => _catalog != null && HasSources || _preparedSources != null || _sourcePreparation != null;
         private bool OnlySourceSnapshots => _graphics && _catalog == null && _sourceGraph == null &&
@@ -6300,19 +6310,31 @@ internal static partial class RacesContext
 
         private sealed class AppearanceFit(
             Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> bindings,
-            List<(CharacterModelSkin Skin, string Key)> grooms = null)
+            List<(CharacterModelSkin Skin, string Key)> grooms = null,
+            bool jointsPending = false)
         {
             internal readonly Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> Bindings = bindings;
             internal List<(CharacterModelSkin Skin, string Key)> Grooms { get; private set; } = grooms;
             internal Dictionary<SkinnedMeshRenderer, string[]> FaceExpressions { get; private set; }
             internal CustomModels.SkinMeshSource.SourceGraph PreparedGraph { get; private set; }
             internal bool FaceAgePrepared { get; private set; }
+            internal bool JointsPending { get; private set; } = jointsPending;
             internal int PreparedFrame { get; private set; } = Time.frameCount;
 
-            internal void CompleteFacePreparation(List<(CharacterModelSkin Skin, string Key)> groomsToFit,
-                Dictionary<SkinnedMeshRenderer, string[]> faceExpressions)
+            internal void CompleteJointPreparation()
+            {
+                JointsPending = false;
+                HoldPreparationFrame();
+            }
+
+            internal void CompleteGroomPreparation(List<(CharacterModelSkin Skin, string Key)> groomsToFit)
             {
                 Grooms = groomsToFit;
+                HoldPreparationFrame();
+            }
+
+            internal void CompleteAgePreparation(Dictionary<SkinnedMeshRenderer, string[]> faceExpressions)
+            {
                 FaceExpressions = faceExpressions;
                 FaceAgePrepared = true;
                 HoldPreparationFrame();
@@ -6344,6 +6366,7 @@ internal static partial class RacesContext
                                              pair.Value.Result.IsCompleted && !pair.Value.CanPrepare);
         private bool AppearanceFitReady => _appearanceFit is { } fit && fit.PreparedFrame != Time.frameCount &&
                                            (fit.PreparedGraph != null || fit.Grooms == null ||
+                                            !fit.FaceAgePrepared && UsesStagedAppearanceFit(_graphics) ||
                                             !HasPendingGroomFit || GroomContactReady);
 
         private static bool HasAppearancePreparationTime => _appearancePreparationFrame != Time.frameCount ||
@@ -6374,6 +6397,19 @@ internal static partial class RacesContext
                 }
                 else if (!_awaitingNativeParts) PrepareCompletedGroomContact();
             }
+
+            if (_wardrobeRequestedFrame >= 0 && _wardrobeRequestedFrame != Time.frameCount &&
+                _graphics && !IsInitializing && !IsPreparingAppearanceFit && !HasPendingGroomFit &&
+                !_refreshPending && !_characterModelsUnloading && !DeferCharacterModelRefresh &&
+                !CharacterModelCreations.ContainsKey(_graphics) && HasAppearancePreparationTime)
+            {
+                BeginAppearancePreparationSlice();
+                _wardrobeRequestedFrame = -1;
+                try { ApplyGroomWardrobe(); }
+                catch (Exception exception) { ReportCharacterModelError("groom wardrobe", exception); }
+                finally { SynchronizeCharacterModelRefreshPending(); }
+            }
+
             _groomWardrobe.Apply();
         }
 
@@ -6381,7 +6417,7 @@ internal static partial class RacesContext
         {
             // Several light detail levels can fit in one frame. Keep publication
             // on a separate frame and stop preparing once this slice is spent.
-            var batch = ApplyingAppearanceEdit(_graphics) != null || IsFaceEditPortrait(_graphics);
+            var batch = UsesStagedAppearanceFit(_graphics);
             foreach (var pair in _groomContactWork)
             {
                 var work = pair.Value;
@@ -6422,10 +6458,28 @@ internal static partial class RacesContext
 
         private void RefreshGroomWardrobe()
         {
-            if (UsesCompleteCharacterModels && _faceAgeFrame.Scale > 0f)
-                _groomWardrobe.Refresh(_graphics, CharacterModelLodStates.TryGetValue(_graphics, out var lod) ?
-                    lod.Levels : SkinJointLods(_graphics), _skins, _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity),
-                    _faceAgeFrame.LipHeight);
+            if (!UsesCompleteCharacterModels || _faceAgeFrame.Scale <= 0f) return;
+            if (UsesStagedAppearanceFit(_graphics))
+            {
+                // Contact with the new equipment can generate a contour texture. Give it
+                // a slice of its own after publishing the new face and cloth sources.
+                if (_wardrobeRequestedFrame < 0)
+                {
+                    _wardrobeRequestedFrame = Time.frameCount;
+                    _characterModelRefreshPending = true;
+                }
+                return;
+            }
+
+            ApplyGroomWardrobe();
+        }
+
+        private void ApplyGroomWardrobe()
+        {
+            if (!UsesCompleteCharacterModels || _faceAgeFrame.Scale <= 0f) return;
+            _groomWardrobe.Refresh(_graphics, CharacterModelLodStates.TryGetValue(_graphics, out var lod) ?
+                lod.Levels : SkinJointLods(_graphics), _skins, _faceAgeFrame.AnatomicalCoordinates(Matrix4x4.identity),
+                _faceAgeFrame.LipHeight);
         }
 
         private static bool TryFaceAgeFrame(GraphicsCharacter graphics, CharacterModelSkin skin, out FaceAgeFrame frame)
@@ -6948,8 +7002,11 @@ internal static partial class RacesContext
                 DeferRefresh();
                 return;
             }
-            if (IsPreparingAppearanceFit && (!AppearanceFitReady || IsSupersededAppearancePreview(graphics))) return;
+            var staged = UsesStagedAppearanceFit(graphics);
+            if (IsPreparingAppearanceFit && (!AppearanceFitReady || IsSupersededAppearancePreview(graphics) ||
+                                             staged && !HasAppearancePreparationTime)) return;
             if (!EnsurePreparedSources(graphics, catalog)) return;
+            if (staged && IsPreparingAppearanceFit) BeginAppearancePreparationSlice();
             var preparationStarted = Stopwatch.GetTimestamp();
             var published = false;
             var preparedSources = _preparedSources; _preparedSources = null;
@@ -7005,19 +7062,32 @@ internal static partial class RacesContext
                 if (sameSources && _appearanceFit is { } ready)
                 {
                     bindings = ready.Bindings;
+                    if (ready.JointsPending)
+                    {
+                        PrepareJoints(graphics, bindings, jointLods);
+                        ready.CompleteJointPreparation();
+                        return;
+                    }
+
                     if (ready.Grooms == null)
                     {
                         var deferred = new List<(CharacterModelSkin Skin, string Key)>();
                         PrepareFaceAndGroomFit(graphics, jointLods ?? SkinJointLods(graphics), bindings, deferred);
-                        // Prepare age shapes while the groom workers run, before validating and publishing the source graph.
-                        ready.CompleteFacePreparation(deferred, PrepareFaceAge(graphics, bindings));
-                        // A prepared face or groom edit can continue within this slice.
-                        if (deferred.Count != 0 ||
-                            (ApplyingAppearanceEdit(graphics) == null && !IsFaceEditPortrait(graphics)) ||
-                            !HasAppearancePreparationTime ||
+                        ready.CompleteGroomPreparation(deferred);
+                        if (staged && (!HasAppearancePreparationTime ||
+                                       Stopwatch.GetTimestamp() - preparationStarted >= AppearancePreparationBudget))
+                            return;
+                    }
+
+                    if (staged && !ready.FaceAgePrepared)
+                    {
+                        ready.CompleteAgePreparation(PrepareFaceAge(graphics, bindings));
+                        if (!HasAppearancePreparationTime ||
                             Stopwatch.GetTimestamp() - preparationStarted >= AppearancePreparationBudget)
                             return;
                     }
+
+                    if (ready.PreparedGraph == null && HasPendingGroomFit && !GroomContactReady) return;
                     publishingFit = ready;
                     _appearanceFit = null;
                     if (ready.PreparedGraph == null)
@@ -7057,16 +7127,15 @@ internal static partial class RacesContext
                     foreach (var skin in _skins.Where(skin => skin.ChangesSource))
                         if (_catalog?.Binding(skin.Source.Original, skin.Fingerprint) is { } binding)
                             bindings.Add(skin.Renderer, binding);
-                    PrepareJoints(graphics, bindings, jointLods);
-                    var edit = ApplyingAppearanceEdit(graphics);
-                    if (edit != null || jointRenderers != null && IsFaceEditPortrait(graphics))
+                    if (staged)
                     {
-                        // Keep joint creation and groom preparation in separate updates.
-                        edit?.HoldFrame();
+                        // Let the factory finish the native actor before taking a slice for custom surfaces.
+                        HoldAppearancePreview(graphics);
                         _jointLods = jointLods;
-                        _appearanceFit = new AppearanceFit(bindings);
+                        _appearanceFit = new AppearanceFit(bindings, jointsPending: true);
                         return;
                     }
+                    PrepareJoints(graphics, bindings, jointLods);
                     var deferred = jointRenderers != null && graphics.CharacterType == GraphicsCharacterDefinitions.CharacterType.Photo
                         ? new List<(CharacterModelSkin Skin, string Key)>()
                         : null;
@@ -7366,6 +7435,7 @@ internal static partial class RacesContext
             {
             _refreshPending = false;
             _awaitingNativeParts = false;
+            _wardrobeRequestedFrame = -1;
             _appearanceFit = null;
             _suspended = false;
             if (preserveGroom) _groomWardrobe.DetachGroom();

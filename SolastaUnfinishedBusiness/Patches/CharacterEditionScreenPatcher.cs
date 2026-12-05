@@ -85,7 +85,7 @@ public static class CharacterEditionScreenPatcher
         [UsedImplicitly]
         public static void Prefix(CharacterEditionScreen __instance)
         {
-            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPools(__instance);
+            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPreparation(__instance);
             if (__instance is CharacterCreationScreen)
             {
                 // The screen is reused after named creation and respec sessions.
@@ -100,7 +100,11 @@ public static class CharacterEditionScreenPatcher
     {
         [UsedImplicitly]
         public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
-            instructions.ReplaceCalls(
+            instructions.ReplaceCalls(AccessTools.DeclaredMethod(typeof(StageDisk), nameof(StageDisk.Bind)),
+                1, "CharacterEditionScreen.RefreshStageDisks.Caption",
+                new CodeInstruction(OpCodes.Call,
+                    new Action<StageDisk, string, StageDisk.Status, string>(UiTextHelpers.BindCharacterEditionStageDisk).Method))
+                .ReplaceCalls(
                 AccessTools.Method(typeof(LayoutRebuilder), nameof(LayoutRebuilder.ForceRebuildLayoutImmediate)),
                 1, "CharacterEditionScreen.RefreshStageDisks.Layout",
                 new CodeInstruction(OpCodes.Call,
@@ -137,7 +141,7 @@ public static class CharacterEditionScreenPatcher
     {
         [UsedImplicitly]
         public static void Prefix(CharacterEditionScreen __instance) =>
-            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPools(__instance);
+            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPreparation(__instance);
     }
 
     [HarmonyPatch(typeof(CharacterEditionScreen), nameof(CharacterEditionScreen.DoAbort))]
@@ -148,7 +152,7 @@ public static class CharacterEditionScreenPatcher
         [UsedImplicitly]
         public static void Prefix([NotNull] CharacterEditionScreen __instance)
         {
-            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPools(__instance);
+            CharacterStageIdentityDefinitionPanelPatcher.CancelCustomizationPreparation(__instance);
             ToolsContext.FunctorRespec.Abort(__instance);
             //PATCH: Unregisters hero from level up context (MULTICLASS)
             LevelUpHelper.UnregisterHero(__instance.currentHero);
@@ -193,7 +197,7 @@ public static class CharacterEditionScreenPatcher
         public static void Postfix(CharacterEditionScreen __instance, CharacterStagePanel stagePanel)
         {
             ToolsContext.FunctorRespec.StageEntered(__instance, stagePanel);
-            CharacterStageIdentityDefinitionPanelPatcher.PrepareCustomizationPools(__instance, stagePanel);
+            CharacterStageIdentityDefinitionPanelPatcher.PrepareCustomizationControls(__instance, stagePanel);
         }
     }
 

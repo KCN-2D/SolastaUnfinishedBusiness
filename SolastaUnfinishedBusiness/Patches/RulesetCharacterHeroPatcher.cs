@@ -31,6 +31,75 @@ namespace SolastaUnfinishedBusiness.Patches;
 [UsedImplicitly]
 public static class RulesetCharacterHeroPatcher
 {
+    internal sealed class StartingEquipmentRefresh
+    {
+        [ThreadStatic] private static StartingEquipmentRefresh _active;
+
+        private readonly RulesetCharacterHero _hero;
+        private readonly StartingEquipmentRefresh _previous;
+        private bool _pending;
+
+        private StartingEquipmentRefresh(RulesetCharacterHero hero)
+        {
+            _hero = hero;
+            _previous = _active;
+        }
+
+        internal static StartingEquipmentRefresh Begin(RulesetCharacterHero hero)
+        {
+            return ReferenceEquals(_active?._hero, hero) ? null : _active = new StartingEquipmentRefresh(hero);
+        }
+
+        internal void Complete()
+        {
+            _active = _previous;
+            if (_pending)
+            {
+                _hero.RefreshAfterInventoryChange();
+            }
+        }
+
+        internal static void RefreshAfterItemChange(RulesetCharacterHero hero, RulesetItem item)
+        {
+            if (ReferenceEquals(_active?._hero, hero))
+            {
+                // Starting equipment changes several slots in one operation. Keep immediate
+                // refreshes for items that can affect the eligibility of subsequent items.
+                if (item?.ItemDefinition is { StaticProperties.Count: 0 } &&
+                    item.DynamicItemProperties.Count == 0 && hero.ItemEquipedCallback == null)
+                {
+                    _active._pending = true;
+                    return;
+                }
+
+                _active._pending = false;
+            }
+
+            hero.RefreshAfterInventoryChange();
+        }
+    }
+
+    [HarmonyPatch]
+    [UsedImplicitly]
+    public static class StartingEquipmentItemChange_Patch
+    {
+        [UsedImplicitly]
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            yield return AccessTools.DeclaredMethod(typeof(RulesetCharacterHero), nameof(RulesetCharacterHero.ItemEquiped));
+            yield return AccessTools.DeclaredMethod(typeof(RulesetCharacterHero), nameof(RulesetCharacterHero.ItemUnequiped));
+        }
+
+        [UsedImplicitly]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions,
+            MethodBase __originalMethod) =>
+            instructions.ReplaceCalls(AccessTools.DeclaredMethod(typeof(RulesetCharacterHero),
+                    nameof(RulesetCharacterHero.RefreshAfterInventoryChange)), 1, __originalMethod.Name,
+                new CodeInstruction(OpCodes.Ldarg_3),
+                new CodeInstruction(OpCodes.Call,
+                    new Action<RulesetCharacterHero, RulesetItem>(StartingEquipmentRefresh.RefreshAfterItemChange).Method));
+    }
+
     [HarmonyPatch]
     [SuppressMessage("Minor Code Smell", "S101:Types should be named in PascalCase", Justification = "Patch")]
     [UsedImplicitly]

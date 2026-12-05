@@ -5,6 +5,7 @@ using HarmonyLib;
 using JetBrains.Annotations;
 using SolastaUnfinishedBusiness.Api.Helpers;
 using SolastaUnfinishedBusiness.Models;
+using UnityEngine;
 
 namespace SolastaUnfinishedBusiness.Patches;
 
@@ -13,6 +14,40 @@ public static class CharacterStageAbilityScoresPanelPatcher
 {
     private const CharacterStageAbilityScoresPanel.AbilityScoreMethod PointBuyMethod =
         CharacterStageAbilityScoresPanel.AbilityScoreMethod.PointSystem;
+
+    private static void RefreshAbilityBonusSources(CharacterStageAbilityScoresPanel panel)
+    {
+        var table = panel.abilityScoresTable;
+        if (!panel.creationMode || !table) return;
+
+        for (var index = 0; index < table.childCount; index++)
+        {
+            if (!table.GetChild(index).TryGetComponent<AbilityRollBox>(out var box) ||
+                !box.abilityBonusSourceLabel || !box.abilityBonusSourceLabel.gameObject.activeSelf ||
+                box.AbilityScore == null)
+            {
+                continue;
+            }
+
+            var fromBackground = false;
+            var fromAnotherSource = false;
+            foreach (var modifier in box.AbilityScore.ActiveModifiers)
+            {
+                if (modifier.Operation != FeatureDefinitionAttributeModifier.AttributeModifierOperation.Additive ||
+                    Mathf.RoundToInt(modifier.Value) == 0) continue;
+                if (modifier.Tags.Contains(AttributeDefinitions.TagBackground)) fromBackground = true;
+                else fromAnotherSource = true;
+            }
+
+            var label = box.abilityBonusSourceLabel;
+            var term = string.Empty;
+            if (fromBackground != fromAnotherSource)
+            {
+                term = fromBackground ? "Stage/&BackgroundSelectionStageTitle" : "Stage/&AbilityScoresBonusFromRaceTitle";
+            }
+            if (label.Text != term) label.Text = term;
+        }
+    }
 
     private static bool ShouldForcePointBuy(CharacterStageAbilityScoresPanel panel)
     {
@@ -283,6 +318,7 @@ public static class CharacterStageAbilityScoresPanelPatcher
         public static void Postfix(CharacterStageAbilityScoresPanel __instance)
         {
             RefreshAbilityScoreMethodUiState(__instance);
+            RefreshAbilityBonusSources(__instance);
         }
     }
 

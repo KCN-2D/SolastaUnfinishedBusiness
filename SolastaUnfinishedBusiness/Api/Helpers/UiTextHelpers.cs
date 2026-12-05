@@ -1299,6 +1299,23 @@ internal static class UiTextHelpers
         private void OnDisable() { RestoreOwnedLayout(); _busy = false; }
     }
 
+    [ThreadStatic] private static StageDisk _bindingStageDisk;
+
+    internal static void BindCharacterEditionStageDisk(StageDisk disk, string caption, StageDisk.Status status,
+        string description)
+    {
+        var previous = _bindingStageDisk;
+        _bindingStageDisk = disk;
+        try
+        {
+            disk.Bind(caption, status, description);
+        }
+        finally
+        {
+            _bindingStageDisk = previous;
+        }
+    }
+
     internal static void FitCharacterEditionProgressBar(CharacterEditionScreen screen)
     {
         if (!screen || !screen.stageDiskList)
@@ -1312,70 +1329,80 @@ internal static class UiTextHelpers
             return;
         }
 
-        foreach (var disk in screen.stageDiskList.GetComponentsInChildren<StageDisk>(false))
-        {
-            FitCharacterEditionStageCaption(disk);
-        }
-
+        FitStageCaptions(screen, screen.stageDiskList, null);
         layout?.RememberCaptionFits();
     }
 
     internal static void FitCharacterEditionStageCaption(StageDisk disk)
     {
-        if (!disk || !disk.caption?.TMP_Text ||
-            disk.transform.parent is not RectTransform parent ||
-            FindAncestorComponent<CharacterEditionScreen>(disk) is not { } screen)
+        // The edition screen fits its captions after native binding has placed every disk.
+        if (disk && disk != _bindingStageDisk && disk.caption?.TMP_Text &&
+            disk.transform.parent is RectTransform parent &&
+            FindAncestorComponent<CharacterEditionScreen>(disk) is { } screen)
         {
+            FitStageCaptions(screen, parent, disk);
+        }
+    }
+
+    private static void FitStageCaptions(CharacterEditionScreen screen, RectTransform parent, StageDisk target)
+    {
+        var corners = new Vector3[4];
+        var screenInterval = HorizontalInterval(screen.RectTransform);
+        var buttons = screen.GetComponentsInChildren<GuiButtonSetup>(false)
+            .Where(button => button.basicLabel && FindAncestorComponent<GuiPanel>(button) == screen)
+            .Select(button => HorizontalInterval((RectTransform)button.transform)).ToArray();
+        var disks = parent.GetComponentsInChildren<StageDisk>(false)
+            .Where(disk => disk.transform.parent == parent)
+            .Select(disk => (Disk: disk, Center: parent.InverseTransformPoint(disk.transform.position).x)).ToArray();
+
+        if (target)
+        {
+            Fit(target, parent.InverseTransformPoint(target.transform.position).x);
             return;
         }
 
-        var text = disk.caption.TMP_Text;
+        foreach (var (disk, center) in disks)
+        {
+            Fit(disk, center);
+        }
+
+        (float Left, float Right) HorizontalInterval(RectTransform rect)
+        {
+            rect.GetWorldCorners(corners);
+            return (parent.InverseTransformPoint(corners[0]).x, parent.InverseTransformPoint(corners[2]).x);
+        }
+
+        void Fit(StageDisk disk, float center)
+        {
+            if (!disk.caption?.TMP_Text)
+            {
+                return;
+            }
+
+            var (left, right) = screenInterval;
+            foreach (var (buttonLeft, buttonRight) in buttons)
+            {
+                if (buttonRight <= center) left = Mathf.Max(left, buttonRight + 4f);
+                else if (buttonLeft >= center) right = Mathf.Min(right, buttonLeft - 4f);
+            }
+
+            // Captions can extend beyond the disk list. Reserve the space between
+            // adjacent disk centers and the screen or footer button at each edge.
+            foreach (var (_, siblingCenter) in disks)
+            {
+                var midpoint = (center + siblingCenter) * 0.5f;
+                if (siblingCenter < center) left = Mathf.Max(left, midpoint);
+                else if (siblingCenter > center) right = Mathf.Min(right, midpoint);
+            }
+
+            FitStageCaption(disk.caption.TMP_Text, parent, center, left, right);
+        }
+    }
+
+    private static void FitStageCaption(TMP_Text text, RectTransform parent, float center, float left, float right)
+    {
         var state = text.GetComponent<TextFitState>() ?? text.gameObject.AddComponent<TextFitState>();
         state.Capture(text);
-        var center = parent.InverseTransformPoint(disk.transform.position).x;
-        // The native list bounds contain only the small stage disks. Captions extend
-        // beyond those bounds, so reserve text space between disk centers and screen edges.
-        var corners = new Vector3[4];
-        screen.RectTransform.GetWorldCorners(corners);
-        var left = parent.InverseTransformPoint(corners[0]).x;
-        var right = parent.InverseTransformPoint(corners[2]).x;
-        foreach (var setup in screen.GetComponentsInChildren<GuiButtonSetup>(false))
-        {
-            if (!setup.basicLabel || FindAncestorComponent<GuiPanel>(setup) != screen)
-            {
-                continue;
-            }
-
-            ((RectTransform)setup.transform).GetWorldCorners(corners);
-            var buttonLeft = parent.InverseTransformPoint(corners[0]).x;
-            var buttonRight = parent.InverseTransformPoint(corners[2]).x;
-            if (buttonRight <= center)
-            {
-                left = Mathf.Max(left, buttonRight + 4f);
-            }
-            else if (buttonLeft >= center)
-            {
-                right = Mathf.Min(right, buttonLeft - 4f);
-            }
-        }
-
-        foreach (var sibling in parent.GetComponentsInChildren<StageDisk>(false))
-        {
-            if (sibling != disk && sibling.transform.parent == parent)
-            {
-                var siblingCenter = parent.InverseTransformPoint(sibling.transform.position).x;
-                var midpoint = (center + siblingCenter) * 0.5f;
-                if (siblingCenter < center)
-                {
-                    left = Mathf.Max(left, midpoint);
-                }
-                else if (siblingCenter > center)
-                {
-                    right = Mathf.Min(right, midpoint);
-                }
-            }
-        }
-
         if (state.HasStageCaptionFit(text, parent, center, left, right))
         {
             return;
@@ -1410,23 +1437,21 @@ internal static class UiTextHelpers
     internal static void FitCharacterStageToggleCaption(GuiLabel label)
     {
         if (!label?.TMP_Text || label.transform.parent is not RectTransform container ||
-            !FindAncestorComponent<CharacterStagePanel>(label))
+            label.TMP_Text.rectTransform.parent != container)
         {
             return;
         }
 
         Toggle toggle = null;
-        foreach (var caption in container.GetComponentsInChildren<GuiLabel>(true))
+        for (var i = 0; i < container.childCount; i++)
         {
-            if (caption != label && caption.transform.parent == container)
+            var child = container.GetChild(i);
+            if (child.TryGetComponent<GuiLabel>(out var caption) && caption != label)
             {
                 return;
             }
-        }
 
-        foreach (var candidate in container.GetComponentsInChildren<Toggle>(true))
-        {
-            if (candidate.transform.parent != container)
+            if (!child.TryGetComponent<Toggle>(out var candidate))
             {
                 continue;
             }
@@ -1439,7 +1464,7 @@ internal static class UiTextHelpers
             toggle = candidate;
         }
 
-        if (!toggle?.targetGraphic || label.TMP_Text.rectTransform.parent != container)
+        if (!toggle?.targetGraphic || !FindAncestorComponent<CharacterStagePanel>(label))
         {
             return;
         }

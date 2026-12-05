@@ -20,14 +20,14 @@ public static class CharacterStageClassSelectionPanelPatcher
 {
     private static void RefreshClassContentLayout(CharacterStageClassSelectionPanel panel)
     {
-        if (!panel)
+        if (!panel || !panel.classFeaturesList)
         {
             return;
         }
 
         var changed = false;
 
-        foreach (var item in panel.GetComponentsInChildren<FeatureDescriptionItem>(false))
+        foreach (var item in panel.classFeaturesList.GetComponentsInChildren<FeatureDescriptionItem>(false))
         {
             changed |= FeatureDescriptionItemPatcher.RefreshSelectionFeatureDisplayLayout(item);
         }

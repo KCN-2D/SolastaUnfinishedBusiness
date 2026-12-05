@@ -73,7 +73,7 @@ public static class CharacterStageRaceSelectionPanelPatcher
             return;
         }
 
-        var featureItems = panel.GetComponentsInChildren<FeatureDescriptionItem>(false);
+        var featureItems = table.GetComponentsInChildren<FeatureDescriptionItem>(false);
         var changed = RefreshSelectionFeatureItems(featureItems);
 
         changed |= PlaceDirectRaceContentChildren(
