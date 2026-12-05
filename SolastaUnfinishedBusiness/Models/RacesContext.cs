@@ -405,7 +405,7 @@ internal static partial class RacesContext
             graphics is not GraphicsCharacterMonster { HumanoidMonsterPresentationDefinition: not null }) return false;
         var owner = graphics.GetComponent<BodyShapePresentation>();
         if (!CharacterModelCreations.ContainsKey(graphics) && owner?.NativePartsRetiring(graphics) != true &&
-            graphics.GetComponent<CharacterModelPresentation>() is not { IsPreparingAppearanceFit: true } &&
+            !HasPendingBodyShapeSources(graphics) &&
             ApplyingAppearanceEdit(graphics)?.BodyDeferredFrame != Time.frameCount) return false;
         // The factory still owns native morph weights until every renderer, virtual
         // deformer and copied collider has been rebound to the actor's skeleton.
@@ -414,6 +414,10 @@ internal static partial class RacesContext
         owner.DeferRefresh();
         return true;
     }
+
+    private static bool HasPendingBodyShapeSources(GraphicsCharacter graphics) =>
+        graphics.GetComponent<CharacterModelPresentation>() is { isActiveAndEnabled: true } model &&
+        (model.IsPreparingAppearanceFit || UsesCompleteCharacterModels && model.HasPendingSourceRefresh);
 
     internal static void BeginCharacterModelCreation(GraphicsCharacter graphics)
     {
@@ -751,6 +755,7 @@ internal static partial class RacesContext
         internal int PublishedRevision;
         internal int BodyDeferredFrame = -1;
         internal bool SelectedFace;
+        internal bool SelectionQueued;
         internal bool ApplyingFace;
         internal bool Running;
         internal bool Applying;
@@ -854,6 +859,7 @@ internal static partial class RacesContext
         }
         edit.SelectionFrame = Time.frameCount;
         edit.SelectedFace = category == MorphotypeElementDefinition.ElementCategory.FaceShape;
+        edit.SelectionQueued = false;
     }
 
     internal static bool QueueAppearanceEdit(GraphicsCharacterFactoryManager factory, GraphicsCharacterHero preview)
@@ -862,6 +868,7 @@ internal static partial class RacesContext
         if (character == null || !AppearanceEdits.TryGetValue(character, out var edit) ||
             edit.Preview != preview || edit.SelectionFrame != Time.frameCount) return false;
 
+        edit.SelectionQueued = true;
         edit.Revision++;
         if (edit.SelectedFace) edit.FaceRevision = edit.Revision;
         if (edit.Running) return true;
@@ -923,11 +930,18 @@ internal static partial class RacesContext
             EndAppearanceEdit(actor, edit);
     }
 
-    internal static bool ShouldDelayAppearancePortrait(RulesetCharacter character) =>
-        character != null && AppearanceEdits.TryGetValue(character, out var edit) &&
-        (edit.SelectionFrame == Time.frameCount || edit.Running && edit.Preview &&
-            (!edit.ApplyingFace || edit.PublishedRevision != edit.Revision) &&
-            edit.Preview.GetComponent<CharacterModelPresentation>() is not { WaitingForGroomGeometry: true });
+    internal static bool ShouldDelayAppearancePortrait(RulesetCharacter character)
+    {
+        if (character == null || !AppearanceEdits.TryGetValue(character, out var edit)) return false;
+        // Once accepted, this selection can load a portrait in the same frame.
+        // The portrait's own sources still have to settle before capture.
+        if (edit.SelectionQueued && edit.Running && edit.Preview && edit.ApplyingFace &&
+            edit.ApplyingRevision == edit.Revision) return false;
+        if (edit.SelectionFrame == Time.frameCount) return true;
+        if (!edit.Running || !edit.Preview) return false;
+        return edit.ApplyingFace ||
+            edit.Preview.GetComponent<CharacterModelPresentation>() is not { WaitingForGroomGeometry: true };
+    }
 
     private static AppearanceEdit ApplyingAppearanceEdit(GraphicsCharacter graphics) =>
         graphics is GraphicsCharacterHero hero && hero.RulesetCharacter is { } actor &&
@@ -5623,6 +5637,7 @@ internal static partial class RacesContext
         private int _initializationDepth;
         internal bool IsInitializing => _initializationDepth != 0;
         internal bool IsPreparingAppearanceFit => _appearanceFit != null;
+        internal bool HasPendingSourceRefresh => _refreshPending;
         internal bool WaitingForGroomGeometry => IsPreparingAppearanceFit &&
             _groomContactWork.Values.Any(work => !work.Result.IsCompleted);
         internal bool HasPendingGroomFit => _groomContactWork.Count != 0;
@@ -6277,7 +6292,9 @@ internal static partial class RacesContext
         private readonly GroomWardrobe _groomWardrobe = new();
         private static readonly Dictionary<string, GroomContactOperation> SharedGroomContactWork = new(StringComparer.Ordinal);
         private static readonly HashSet<string> PreparedGroomContact = new(StringComparer.Ordinal);
-        private static int _groomContactPreparationFrame = -1;
+        private static readonly long AppearancePreparationBudget = Stopwatch.Frequency / 500;
+        private static int _appearancePreparationFrame = -1;
+        private static long _appearancePreparationStarted;
         private readonly Dictionary<string, GroomContactOperation> _groomContactWork = new(StringComparer.Ordinal);
         private AppearanceFit _appearanceFit;
 
@@ -6298,14 +6315,16 @@ internal static partial class RacesContext
                 Grooms = groomsToFit;
                 FaceExpressions = faceExpressions;
                 FaceAgePrepared = true;
-                PreparedFrame = Time.frameCount;
+                HoldPreparationFrame();
             }
 
             internal void HoldPreparedGraph(CustomModels.SkinMeshSource.SourceGraph graph)
             {
                 PreparedGraph = graph;
-                PreparedFrame = Time.frameCount;
+                HoldPreparationFrame();
             }
+
+            internal void HoldPreparationFrame() => PreparedFrame = Time.frameCount;
         }
 
         private sealed class GroomContactOperation(Mesh source, Mesh originalCloth, Task<GroomContactGeometry> result,
@@ -6327,21 +6346,30 @@ internal static partial class RacesContext
                                            (fit.PreparedGraph != null || fit.Grooms == null ||
                                             !HasPendingGroomFit || GroomContactReady);
 
+        private static bool HasAppearancePreparationTime => _appearancePreparationFrame != Time.frameCount ||
+            Stopwatch.GetTimestamp() - _appearancePreparationStarted < AppearancePreparationBudget;
+
+        private static void BeginAppearancePreparationSlice()
+        {
+            if (_appearancePreparationFrame == Time.frameCount) return;
+            _appearancePreparationFrame = Time.frameCount;
+            _appearancePreparationStarted = Stopwatch.GetTimestamp();
+        }
+
         private void LateUpdate()
         {
             if (_suspended || _busy) return;
             if ((_awaitingNativeParts || IsPreparingAppearanceFit || HasPendingGroomFit) && _graphics && !IsInitializing &&
                 !_characterModelsUnloading && !DeferCharacterModelRefresh &&
                 !CharacterModelCreations.ContainsKey(_graphics) &&
-                _groomContactPreparationFrame != Time.frameCount)
+                HasAppearancePreparationTime)
             {
                 var ready = _awaitingNativeParts
                     ? _graphics.GetComponent<BodyShapePresentation>()?.NativePartsRetiring(_graphics) != true
                     : AppearanceFitReady || !IsPreparingAppearanceFit && GroomContactReady;
                 if (ready)
                 {
-                    // The editor and its portrait can both publish in the same frame.
-                    _groomContactPreparationFrame = Time.frameCount;
+                    BeginAppearancePreparationSlice();
                     RefreshCharacterModels(_graphics);
                 }
                 else if (!_awaitingNativeParts) PrepareCompletedGroomContact();
@@ -6354,15 +6382,14 @@ internal static partial class RacesContext
             // Several light detail levels can fit in one frame. Keep publication
             // on a separate frame and stop preparing once this slice is spent.
             var batch = ApplyingAppearanceEdit(_graphics) != null || IsFaceEditPortrait(_graphics);
-            var started = batch ? Stopwatch.GetTimestamp() : 0;
-            var budget = Stopwatch.Frequency / 500;
             foreach (var pair in _groomContactWork)
             {
                 var work = pair.Value;
                 if (!work.CanPrepare || _derivedData.ContainsKey(pair.Key)) continue;
                 // Unity mesh creation and cloth binding can run a detail level at a time.
                 // Publish the complete set of levels together through Refresh.
-                _groomContactPreparationFrame = Time.frameCount;
+                BeginAppearancePreparationSlice();
+                _appearanceFit?.HoldPreparationFrame();
                 try
                 {
                     RetainSourceData(PreparedGroomContact, pair.Key,
@@ -6370,7 +6397,7 @@ internal static partial class RacesContext
                             work.Result.GetAwaiter().GetResult()), null);
                 }
                 catch (Exception exception) { work.PreparationFailure = ExceptionDispatchInfo.Capture(exception); }
-                if (!batch || Stopwatch.GetTimestamp() - started >= budget) return;
+                if (!batch || !HasAppearancePreparationTime) return;
             }
         }
 
@@ -6983,8 +7010,10 @@ internal static partial class RacesContext
                         // Prepare age shapes while the groom workers run, before validating and publishing the source graph.
                         ready.CompleteFacePreparation(deferred, PrepareFaceAge(graphics, bindings));
                         // A prepared face or groom edit can continue within this slice.
-                        if (deferred.Count != 0 || ApplyingAppearanceEdit(graphics) == null ||
-                            Stopwatch.GetTimestamp() - preparationStarted >= Stopwatch.Frequency / 500)
+                        if (deferred.Count != 0 ||
+                            (ApplyingAppearanceEdit(graphics) == null && !IsFaceEditPortrait(graphics)) ||
+                            !HasAppearancePreparationTime ||
+                            Stopwatch.GetTimestamp() - preparationStarted >= AppearancePreparationBudget)
                             return;
                     }
                     publishingFit = ready;
@@ -9465,6 +9494,7 @@ internal static partial class RacesContext
             if (!_refreshPending) return;
             if (!_graphics || _graphics.RulesetCharacter == null || !_graphics.Animator) { Release(false); return; }
             if (_wardrobeFitWork is { Result.IsCompleted: false } || WaitsForGroomFit ||
+                HasPendingBodyShapeSources(_graphics) ||
                 ApplyingAppearanceEdit(_graphics)?.BodyDeferredFrame == Time.frameCount) return;
             RefreshBodyShape(_graphics);
             if (_refreshPending) _characterModelRefreshPending = true;
@@ -9663,29 +9693,40 @@ internal static partial class RacesContext
         {
             // Only immutable geometry is shared. The live renderer, cloth graph and
             // current weights are rebound by each presentation after a cache hit.
-            var declarations = new JArray();
+            using var hash = CustomModels.CreateAssetSha256();
+            using var hashing = new CustomModels.FingerprintHashStream(hash);
+            using var writer = new CustomModels.FingerprintWriter(hashing);
+            writer.Write(Array.IndexOf(BodyShapeFields, field));
+            writer.Write(supplemental);
+            writer.Write(rows.Count);
+            var poses = new List<Matrix4x4>();
             foreach (var row in rows)
             {
                 var native = NativeBodyShapeFrame(row.Original);
-                var bones = new JArray();
-                foreach (var bone in row.Renderer.bones.Take(row.Original.bindposes.Length))
+                writer.Write(BodyShapeMeshIdentities.GetValue(row.Original, static _ => Guid.NewGuid().ToString("N")));
+                writer.Write(row.UseNativeFrame);
+                writer.Write(row.HeadAttachment);
+                writer.Write(row.CalibrationSource);
+                writer.Write(!row.UseNativeFrame && native >= 0 ? row.Renderer.GetBlendShapeWeight(native) : 0f);
+                row.Original.GetBindposes(poses);
+                var bones = row.Renderer.bones;
+                var count = Math.Min(bones.Length, poses.Count);
+                writer.Write(count);
+                for (var index = 0; index < count; index++)
                 {
-                    var path = new List<string>();
-                    for (var current = bone; current && current != graphics.transform; current = current.parent)
-                        path.Add(current.name);
-                    bones.Add(new JArray(string.Join("/", path), BodyShapeBoneLength(bone)));
+                    var bone = bones[index];
+                    for (var node = bone; node && node != graphics.transform; node = node.parent)
+                    {
+                        writer.Write(true);
+                        writer.Write(node.name);
+                    }
+                    writer.Write(false);
+                    writer.Write(BodyShapeBoneLength(bone));
                 }
-                // This cache lives in the process and owns its derived meshes. A source's
-                // weak identity avoids reading source vertex buffers on UI callbacks and
-                // cannot alias a later mesh when Unity recycles an instance ID.
-                declarations.Add(new JArray(BodyShapeMeshIdentities.GetValue(row.Original, _ => Guid.NewGuid().ToString("N")),
-                    row.UseNativeFrame, row.HeadAttachment, row.CalibrationSource,
-                    !row.UseNativeFrame && native >= 0 ? row.Renderer.GetBlendShapeWeight(native) : 0f, bones));
             }
-            var declaration = new JArray(Array.IndexOf(BodyShapeFields, field), supplemental, declarations);
-            using var hash = CustomModels.CreateAssetSha256();
-            return "body-volume:2:" + BitConverter.ToString(hash.ComputeHash(
-                System.Text.Encoding.UTF8.GetBytes(declaration.ToString(Formatting.None)))).Replace("-", "");
+            writer.Flush();
+            hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            return "body-volume:3:" + BitConverter.ToString(hash.Hash).Replace("-", "");
         }
         internal void Refresh(GraphicsCharacter graphics, BodyShapeField field, float value, float defaultValue, bool supplemental)
         {
@@ -9904,12 +9945,23 @@ internal static partial class RacesContext
                         _sourceGraph.Apply(true);
                     }
                 }
+                List<BodyShapePiece> ordinary = null;
                 foreach (var piece in _pieces)
                     if (!piece.IsInstalled)
                     {
                         if (_sourceGraph?.Installed.TryGetValue(piece.Renderer, out var installed) == true) piece.Installed(installed);
-                        else piece.Apply(graphics);
+                        else (ordinary ??= []).Add(piece);
                     }
+                if (ordinary != null)
+                {
+                    var graphs = ordinary.Select(piece => piece.PrepareOrdinary(graphics)).ToArray();
+                    CustomModels.SkinMeshSource.SourceGraph.ApplyOrdinaryGraphs(graphics, graphs);
+                    for (var index = 0; index < ordinary.Count; index++)
+                    {
+                        var piece = ordinary[index];
+                        piece.Installed(graphs[index].Installed[piece.Renderer]);
+                    }
+                }
                 if (UsesBodyShapeAppearance(graphics.RulesetCharacter))
                 {
                     foreach (var row in rows.Where(row => !row.Identity || row.HeadAttachment))
@@ -10481,16 +10533,13 @@ internal static partial class RacesContext
             _installed = true;
             Renderer.localBounds = _appliedBounds;
         }
-        internal void Apply(GraphicsCharacter graphics)
+        internal CustomModels.SkinMeshSource.SourceGraph PrepareOrdinary(GraphicsCharacter graphics)
         {
-            if (_installed) return;
             if (_source.ClothOwner)
                 throw new InvalidOperationException("A native cloth body piece has no connected physical source transaction.");
-            _graph ??= CustomModels.SkinMeshSource.PrepareMeshes(graphics,
+            return _graph ??= CustomModels.SkinMeshSource.PrepareMeshes(graphics,
                 new Dictionary<SkinnedMeshRenderer, (CustomModels.SkinMeshSource Source, Mesh Mesh)>
                     { [Renderer] = (_source, _owned) });
-            _graph.Apply(true);
-            Installed(_graph.Installed[Renderer]);
         }
         internal void Retained() => _retained = true;
         internal void Release(bool restartNative)

@@ -1,5 +1,9 @@
-﻿[CmdletBinding()]
-param([switch]$CodexHook, [string]$PlanPath)
+﻿[CmdletBinding(DefaultParameterSetName='Manual')]
+param(
+    [Parameter(Mandatory,ParameterSetName='CodexHook')][switch]$CodexHook,
+    [Parameter(Mandatory,ParameterSetName='GitCommit')][switch]$GitCommit,
+    [string]$PlanPath
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -63,7 +67,7 @@ function Read-StorageCleanupEvidence([string]$Path, [string]$StorageRoot) {
     $result = Read-GtObject $Path
     if ($result.kind -cne 'tool-storage' -or $result.evidenceDirectory -ine (Split-Path -Parent $Path)) { return }
 
-    $catalog = if ($result.resourceLifecycle.PSObject.Properties['adoptedManifestSha256']) {
+    $catalog = if ($result.resourceLifecycle -and $result.resourceLifecycle.PSObject.Properties['adoptedManifestSha256']) {
         $result.resourceLifecycle.adoptedManifestSha256
     }
     [pscustomobject]@{path=$Path;status=$result.status;catalogSha256=$catalog;startedUtc=$result.startedUtc;
@@ -71,7 +75,10 @@ function Read-StorageCleanupEvidence([string]$Path, [string]$StorageRoot) {
 }
 
 try {
-    if ($CodexHook) {
+    if ($GitCommit) {
+        $eventName = 'GitCommit'
+        $gitWrite = @{action='commit';amend=$false;tagOnly=$false}
+    } elseif ($CodexHook) {
         $inputReader = [IO.StreamReader]::new([Console]::OpenStandardInput(),[Text.UTF8Encoding]::new($false),$true)
         try { $eventInput = $inputReader.ReadToEnd() | ConvertFrom-Json } finally { $inputReader.Dispose() }
         $eventName = [string]$eventInput.hook_event_name
@@ -83,12 +90,17 @@ try {
             }
         } elseif ($eventName -ne 'Stop') { Write-Output '{}'; exit 0 }
     }
+    $explicitPlan = [bool]$PlanPath
     if (-not $PlanPath) { $PlanPath = Join-Path $repositoryRoot '.codex/verification.json' }
-    $plan = [IO.File]::ReadAllText($PlanPath) | ConvertFrom-Json
-    if ($plan.schemaVersion -ne 1) { throw '必須検証の設定形式が不正です。' }
+    $plan = $null
+    if ($explicitPlan -or -not $GitCommit -or [IO.File]::Exists($PlanPath)) {
+        $plan = [IO.File]::ReadAllText($PlanPath) | ConvertFrom-Json
+        if (-not $plan -or $plan.schemaVersion -ne 1) { throw '必須検証の設定形式が不正です。' }
+    }
     . (Join-Path $repositoryRoot 'tools/game-test/GameTest.Common.ps1')
+    $commitCheck = $gitWrite -and $gitWrite.action -eq 'commit'
     $workDirectories = @()
-    if ($plan.PSObject.Properties['workDirectories']) {
+    if ($plan -and $plan.PSObject.Properties['workDirectories']) {
         $workRoots = @($script:GameTestArtifactRoot,(Join-Path $repositoryRoot 'tools/asset-authoring/workspace'))
         foreach ($directory in @($plan.workDirectories)) {
             $directory = Get-GtPath $directory
@@ -101,50 +113,64 @@ try {
         }
         $workDirectories = @($workDirectories | Sort-Object -Unique)
     }
-    $evidenceRoot = Get-GtPath $plan.artifactRoot
-    if (-not (Test-GtWithin $evidenceRoot $script:GameTestArtifactRoot) -or $evidenceRoot -eq $script:GameTestArtifactRoot) { throw '必須検証の証跡先が不正です。' }
-    [void][IO.Directory]::CreateDirectory($evidenceRoot)
-    $script:logPath = Join-Path $evidenceRoot 'RequiredChecks.log'
-    $lease = [IO.File]::Open((Join-Path $evidenceRoot 'RequiredChecks.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    if ($plan) {
+        $evidenceRoot = Get-GtPath $plan.artifactRoot
+        if (-not (Test-GtWithin $evidenceRoot $script:GameTestArtifactRoot) -or $evidenceRoot -eq $script:GameTestArtifactRoot) { throw '必須検証の証跡先が不正です。' }
+        Assert-GtPlainPath $evidenceRoot
+        [void][IO.Directory]::CreateDirectory($evidenceRoot)
+        $script:logPath = Join-Path $evidenceRoot 'RequiredChecks.log'
+        $lease = [IO.File]::Open((Join-Path $evidenceRoot 'RequiredChecks.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    }
     Push-Location -LiteralPath $repositoryRoot
     try {
-        [void](Invoke-CheckProcess 'git' @('-c','core.safecrlf=false','diff','--check'))
         [void](Invoke-CheckProcess 'git' @('diff','--cached','--check'))
         $head = [string](Invoke-GtGit @('rev-parse','HEAD'))
         $previousPreference = $ErrorActionPreference
         try { $ErrorActionPreference = 'Continue'; & git rev-parse --verify '@{upstream}' 2>$null | Out-Null; $hasUpstream = $LASTEXITCODE -eq 0 }
         finally { $ErrorActionPreference = $previousPreference }
         $base = if ($hasUpstream) { [string](Invoke-GtGit @('merge-base','HEAD','@{upstream}')) } else { $head }
-        if ($gitWrite -and $gitWrite.action -eq 'commit') {
+        if ($commitCheck) {
             $comparison = if ($gitWrite.amend) { 'HEAD^' } else { 'HEAD' }
-            Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--cached','--name-only',$comparison,'--')) `
-                -PackageInputs @(Invoke-GtGit @('diff','--cached','--name-only','--diff-filter=ACMRT',$comparison,'--','SolastaUnfinishedBusiness/'))
-        } elseif (($gitWrite -and $gitWrite.action -eq 'push') -or $eventName -eq 'Stop') {
-            if ($eventName -eq 'Stop') {
-                $modelRoots = @('tools/blender-models/', 'SolastaUnfinishedBusiness/BlenderModels/',
-                    'SolastaUnfinishedBusiness/Resources/')
-                $staged = @(Invoke-GtGit (@('diff','--cached','--name-only','--') + $modelRoots))
-                $modified = @(Invoke-GtGit (@('diff','--name-only','--') + $modelRoots))
-                $untracked = @(Invoke-GtGit (@('ls-files','--others','--exclude-standard','--') + $modelRoots))
-                $pending = @($staged + $modified + $untracked | Sort-Object -Unique)
-                $packageInputs = @($pending | Where-Object { [IO.File]::Exists((Join-Path $repositoryRoot $_)) })
-                Assert-GtModelDistributionChange $pending -PackageInputs $packageInputs -RequirePublishedCommit
-            }
-            $publishedCommit = if (-not $gitWrite -or -not $gitWrite.tagOnly) { $head } else { '' }
+            Assert-GtStagedModelDistribution $comparison
+        } elseif ($gitWrite -and $gitWrite.action -eq 'push') {
+            $publishedCommit = if (-not $gitWrite.tagOnly) { $head } else { '' }
             Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--name-only',$base,$head,'--')) $publishedCommit `
                 -PackageInputs @(Invoke-GtGit @('diff','--name-only','--diff-filter=ACMRT',$base,$head,'--','SolastaUnfinishedBusiness/'))
         }
         $translationArguments = @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
             (Join-Path $repositoryRoot 'tools/localization/Test-Translations.ps1'),'-RepositoryRoot',$repositoryRoot,'-BaseCommit',$base)
-        if ($plan.PSObject.Properties['translations']) {
+        if ($plan -and $plan.PSObject.Properties['translations']) {
             Assert-GtProperties $plan.translations @('japaneseGlossaryPath','terminologyReportPath') @('japaneseGlossaryPath','terminologyReportPath')
             $translationArguments += @('-JapaneseGlossaryPath',$plan.translations.japaneseGlossaryPath,
                 '-TerminologyReportPath',$plan.translations.terminologyReportPath)
         }
-        [void](Invoke-CheckProcess 'powershell.exe' $translationArguments)
-        if ($gitWrite -and $gitWrite.action -eq 'commit') {
+        if ($commitCheck) {
             [void](Invoke-CheckProcess 'powershell.exe' ($translationArguments + '-Staged'))
         }
+        # Clones without a local game plan still check the actual staged content.
+        if (-not $plan) { exit 0 }
+        if ($commitCheck) {
+            $buildPaths = @('SolastaUnfinishedBusiness/','lib/','SolastaFiles/','*.sln','Directory.Build.*','Directory.Packages.props',
+                'tools/CustomBuildLocal/BuildCustomLocalPackage.cmd','tools/CustomBuildLocal/internal/')
+            $stagedInputs = @(Invoke-GtGit (@('diff','--cached','--name-only',$comparison,'--') + $buildPaths))
+            if ($stagedInputs.Count) {
+                $outsideIndex = @(Invoke-GtGit (@('diff','--name-only','--') + $buildPaths))
+                $outsideIndex += @(Invoke-GtGit (@('ls-files','--others','--exclude-standard','--') + $buildPaths))
+                if ($outsideIndex.Count) {
+                    throw ("正式ビルドの入力に未ステージの変更があります。" + [Environment]::NewLine +
+                        ($outsideIndex -join [Environment]::NewLine))
+                }
+            }
+            if ($GitCommit) {
+                # The worktree build opens another checkout. Do not pass the
+                # pre-commit index or other repository-local Git environment to it.
+                foreach ($variable in @(Invoke-GtGit @('rev-parse','--local-env-vars'))) {
+                    [Environment]::SetEnvironmentVariable($variable,$null,'Process')
+                }
+            }
+        }
+        [void](Invoke-CheckProcess 'git' @('-c','core.safecrlf=false','diff','--check'))
+        [void](Invoke-CheckProcess 'powershell.exe' $translationArguments)
         $analyzer = if ($plan.PSObject.Properties['scriptAnalyzer']) { $plan.scriptAnalyzer } else { 'PSScriptAnalyzer' }
         Import-Module $analyzer -ErrorAction Stop
         $scriptFiles = @(Invoke-GtGit @('diff',$base,'--name-only','--diff-filter=ACMR','--','*.ps1'))
@@ -172,7 +198,6 @@ try {
             Write-GtJson $contractPath ([ordered]@{status='PASS';sources=$contractSources;utc=[datetime]::UtcNow.ToString('O')})
         }
         $environment = Get-GtEnvironment $plan.gameExe
-        $verificationChanged = $false
         $cachePath = Join-Path $evidenceRoot 'RequiredChecks.json'
         $cached = if ([IO.File]::Exists($cachePath)) { Read-GtObject $cachePath } else { $null }
         $zipPath = Join-Path $script:GameTestBuildRoot 'SolastaUnfinishedBusiness.zip'
@@ -199,7 +224,6 @@ try {
             }
         }
         if (-not $build) {
-            $verificationChanged = $true
             $output = Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                 (Join-Path $repositoryRoot 'tools/game-test/New-GameTestBuild.ps1'),'-GameExePath',$plan.gameExe,'-EvidenceRoot',(Join-Path $evidenceRoot 'Builds'))
             $buildDirectory = [string]($output | Select-Object -Last 1)
@@ -236,7 +260,6 @@ try {
             }
         }
         if (-not $nativeValid) {
-            $verificationChanged = $true
             $gameDirectory = Split-Path -Parent $plan.gameExe
             # Array parameters are bound in a child PowerShell script, not flattened by -File.
             $runnerPath = Join-Path $evidenceRoot 'RunRequiredNative.ps1'
@@ -293,29 +316,18 @@ try {
         $resourceBaseline = if ($plan.PSObject.Properties['resourceBaseline'] -and $plan.resourceBaseline) {
             Get-GtPath $plan.resourceBaseline
         }
-        $cleanupPath = Join-Path $evidenceRoot 'RunRequiredCleanup.ps1'
-        $cleanup = @'
-$p = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json
-if ($p.pruneRuns) {
-    & $p.runner -ArtifactRoot $p.root -PruneSuperseded -KeepLatestPerCase 1 -PreserveDirectory @($p.preserve) -Apply
-}
-if ($p.pruneWorkspace) {
-    $arguments = @{PreserveDirectory = @($p.preserve); Apply = $true; PassThru = $true}
-    if ($p.resourceBaseline) { $arguments.ResourceBaseline = $p.resourceBaseline }
-    & $p.workspaceRunner @arguments
-}
-'@
-        [IO.File]::WriteAllText($cleanupPath,$cleanup,[Text.UTF8Encoding]::new($true))
         $cleanupPlan = Join-Path $evidenceRoot 'RequiredCleanup.json'
         $cleanupSourcePaths = @($PSCommandPath,(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1'),
             (Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1'),
+            (Join-Path $repositoryRoot 'tools/game-test/GameTest.Common.ps1'),
             (Join-Path $repositoryRoot 'tools/asset-authoring/resource_storage.py'),
             (Join-Path $repositoryRoot 'tools/asset-authoring/UnityAssetBuild/BackgroundEditor.ps1'))
         if ($resourceBaseline) { $cleanupSourcePaths += $resourceBaseline }
         $cleanupSources = @($cleanupSourcePaths | ForEach-Object { [ordered]@{path=$_;sha256=(Get-GtHash $_)} })
         # Wrapper changes revalidate the check contracts; cleanup reuse follows its own owners.
         $cleanupOwners = @($cleanupSources | Where-Object { $_.path -ine $PSCommandPath })
-        $registeredWork = Join-Path $script:GameTestArtifactRoot 'StorageReferences.json'
+        $activityFiles = @('StorageReferences.json','LastCompletedBuild.json','VerificationActivity.json','AuthoringActivity.json' |
+            ForEach-Object { Join-Path $script:GameTestArtifactRoot $_ })
         $storageRoot = Join-Path $script:GameTestArtifactRoot 'ToolStorage'
         $storageCatalog = if ($resourceBaseline) { Get-GtHash $resourceBaseline } else {
             $modelDirectory = Join-Path $repositoryRoot 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels'
@@ -324,7 +336,9 @@ if ($p.pruneWorkspace) {
             if ([IO.File]::Exists($packIndex)) { (Read-GtObject $packIndex).catalogSha256 }
             elseif ([IO.File]::Exists($modelManifest)) { Get-GtHash $modelManifest }
         }
-        $cleanupResult = if ($cached -and $cached.PSObject.Properties['cleanupResult']) { $cached.cleanupResult }
+        $cleanupResult = if ($cached -and $cached.PSObject.Properties['cleanupResult'] -and $cached.cleanupResult) {
+            Read-StorageCleanupEvidence $cached.cleanupResult.path $storageRoot
+        }
         if (-not $cleanupResult -and $cached -and [IO.File]::Exists($cleanupPlan)) {
             # Earlier gates logged the applied report without keeping its identity in the cache.
             $loggedReport = Get-Content -LiteralPath $script:logPath -Tail 300 | Where-Object {
@@ -339,27 +353,50 @@ if ($p.pruneWorkspace) {
                 $cached.cleanupCompletedUtc = $cleanupResult.reusableUtc
             }
         }
-        $cleanupCurrent = $storageCatalog -and $cleanupResult -and $cleanupResult.catalogSha256 -ieq $storageCatalog -and
-            [IO.File]::Exists($cleanupResult.path) -and
-            (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $registeredWork)
+        $cleanupCurrent = $storageCatalog -and $cleanupResult -and $cleanupResult.reusableUtc -and
+            $cleanupResult.catalogSha256 -ieq $storageCatalog -and
+            (Test-GtStorageCleanupCurrent $cached $PSCommandPath $cleanupOwners $workDirectories $activityFiles)
         $cleanupCompletedUtc = if ($cleanupCurrent) { $cached.cleanupCompletedUtc } else { $null }
-        # The workspace sweep holds the same lock as builds and game runs. Keep
-        # automatic hooks limited to their verification scope.
-        $pruneWorkspace = -not $CodexHook -and -not $cleanupCurrent
-        if ($verificationChanged -or $pruneWorkspace) {
-            Write-GtJson $cleanupPlan ([ordered]@{runner=(Join-Path $repositoryRoot 'tools/game-test/Clear-GameTestArtifacts.ps1');
-                workspaceRunner=(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1');root=$evidenceRoot;
-                pruneRuns=$verificationChanged;pruneWorkspace=$pruneWorkspace;
+        $receipt = [ordered]@{schemaVersion=1;status='PASS';utc=[datetime]::UtcNow.ToString('O');buildDirectory=$buildDirectory;
+            nativeResult=$nativePath;nativeInputs=$nativeInputs;source=$environment.source;packageSha256=$build.zipSha256;
+            event=$eventName;workDirectories=$workDirectories;cleanupSources=$cleanupSources;
+            cleanupCompletedUtc=$cleanupCompletedUtc;cleanupResult=$cleanupResult}
+        # Keep successful build and runtime receipts if cleanup is interrupted.
+        Write-GtJson $cachePath $receipt
+        if ($eventName -in @('Manual','Stop') -and -not $cleanupCurrent) {
+            $cleanupPath = Join-Path $evidenceRoot 'RunRequiredCleanup.ps1'
+            $cleanup = @'
+$p = Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json
+$arguments = @{PreserveDirectory = @($p.preserve); Apply = $true; PassThru = $true}
+if ($p.resourceBaseline) { $arguments.ResourceBaseline = $p.resourceBaseline }
+& $p.workspaceRunner @arguments
+'@
+            [IO.File]::WriteAllText($cleanupPath,$cleanup,[Text.UTF8Encoding]::new($true))
+            Write-GtJson $cleanupPlan ([ordered]@{workspaceRunner=(Join-Path $repositoryRoot 'tools/Clear-ToolStorage.ps1');
                 preserve=@($buildDirectory,(Split-Path -Parent $nativePath))+$workDirectories;resourceBaseline=$resourceBaseline})
             $cleanupOutput = @(Invoke-CheckProcess 'powershell.exe' @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$cleanupPath,$cleanupPlan))
-            if ($pruneWorkspace) {
-                $cleanupResult = Read-StorageCleanupEvidence ($cleanupOutput | Select-Object -Last 1) $storageRoot
-                if ($storageCatalog -and $cleanupResult -and $cleanupResult.catalogSha256 -ieq $storageCatalog) {
-                    $cleanupCompletedUtc = $cleanupResult.reusableUtc
-                }
+            $receipt.cleanupResult = Read-StorageCleanupEvidence ($cleanupOutput | Select-Object -Last 1) $storageRoot
+            if ($storageCatalog -and $receipt.cleanupResult -and $receipt.cleanupResult.catalogSha256 -ieq $storageCatalog) {
+                $receipt.cleanupCompletedUtc = $receipt.cleanupResult.reusableUtc
+            }
+            Write-GtJson $cachePath $receipt
+            if (-not $receipt.cleanupCompletedUtc) {
+                $reportPath = if ($receipt.cleanupResult) { $receipt.cleanupResult.path } else { $script:logPath }
+                throw "生成物の整理が未完了です。$reportPath"
             }
         }
-        Write-GtJson $cachePath ([ordered]@{schemaVersion=1;status='PASS';utc=[datetime]::UtcNow.ToString('O');buildDirectory=$buildDirectory;nativeResult=$nativePath;nativeInputs=$nativeInputs;source=$environment.source;packageSha256=$build.zipSha256;event=$eventName;workDirectories=$workDirectories;cleanupSources=$cleanupSources;cleanupCompletedUtc=$cleanupCompletedUtc;cleanupResult=$cleanupResult})
+        if ($eventName -eq 'Stop') {
+            $modelRoots = @('tools/blender-models/', 'SolastaUnfinishedBusiness/BlenderModels/',
+                'SolastaUnfinishedBusiness/Resources/')
+            $staged = @(Invoke-GtGit (@('diff','--cached','--name-only','--') + $modelRoots))
+            $modified = @(Invoke-GtGit (@('diff','--name-only','--') + $modelRoots))
+            $untracked = @(Invoke-GtGit (@('ls-files','--others','--exclude-standard','--') + $modelRoots))
+            $pending = @($staged + $modified + $untracked | Sort-Object -Unique)
+            $packageInputs = @($pending | Where-Object { [IO.File]::Exists((Join-Path $repositoryRoot $_)) })
+            Assert-GtModelDistributionChange $pending -PackageInputs $packageInputs -RequirePublishedCommit
+            Assert-GtModelDistributionChange @(Invoke-GtGit @('diff','--name-only',$base,$head,'--')) $head `
+                -PackageInputs @(Invoke-GtGit @('diff','--name-only','--diff-filter=ACMRT',$base,$head,'--','SolastaUnfinishedBusiness/'))
+        }
         if ($CodexHook) { Write-Output '{}' } else { Write-Output "必須検証成功: $cachePath" }
     } finally { Pop-Location }
     exit 0

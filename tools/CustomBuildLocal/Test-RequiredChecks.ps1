@@ -52,6 +52,15 @@ try {
     if (-not $rejected) { throw 'The completion check accepted unpublished model changes with staged metadata.' }
     Assert-GtModelDistributionChange @('tools/blender-models/CharacterFaces/build_models.py') -RequirePublishedCommit
     $results.Add([pscustomobject]@{name='completion requires publication of pending appearance changes';passed=$true})
+    $releaseIndex = [pscustomobject]@{schemaVersion=1;files=@([pscustomobject]@{file='face.bundle'});packs=@(
+        [pscustomobject]@{file='CharacterModels-01.zip';files=@('face.bundle')}
+    )}
+    Assert-GtSelfContainedModelPacks $releaseIndex
+    $releaseIndex.packs[0] | Add-Member -NotePropertyName sourceVersion -NotePropertyValue '2026.11.01.1'
+    $rejected = $false
+    try { Assert-GtSelfContainedModelPacks $releaseIndex } catch { $rejected = $_.Exception.Message -like '*current release*' }
+    if (-not $rejected) { throw 'The model distribution check accepted an archive in an older release.' }
+    $results.Add([pscustomobject]@{name='model pack index requires all archives in its own release';passed=$true})
     $declared = @(Get-PackagedBlenderModelPath (Join-Path $script:GameTestRepo 'SolastaUnfinishedBusiness'))
     Assert-PackagedBlenderModel ($declared + 'Info.json') $declared
     foreach ($unexpected in @('BlenderModels/CharacterModels/unpublished.bundle', 'BlenderModels/Elsewhere/face.obj',
@@ -105,6 +114,13 @@ try {
     Write-GtJson $registeredWork ([ordered]@{schemaVersion=1;paths=@()})
     $completed = [DateTime]::UtcNow.AddMinutes(-2)
     [IO.File]::SetLastWriteTimeUtc($registeredWork, $completed.AddSeconds(-5))
+    $activityFiles = @($registeredWork)
+    foreach ($name in @('LastCompletedBuild.json','VerificationActivity.json','AuthoringActivity.json')) {
+        $activityFile = Join-Path $temporary $name
+        Write-GtJson $activityFile ([ordered]@{schemaVersion=1})
+        [IO.File]::SetLastWriteTimeUtc($activityFile, $completed.AddSeconds(-5))
+        $activityFiles += $activityFile
+    }
     $work = Join-Path $temporary 'Work'
     $kept = Join-Path $work 'Previous'
     $additional = Join-Path $temporary 'Additional'
@@ -123,22 +139,26 @@ try {
         @{name='narrowed retention';directories=@((Join-Path $kept 'Child'));expected=$false},
         @{name='path prefix does not cover a sibling';directories=@($kept+'-other');expected=$false}
     )) {
-        if ((Test-GtStorageCleanupCurrent $cache $scriptPath $owners $scenario.directories $registeredWork) -ne $scenario.expected) {
+        if ((Test-GtStorageCleanupCurrent $cache $scriptPath $owners $scenario.directories $activityFiles) -ne $scenario.expected) {
             throw "Storage cleanup reuse failed: $($scenario.name)"
         }
         $results.Add([pscustomobject]@{name=('storage cleanup: '+$scenario.name);passed=$true})
     }
     $changedOwners = @([ordered]@{path=$owners[0].path;sha256='changed'})
-    if (Test-GtStorageCleanupCurrent $cache $scriptPath $changedOwners @($kept) $registeredWork) {
+    if (Test-GtStorageCleanupCurrent $cache $scriptPath $changedOwners @($kept) $activityFiles) {
         throw 'A changed cleanup owner reused the workspace cleanup result.'
     }
-    [IO.File]::SetLastWriteTimeUtc($registeredWork, $completed.AddSeconds(5))
-    if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept,$additional) $registeredWork) {
-        throw 'New producer work reused the workspace cleanup result.'
+    foreach ($activityFile in $activityFiles) {
+        [IO.File]::SetLastWriteTimeUtc($activityFile, $completed.AddSeconds(5))
+        if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept,$additional) $activityFiles) {
+            throw "New activity reused the workspace cleanup result: $activityFile"
+        }
+        $results.Add([pscustomobject]@{name=('storage activity: '+[IO.Path]::GetFileName($activityFile));passed=$true})
+        [IO.File]::SetLastWriteTimeUtc($activityFile, $completed.AddSeconds(-5))
     }
     $results.Add([pscustomobject]@{name='changed cleanup owners and new producer work require cleanup';passed=$true})
     $cache.cleanupCompletedUtc = $null
-    if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept) $registeredWork) {
+    if (Test-GtStorageCleanupCurrent $cache $scriptPath $owners @($kept) $activityFiles) {
         throw 'An incomplete cleanup was reused.'
     }
     $results.Add([pscustomobject]@{name='incomplete cleanup stays eligible for retry';passed=$true})
@@ -197,6 +217,16 @@ try {
         $results.Add([pscustomobject]@{name=$case.name;passed=$true})
         $process.Dispose()
     }
+    $previousErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $invalidPlan = @(& powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -GitCommit -PlanPath $missing 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousErrorPreference }
+    if ($exitCode -ne 1 -or -not ($invalidPlan -match 'missing\.json')) {
+        throw 'The Git hook ignored an explicitly configured verification plan.'
+    }
+    $results.Add([pscustomobject]@{name='Git hook rejects a missing explicit plan';passed=$true})
     if ($HookPath) {
         $configuration = Get-Content -LiteralPath $HookPath -Raw | ConvertFrom-Json
         foreach ($hookEvent in @('PreToolUse','Stop')) {

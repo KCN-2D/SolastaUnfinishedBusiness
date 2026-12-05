@@ -2486,8 +2486,6 @@ def retain_local_surface_areas(packet, reference, target, ownership, *, maximum_
     """Keep thin sculpted tissue open with bounded local corrections."""
     triangles = np.concatenate([np.asarray(s, dtype=np.int64).reshape(-1, 3) for s in packet['subMeshes']])
     groups = art.weld_groups(reference)
-    group_owned = np.ones(int(groups.max()) + 1, dtype=bool)
-    np.logical_and.at(group_owned, groups, np.asarray(ownership) > 0)
     domains = []
     for pose in (reference, *additional_poses):
         source = pose[triangles]
@@ -2498,10 +2496,15 @@ def retain_local_surface_areas(packet, reference, target, ownership, *, maximum_
         supported = np.sqrt(square) > np.finfo(np.float32).eps * 16 * (
             np.max(np.abs(source), axis=(1, 2)) * length + length * length)
         domains.append((pose - reference, area, square, supported))
+    return restore_local_surface_areas(triangles, groups, target, ownership, domains, maximum_correction)
 
+
+def restore_local_surface_areas(triangles, groups, target, ownership, domains, maximum_correction, *, iterations_per_pose=16):
+    group_owned = np.ones(int(groups.max()) + 1, dtype=bool)
+    np.logical_and.at(group_owned, groups, np.asarray(ownership) > 0)
     result = target.copy()
     initial = 0
-    for iteration in range(16 * len(domains)):
+    for iteration in range(iterations_per_pose * len(domains)):
         violations = 0
         for delta, area, square, supported in domains:
             current = (result + delta)[triangles]
@@ -7424,6 +7427,182 @@ def preserves_lower_face_silhouettes(before, after, height, *, front_profile=Fal
             np.max(new) <= np.max(old) + .004 * height)
 
 
+def face_subdivision_chart(native, assembled, points, movable, maximum_distance):
+    """Recover the original triangular support of the assembled UV samples."""
+    count = native['vertexCount']
+    chart = points.copy()
+    mapped = np.arange(len(points)) < count
+    original_uv = next((row['values'] for row in native['uv'] if row['channel'] == 0), None)
+    prepared_uv = next((row['values'] for row in assembled['uv'] if row['channel'] == 0), None)
+    if original_uv is None or prepared_uv is None or prepared_uv[:4 * count] != original_uv:
+        return chart, mapped
+    uv = np.asarray(prepared_uv, dtype=float).reshape(-1, 4)[:, :2]
+    for source, target in zip(native['subMeshes'], assembled['subMeshes']):
+        triangles = np.asarray(source, dtype=np.int64).reshape(-1, 3)
+        added = np.unique(np.asarray(target, dtype=np.int64))
+        added = added[(added >= count) & movable[added]]
+        if not len(added):
+            continue
+        triangles = triangles[np.any(movable[triangles], axis=1)]
+        a, b, c = uv[triangles].transpose(1, 0, 2)
+        first, second = b - a, c - a
+        determinant = first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
+        valid = np.abs(determinant) > 1.e-12
+        a, first, second, determinant, triangles = (value[valid] for value in
+                                                     (a, first, second, determinant, triangles))
+        for start in range(0, len(added), 96):
+            batch = added[start:start + 96]
+            offset = uv[batch, None] - a[None]
+            v = (offset[:, :, 0] * second[:, 1] - offset[:, :, 1] * second[:, 0]) / determinant
+            w = (first[:, 0] * offset[:, :, 1] - first[:, 1] * offset[:, :, 0]) / determinant
+            u = 1. - v - w
+            row, column = np.nonzero(np.minimum(u, np.minimum(v, w)) >= -3.e-5)
+            if not len(row):
+                continue
+            weights = np.column_stack((u[row, column], v[row, column], w[row, column]))
+            candidates = np.einsum('ij,ijk->ik', weights, points[triangles[column]])
+            distance = np.linalg.norm(candidates - points[batch[row]], axis=1)
+            order = np.lexsort((distance, row))
+            rows = row[order]
+            best = order[np.r_[True, rows[1:] != rows[:-1]]]
+            best = best[distance[best] <= maximum_distance]
+            vertices = batch[row[best]]
+            # Split UV islands can occupy the same atlas interval. Use the
+            # closest support in this submesh, including previously seen slots.
+            better = ~mapped[vertices] | (distance[best] < np.linalg.norm(chart[vertices] - points[vertices], axis=1))
+            chart[vertices[better]] = candidates[best[better]]
+            mapped[vertices[better]] = True
+    return chart, mapped
+
+
+def untangle_face_subdivisions(native, assembled, points, triangles, topology, groups, mobility, height, pose_offsets):
+    """Re-embed folded lower-face triangles on their original surface chart."""
+    count = native['vertexCount']
+    proof = dict(movedVertices=0, foldedTriangles=0, repairedFoldedTriangles=0, residualFoldedTriangles=0)
+    if len(points) == count:
+        return points, proof
+    representatives, _, _, boundary = topology
+    mobility = facial_surface_mobility(groups, mobility, len(representatives), boundary)[groups]
+    chart, mapped = face_subdivision_chart(native, assembled, points, mobility > .05, height * .30)
+    movable = mapped & (mobility > .05) & (np.arange(len(points)) >= count)
+    # All render vertices of a welded group follow the same displacement.
+    available = np.ones(len(representatives), dtype=bool)
+    np.logical_and.at(available, groups, movable)
+    displacement = chart - points
+    displacement = displacement[representatives][groups]
+    compatible = np.linalg.norm(chart - points - displacement, axis=1) <= height * .005
+    np.logical_and.at(available, groups, compatible)
+    movable &= available[groups]
+    chart = np.where(movable[:, None], points + displacement, points)
+    participating = np.any(movable[triangles], axis=1)
+    complete = np.all((movable | (np.arange(len(points)) < count))[triangles], axis=1)
+    if not np.any(participating & complete):
+        return points, proof
+
+    def cross(surface):
+        a, b, c = surface[triangles].transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+
+    def projected(surface, axes, square):
+        return np.einsum('ij,ij->i', surface, axes) / np.maximum(square, 1.e-30)
+
+    charts = []
+    suspect = np.zeros(len(triangles), dtype=bool)
+    folded = suspect.copy()
+    for delta in (np.zeros_like(points), *pose_offsets):
+        expected = cross(chart + delta)
+        expected_area = np.einsum('ij,ij->i', expected, expected)
+        supported = complete & participating & (expected_area > 1.e-22)
+        actual = cross(points + delta)
+        actual_area = np.einsum('ij,ij->i', actual, actual)
+        original = projected(actual, expected, expected_area)
+        charts.append((delta, expected, expected_area, supported, actual, actual_area, original))
+        suspect |= supported & (original < .20)
+        folded |= supported & (original <= 0.)
+    proof['foldedTriangles'] = int(folded.sum())
+    if not np.any(suspect):
+        return points, proof
+
+    use = np.zeros(len(representatives), dtype=bool)
+    blocked = use.copy()
+    active = suspect
+    candidate = points
+    residual = folded
+    for _ in range(16):
+        additions = np.unique(triangles[active])
+        additions = np.unique(groups[additions[movable[additions]]])
+        additions = additions[~(use[additions] | blocked[additions])]
+        if not len(additions):
+            break
+        use[additions] = True
+        while np.any(use):
+            move = use[groups]
+            proposed = np.where(move[:, None], chart, points)
+            affected = np.any(move[triangles], axis=1)
+            expandable = np.any(movable[triangles] & ~move[triangles], axis=1)
+            invalid = np.zeros(len(triangles), dtype=bool)
+            active = suspect.copy()
+            residual = np.zeros(len(triangles), dtype=bool)
+            for delta, expected, expected_area, supported, original, original_area, original_ratio in charts:
+                actual = cross(proposed + delta)
+                area = projected(actual, expected, expected_area)
+                active |= supported & affected & (area < .20)
+                residual |= supported & (area <= 0.)
+                invalid |= affected & ~supported & (original_area > 1.e-22) & (projected(actual, original, original_area) < .05)
+                invalid |= supported & affected & (area <= 0.) & (original_ratio > 0.) & ~expandable
+            if not np.any(invalid):
+                candidate = proposed
+                break
+            # Preserve boundaries of charts that have no complete native
+            # correspondence, including opened cuts and attached skin.
+            unsafe = groups[np.unique(triangles[invalid])]
+            blocked[unsafe] |= use[unsafe]
+            use[unsafe] = False
+        else:
+            candidate, residual = points, folded
+            break
+
+    if np.any(residual):
+        # A fixed neighbouring chart can require moving one of the native
+        # controls slightly. Solve the remaining area constraints together.
+        region = np.isin(groups, groups[np.unique(triangles[residual])])
+        # Include one ring so an area correction can move its neighbours as well.
+        region = np.isin(groups, groups[np.unique(triangles[np.any(region[triangles], axis=1)])])
+        editable = mobility * region
+        affected = np.any(editable[triangles] > 0., axis=1)
+        domains = [(delta, np.where(supported[:, None], expected, actual),
+                    np.where(supported, expected_area, actual_area), affected & (supported | (actual_area > 1.e-22)))
+                   for delta, expected, expected_area, supported, actual, actual_area, _ in charts]
+        try:
+            candidate, _ = restore_local_surface_areas(triangles, groups, candidate, editable,
+                                                       domains, height * .045, iterations_per_pose=32)
+        except ValueError:
+            # Retain only chart movements that preserved the sign of every
+            # previously oriented cell. Unresolved areas remain in the receipt.
+            while True:
+                invalid = np.zeros(len(triangles), dtype=bool)
+                residual = np.zeros(len(triangles), dtype=bool)
+                for delta, expected, expected_area, supported, actual, actual_area, original_ratio in charts:
+                    updated = cross(candidate + delta)
+                    reversed_cells = supported & (projected(updated, expected, expected_area) <= 0.)
+                    residual |= reversed_cells
+                    invalid |= reversed_cells & (original_ratio > 0.)
+                    invalid |= ~supported & (actual_area > 1.e-22) & (projected(updated, actual, actual_area) < .05)
+                if not np.any(invalid):
+                    break
+                unsafe = groups[np.unique(triangles[invalid])]
+                candidate = np.where(np.isin(groups, unsafe)[:, None], points, candidate)
+        else:
+            residual = np.zeros(len(triangles), dtype=bool)
+            for delta, expected, expected_area, supported, *_ in charts:
+                residual |= supported & (projected(cross(candidate + delta), expected, expected_area) <= 0.)
+
+    proof.update(movedVertices=int(np.count_nonzero(np.any(candidate != points, axis=1))),
+                 repairedFoldedTriangles=int(np.count_nonzero(folded & ~residual)),
+                 residualFoldedTriangles=int(residual.sum()))
+    return candidate, proof
+
+
 def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, marks=None):
     """Fair the saved head and update the shading of its authored poses."""
     transform = art.CONVERT @ art.matrix(skin['rendererToPrefab'])
@@ -7472,31 +7651,38 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     posed_points = [art.points(pose, transform) for pose in poses]
     to_local = np.linalg.inv(transform[:3, :3]).T
     representatives, welded_triangles, edges, boundary = topology
+    pose_offsets = [pose - points for pose in posed_points]
+    repaired, chart_proof = untangle_face_subdivisions(native, assembled, points, triangles, topology, groups,
+        mobility, height, pose_offsets)
+    repair_delta = repaired - points
+    repair_local = repair_delta @ to_local
+    guarded_reference = reference + repair_local
+    guarded_poses = [pose + repair_local for pose in poses]
+    guarded_pose_points = [pose + repair_delta for pose in posed_points]
 
     def retain_authored_poses(proposal):
         tissue = None
         try:
             # Adjust neighboring corners of thin polygons before restricting
             # movement. Freezing a sliver can leave a spike in a smooth chin.
-            proposal, tissue = retain_local_surface_areas(assembled, points, proposal, mobility,
-                maximum_correction=height * .045, additional_poses=posed_points)
+            proposal, tissue = retain_local_surface_areas(assembled, repaired, proposal, mobility,
+                maximum_correction=height * .045, additional_poses=guarded_pose_points)
         except ValueError:
             # Complex or fixed intersections use the conservative orientation limiter.
             pass
         proposal = reference + (proposal - points) @ to_local
-        position, facing = preserve_surface_orientation(reference, proposal, triangles, transform,
-            groups=groups, group_falloff=height * .14, additional_poses=poses)
+        position, facing = preserve_surface_orientation(guarded_reference, proposal, triangles, transform,
+            groups=groups, group_falloff=height * .14, additional_poses=guarded_poses)
         return position, facing, tissue
 
     native_points = art.points(native['vertices'], transform)
-    recovered = restore_lower_face_controls(native_points, points, triangles, topology, groups, mobility, mouth, height)
+    recovered = restore_lower_face_controls(native_points, repaired, triangles, topology, groups, mobility, mouth, height)
     accepted = retain_authored_poses(recovered)
     restored = art.points(accepted[0], transform)
-    restored_mm = float(np.linalg.norm(restored - points, axis=1).max() * 1000)
+    restored_mm = float(np.linalg.norm(restored - repaired, axis=1).max() * 1000)
     target = fair_facial_surface(restored, topology, groups, np.sqrt(mobility), height * .058, height * .448)
     before = lower_face_silhouettes(restored[representatives], edges, eyes, mouth, height)
     front_before = front_jaw_profiles(restored[representatives], edges, mouth, height)
-    fitted_points = restored[representatives]
     silhouette_scale = 0.
     for scale in (.75, .375, .1875):
         candidate = retain_authored_poses(restored + scale * (target - restored))
@@ -7505,14 +7691,22 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
         front_after = front_jaw_profiles(candidate_points, edges, mouth, height)
         if (preserves_lower_face_silhouettes(before, after, height) and
                 preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True)):
-            accepted, fitted_points, silhouette_scale = candidate, candidate_points, scale
+            accepted, silhouette_scale = candidate, scale
             break
     position, facing, tissue = accepted
+    # Bringing the native controls back toward their original positions also
+    # changes the chart. Recheck that chart at the final, rounded positions.
+    surface = art.points(position, transform)
+    final_surface, post_fairing_chart = untangle_face_subdivisions(native, assembled, surface, triangles, topology,
+        groups, mobility, height, pose_offsets)
+    position += (final_surface - surface) @ to_local
+    fitted_points = final_surface[representatives]
     offset = position - reference
     changed_groups = np.unique(groups[np.any(position != reference, axis=1)])
     changed = np.isin(groups, changed_groups)
     if not np.any(changed):
-        return assembled, dict(fairedVertices=0, preservedMorphPositionDeltas=True)
+        return assembled, dict(fairedVertices=0, preservedMorphPositionDeltas=True,
+            chartRecovery=chart_proof, finalChartRecovery=post_fairing_chart)
     frame_vertices = np.unique(triangles[np.any(changed[triangles], axis=1)])
     update = np.zeros(len(reference), dtype=bool)
     update[frame_vertices] = mobility[frame_vertices] > 0.
@@ -7541,7 +7735,8 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     result['sourceFingerprint'] = fingerprint(result)[0]
     result['bounds'] = physical_mesh_bounds(result)
     return result, dict(fairedVertices=int(changed.sum()), lowerFaceVertices=int(np.count_nonzero(changed & (lower_face > .5))),
-        preservedMorphPositionDeltas=True, authoredPoses=1 + len(poses), orientation=facing, tissue=tissue,
+        preservedMorphPositionDeltas=True, authoredPoses=1 + len(poses), orientation=facing, tissue=tissue, chartRecovery=chart_proof,
+        finalChartRecovery=post_fairing_chart,
         silhouetteScale=silhouette_scale, restoredLowerFaceDisplacementMm=restored_mm,
         maximumDisplacementMm=float(np.max(np.linalg.norm(offset @ transform[:3, :3].T, axis=1)) * 1000))
 

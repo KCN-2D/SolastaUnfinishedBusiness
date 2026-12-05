@@ -126,6 +126,30 @@ class FaceProductionContracts(unittest.TestCase):
         self.assertFalse(surface.preserves_lower_face_silhouettes(front_before, front_after, height, front_profile=True))
         self.assertTrue(surface.preserves_lower_face_silhouettes(front_after, front_before, height, front_profile=True))
 
+    def test_jaw_reembeds_a_folded_subdivision_in_rest_and_expression(self):
+        surface, _ = build.source_owner()
+        original = [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]]
+        triangles = np.array([[0, 1, 4], [1, 2, 4], [2, 0, 4], *original[1:]])
+        points = np.array([[0, 0, 0], [.02, 0, 0], [0, .02, 0], [0, 0, .03], [.007, -.003, 0]])
+        uv = [0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -.5, -.5, 0, 0]
+        native = dict(vertexCount=4, uv=[dict(channel=0, values=uv)], subMeshes=[np.ravel(original).tolist()])
+        assembled = dict(uv=[dict(channel=0, values=uv + [.35, .35, 0, 0])], subMeshes=[triangles.ravel().tolist()])
+        groups = np.arange(len(points))
+        topology = surface.facial_surface_topology(triangles, groups)
+        expression = np.zeros_like(points)
+        expression[4, 1] = -.002
+
+        corrected, proof = surface.untangle_face_subdivisions(native, assembled, points, triangles,
+            topology, groups, np.ones(len(points)), .06, [expression])
+
+        self.assertEqual(proof['repairedFoldedTriangles'], 1)
+        self.assertEqual(proof['residualFoldedTriangles'], 0)
+        np.testing.assert_array_equal(corrected[:4], points[:4])
+        np.testing.assert_allclose(corrected[4], [.007, .007, 0], atol=1.e-10)
+        for pose in (corrected, corrected + expression):
+            a, b, c = pose[triangles[:3]].transpose(1, 0, 2)
+            self.assertTrue(np.all(np.cross(b - a, c - a)[:, 2] > 0.))
+
     def test_jaw_proportion_recovery_moves_the_subdivision_with_native_controls(self):
         surface, art = build.source_owner()
         x, z = np.meshgrid(np.linspace(-.02, .02, 5), np.linspace(-.055, -.015, 5))

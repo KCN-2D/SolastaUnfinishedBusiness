@@ -33,7 +33,7 @@ Windowsで実行するコマンドと絶対パスは `\` を使います。URL�
 
 開発共有では `<開発共有>\<プロジェクト名>\` を起点に、退避した制作資源を `ColdStorage\`、実ゲーム検証の証跡を `VerificationArchive\` に保管します。
 
-`Clear-ToolStorage.ps1 -InventoryOnly`でツールの実使用量とドライブの空き容量を計測します。生成物の整理はゲームと制作ツールを終了し、引数なしで対象を確認してから`-Apply`で実行します。必須検証を手動で実行した場合も、資源の制作記録の更新や保持範囲の縮小に応じて整理します。
+`Clear-ToolStorage.ps1 -InventoryOnly`でツールの実使用量とドライブの空き容量を計測します。手動で生成物を整理する場合はゲームと制作ツールを終了し、引数なしで対象を確認してから`-Apply`で実行します。
 
 `-InventoryDirectory .`でリポジトリ全体を計測します。`-Apply`と組み合わせると、整理後のリポジトリ全体を同じ実行で計測できます。`StorageInventory.json`の`sharedPathBytes`は同じファイルへの複数パスによる集計分、`storedFileBytes`は共有を除き圧縮を反映したファイル保存量、`exclusiveStoredFileBytes`は計測範囲内だけにリンクがあるファイルの保存量です。
 

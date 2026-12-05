@@ -1325,9 +1325,51 @@ class CharacterResourcePackContracts(unittest.TestCase):
                                 encoding='utf8')
 
             verify_native_catalog(receipt, manifest)
+            manifest_sha = publisher.sha(manifest)
+            pack_sha = hashlib.sha256(b'pack index').hexdigest()
+            files = json.loads(manifest.read_text(encoding='utf8'))['bundles']
+            distribution = dict(version='2026.12.05.2', catalogSha256=manifest_sha, files=files)
+            proof = dict(completed=True, version=distribution['version'], catalogSha256=manifest_sha,
+                         distributionSha256=pack_sha, payloads={row['file']: row['sha256'] for row in files})
+            path = runtime / 'DistributionVerification.json'
+            path.write_text(json.dumps(proof), encoding='utf8')
+            verify_native_catalog(receipt, manifest, distribution=distribution, pack_digest=pack_sha)
+            proof['payloads'][files[0]['file']] = files[1]['sha256']
+            path.write_text(json.dumps(proof), encoding='utf8')
+            with self.assertRaisesRegex(ValueError, 'every bundle of this exact pack index'):
+                verify_native_catalog(receipt, manifest, distribution=distribution, pack_digest=pack_sha)
+
             manifest.write_bytes(b'Changed manifest')
             with self.assertRaisesRegex(ValueError, 'exact model catalog'):
                 verify_native_catalog(receipt, manifest)
+
+    def test_retirement_keeps_the_verified_release_and_other_release_families(self):
+        from release_resources import older_model_releases, retire_older_releases
+
+        current = dict(id=1, tag_name='character-models-2026.12.05.10', draft=False)
+        old = dict(id=2, tag_name='character-models-2026.12.05.9', draft=False)
+        unrelated = dict(id=3, tag_name='v1.0.0', draft=False)
+        draft = dict(id=4, tag_name='character-models-2026.12.05.11', draft=True)
+        state = [old, unrelated, draft, current]
+        api = mock.Mock()
+        api.releases.side_effect = lambda: iter(state)
+
+        def handle(path, method='GET'):
+            release = next(row for row in state if path == f'/releases/{row["id"]}')
+            if method == 'DELETE':
+                state.remove(release)
+            return release
+
+        api.request.side_effect = handle
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt = {}
+            retire_older_releases(api, current, receipt, Path(temporary) / 'Receipt.json')
+        self.assertEqual(receipt['retiredReleaseTags'], [old['tag_name']])
+        self.assertEqual(state, [unrelated, draft, current])
+        api.request.assert_called_with('/releases/2', method='DELETE')
+        state.append(dict(draft, draft=False))
+        with self.assertRaisesRegex(ValueError, 'newer model release'):
+            older_model_releases(api, current)
 
     def test_resource_packs_bound_the_archive_size_and_preserve_each_declared_payload(self):
         import zipfile
@@ -1343,6 +1385,27 @@ class CharacterResourcePackContracts(unittest.TestCase):
                     for name in archive.namelist():unpacked[name]=hashlib.sha256(archive.read(name)).hexdigest()
             self.assertEqual(unpacked,{row['file']:row['sha256']for row in result['files']})
 
+    def test_streamed_release_rebuilds_only_an_archive_missing_from_the_draft(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, output = self.fixture(root)
+            with mock.patch.object(publisher, 'ROOT', root):
+                index = publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024, index_only=True)
+                missing = index['packs'][0]['file']
+                uploaded = []
+
+                def consume(pack, path):
+                    if path is None:
+                        return pack['file'] != missing
+                    self.assertEqual(publisher.sha(path), pack['sha256'])
+                    uploaded.append(pack['file'])
+                    return True
+
+                release = publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024, consume_pack=consume)
+            self.assertEqual(uploaded, [missing])
+            self.assertEqual(release, index)
+            self.assertEqual(list(output.glob('*.zip')), [])
+
     def test_resource_pack_reuse_rejects_a_corrupted_archive(self):
         with tempfile.TemporaryDirectory()as temporary:
             root=Path(temporary);manifest,output=self.fixture(root)
@@ -1351,6 +1414,21 @@ class CharacterResourcePackContracts(unittest.TestCase):
                 (output/result['packs'][0]['file']).write_bytes(b'Corrupted fixture')
                 with self.assertRaisesRegex(ValueError,'pack changed'):
                     publisher.create_resource_packs(manifest,output,'2026.11.07.1',1024)
+
+    def test_package_index_reuse_checks_inputs_without_writing_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, output = self.fixture(root)
+            with mock.patch.object(publisher, 'ROOT', root):
+                index = publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024, index_only=True)
+                with mock.patch('zipfile.ZipFile', side_effect=AssertionError('Recreated an archive')):
+                    self.assertEqual(publisher.create_resource_packs(
+                        manifest, output, '2026.11.07.1', 1024, index_only=True), index)
+                    bundle = manifest.parent / index['files'][0]['file']
+                    bundle.write_bytes(b'X' * bundle.stat().st_size)
+                    with self.assertRaisesRegex(ValueError, 'resource changed during packaging'):
+                        publisher.create_resource_packs(manifest, output, '2026.11.07.1', 1024, index_only=True)
+            self.assertEqual(list(output.glob('*.zip')), [])
 
     def test_resource_pack_rebuild_restores_only_matching_archives(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1412,7 +1490,7 @@ class CharacterResourcePackContracts(unittest.TestCase):
                     publisher.create_resource_packs(manifest, root / 'Fresh', '2026.11.07.3', 1024,
                                                      local_pack_cache=output)
 
-    def test_resource_release_reuses_complete_archives_and_uploads_changed_files_separately(self):
+    def test_resource_release_hosts_unchanged_archives_and_uploads_changed_files_separately(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             manifest, previous_output = self.fixture(root)
@@ -1431,10 +1509,10 @@ class CharacterResourcePackContracts(unittest.TestCase):
                 uploaded = []
                 result = publisher.create_resource_packs(manifest, output, '2026.11.07.2', 1300,
                     consume_pack=lambda pack, path: uploaded.append((pack, path)), **options)
-                inherited, = (pack for pack in result['packs'] if 'sourceVersion' in pack)
-                self.assertEqual(inherited, dict(previous['packs'][1], sourceVersion='2026.11.07.1'))
-                self.assertEqual(len(uploaded), 2)
-                self.assertEqual(uploaded[0][0]['files'], [updated.name])
+                self.assertFalse(any('sourceVersion' in pack for pack in result['packs']))
+                self.assertIn(previous['packs'][1], result['packs'])
+                self.assertEqual(len(uploaded), len(result['packs']))
+                self.assertIn([updated.name], [pack['files'] for pack, _ in uploaded])
                 self.assertEqual(set(file for pack in result['packs'] for file in pack['files']),
                                  {bundle['file'] for bundle in catalog['bundles']})
                 self.assertEqual(publisher.create_resource_packs(manifest, output, '2026.11.07.2', 1300,

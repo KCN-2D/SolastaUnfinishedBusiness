@@ -1,0 +1,8 @@
+#!/bin/sh
+runner=tools/CustomBuildLocal/Invoke-RequiredChecks.ps1
+if [ ! -f "$runner" ] && [ ! -f SolastaUnfinishedBusiness/SolastaUnfinishedBusiness.csproj ]; then
+    exit 0
+fi
+# Load Windows PowerShell modules in hooks started by PowerShell 7.
+unset PSModulePath
+exec powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$runner" -GitCommit

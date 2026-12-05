@@ -57,6 +57,15 @@ class GitHubReleases:
                 return assets
         raise ValueError('The release exceeds the model pack asset limit.')
 
+    def releases(self):
+        page = 1
+        while True:
+            rows = self.request(f'/releases?per_page=100&page={page}')
+            yield from rows
+            if len(rows) < 100:
+                return
+            page += 1
+
     def upload(self, release_id, row, local_file):
         route = f'/repos/{self.repository}/releases/{release_id}/assets?name={quote(row["name"], safe="")}'
         headers = dict(self.headers, **{'Content-Type': 'application/octet-stream', 'Content-Length': str(row['bytes'])})
@@ -125,35 +134,66 @@ def verify_release(api, release, expected, files):
         verify_asset(saved[row['name']], row)
 
 
-def reused_pack_assets(packs):
-    return [dict(name=pack['file'], bytes=pack['bytes'], sha256=pack['sha256'], sourceVersion=pack['sourceVersion'])
-            for pack in packs['packs'] if 'sourceVersion' in pack]
+def pack_assets(packs):
+    if any('sourceVersion' in pack for pack in packs['packs']):
+        raise ValueError('A published model release must host all its own archives.')
+    return [dict(name=pack['file'], bytes=pack['bytes'], sha256=pack['sha256']) for pack in packs['packs']]
 
 
-def verify_reused_pack_assets(api, rows):
-    sources = {}
-    for row in rows:
-        version = row['sourceVersion']
-        if version not in sources:
-            tag = resource_release_metadata(version)['tag_name']
-            release = api.request('/releases/tags/' + quote(tag, safe=''))
-            if release['draft'] or release['tag_name'] != tag:
-                raise ValueError('A reused model archive is not published: ' + tag)
-            sources[version] = api.assets(release['id'])
-        asset = sources[version].get(row['name'])
-        if asset is None:
-            raise ValueError('A reused model archive is missing: ' + row['name'])
-        verify_asset(asset, row)
+def model_release_version(tag):
+    before, after = RESOURCE_PACKAGE['tagName'].split('{version}')
+    match = re.fullmatch(re.escape(before) + '(' + RESOURCE_PACKAGE['versionPattern'] + ')' + re.escape(after), tag)
+    return tuple(map(int, match[1].split('.'))) if match else None
 
 
-def verify_native_catalog(result_path, manifest):
+def model_release_inventory(api, tag):
+    version = model_release_version(tag)
+    models = []
+    for row in api.releases():
+        other = model_release_version(row['tag_name'])
+        if other is not None and not row['draft']:
+            models.append((other, row))
+    if version is None or any(other > version for other, _ in models):
+        raise ValueError('A newer model release is already published.')
+    return version, models
+
+
+def older_model_releases(api, current):
+    latest, models = model_release_inventory(api, current['tag_name'])
+    if not any(row['id'] == current['id'] and version == latest for version, row in models):
+        raise ValueError('The verified model release is absent from the public release list.')
+    return [row for version, row in models if version < latest]
+
+
+def retire_older_releases(api, current, receipt, receipt_path):
+    for row in older_model_releases(api, current):
+        existing = api.request(f'/releases/{row["id"]}')
+        if existing['tag_name'] != row['tag_name'] or existing['draft']:
+            raise ValueError('The older model release changed during retirement.')
+        api.request(f'/releases/{row["id"]}', method='DELETE')
+        receipt['retiredReleaseTags'] = sorted({*receipt.get('retiredReleaseTags', []), row['tag_name']})
+        write(receipt_path, receipt)
+        print('Retired model release', row['tag_name'], flush=True)
+    if older_model_releases(api, current):
+        raise ValueError('An older model release is still published.')
+
+
+def verify_native_catalog(result_path, manifest, *, distribution=None, pack_digest=None):
     result = read(checked_source_path(result_path))
-    selected = read(checked_source_path(Path(result['runtimeResult']).with_name('SelectedResourceCatalog.json')))
+    runtime = Path(result['runtimeResult'])
+    selected = read(checked_source_path(runtime.with_name('SelectedResourceCatalog.json')))
     catalog = selected['catalog']
     if (result['status'] != 'PASS' or result.get('nativeVerificationStatus') != 'PASS' or result['restored'] is not True
             or selected['completed'] is not True or selected['optionRestored'] is not True
             or catalog['sha256'].lower() != sha(manifest)):
         raise ValueError('A restored native game run must have verified this exact model catalog.')
+    if distribution is not None:
+        proof = read(checked_source_path(runtime.with_name('DistributionVerification.json')))
+        payloads = {row['file']: row['sha256'] for row in distribution['files']}
+        if (proof['completed'] is not True or proof['version'] != distribution['version'] or
+                proof['catalogSha256'].lower() != distribution['catalogSha256'] or
+                proof['distributionSha256'].lower() != pack_digest or proof['payloads'] != payloads):
+            raise ValueError('A restored native game run must have verified every bundle of this exact pack index.')
 
 
 def stage(api, workspace, args, expected, receipt_path):
@@ -175,7 +215,7 @@ def stage(api, workspace, args, expected, receipt_path):
         nonlocal release, receipt, live_assets
         if release is None:
             if receipt is None:
-                if any(row['tag_name'] == inputs['tag'] for row in api.request('/releases?per_page=100')):
+                if any(row['tag_name'] == inputs['tag'] for row in api.releases()):
                     raise ValueError('This tag already has a release outside the local workspace.')
                 release = api.request('/releases', method='POST', data=dict(expected, target_commitish=checkout))
                 receipt = dict(inputs, status='DRAFT_CREATED', releaseId=release['id'], url=release['html_url'])
@@ -190,13 +230,16 @@ def stage(api, workspace, args, expected, receipt_path):
         ensure_draft()
         row = dict(name=pack['file'], bytes=pack['bytes'], sha256=pack['sha256'])
         saved = live_assets.get(row['name'])
-        if path is None and args.archived_packs is not None and (saved is None or saved['state'] != 'uploaded'):
-            # The package index already identifies the archive. Keep the retained copy in place.
+        if path is None and (saved is None or saved['state'] != 'uploaded'):
+            if args.archived_packs is None:
+                return False
+            # The package index identifies the archive. Keep the retained copy in place.
             path = args.archived_packs / row['name']
             if path.is_symlink() or not path.is_file() or asset_record(path) != row:
                 raise ValueError('The archived model pack differs from the verified package: ' + row['name'])
         upload_asset(api, release['id'], row, path, live_assets)
         print('Verified draft pack', row['name'], flush=True)
+        return True
 
     packs = create_resource_packs(manifest, archive_folder, args.release_version,
                                   previous_manifest=args.previous_manifest, previous_packs=args.previous_packs,
@@ -206,18 +249,15 @@ def stage(api, workspace, args, expected, receipt_path):
     packs_path = checked_source_path(archive_folder / RESOURCE_FILES['packs'])
     if packs['catalogSha256'] != inputs['catalogSha256'] or sha(manifest) != inputs['catalogSha256']:
         raise ValueError('The tested catalog changed during model pack staging.')
-    reused = reused_pack_assets(packs)
-    verify_reused_pack_assets(api, reused)
     ensure_draft()
     metadata = [asset_record(manifest), asset_record(packs_path)]
     for row, path in zip(metadata, (manifest, packs_path), strict=True):
         upload_asset(api, release['id'], row, path, live_assets)
-    rows = [dict(name=pack['file'], bytes=pack['bytes'], sha256=pack['sha256'])
-            for pack in packs['packs'] if 'sourceVersion' not in pack]
+    rows = pack_assets(packs)
     rows.extend(metadata)
     verify_release(api, release, expected, rows)
-    write(receipt_path, dict(receipt, status='DRAFT_ASSETS_VERIFIED', assets=rows, inheritedPacks=reused))
-    print('DRAFT_ASSETS_VERIFIED', release['id'], len(packs['packs']) - len(reused), 'uploaded packs,', len(reused), 'reused packs', flush=True)
+    write(receipt_path, dict(receipt, status='DRAFT_ASSETS_VERIFIED', assets=rows))
+    print('DRAFT_ASSETS_VERIFIED', release['id'], len(packs['packs']), 'verified packs', flush=True)
 
 
 def verify_public_asset(url, row):
@@ -236,8 +276,8 @@ def verify_public_asset(url, row):
     return row['name']
 
 
-def publish(api, receipt, expected, receipt_path, commit):
-    if receipt['status'] not in ('DRAFT_ASSETS_VERIFIED', 'PASS_PUBLISHED_MODEL_RESOURCES'):
+def publish(api, receipt, expected, receipt_path, commit, native_result):
+    if receipt['status'] not in ('DRAFT_ASSETS_VERIFIED', 'PUBLIC_ASSETS_VERIFIED', 'PASS_PUBLISHED_MODEL_RESOURCES'):
         raise ValueError('The draft assets must be verified before publication.')
     if re.fullmatch('[a-f0-9]{40}', commit) is None:
         raise ValueError('Specify the full Git commit SHA for this model release.')
@@ -245,7 +285,6 @@ def publish(api, receipt, expected, receipt_path, commit):
         raise ValueError('The remote model tag must point to the distribution commit.')
     files = receipt['assets']
     blobs = {}
-    reused = []
     for name in (RESOURCE_FILES['manifest'], RESOURCE_FILES['packs']):
         path = (PUBLIC / name).relative_to(ROOT).as_posix()
         revision = f'{commit}:{path}'
@@ -253,14 +292,16 @@ def publish(api, receipt, expected, receipt_path, commit):
         if hashlib.sha256(stored).hexdigest() != next(row['sha256'] for row in files if row['name'] == name):
             raise ValueError('The tagged source differs from the verified release metadata: ' + name)
         if name == RESOURCE_FILES['packs']:
-            reused = reused_pack_assets(json.loads(stored))
+            distribution = json.loads(stored)
+            if pack_assets(distribution) != [row for row in files if row['name'].endswith('.zip')]:
+                raise ValueError('The tagged archive index differs from the verified release.')
+            verify_native_catalog(native_result, checked_source_path(receipt['manifest']),
+                                  distribution=distribution, pack_digest=hashlib.sha256(stored).hexdigest())
         blobs[name] = subprocess.check_output(['git', 'rev-parse', revision], cwd=ROOT, text=True).strip()
-    if reused != receipt.get('inheritedPacks', []):
-        raise ValueError('The tagged catalog does not use the verified earlier archives.')
-    verify_reused_pack_assets(api, reused)
     release = api.request(f'/releases/{receipt["releaseId"]}')
     verify_release(api, release, expected, files)
     if release['draft']:
+        model_release_inventory(api, receipt['tag'])
         release = api.request(f'/releases/{receipt["releaseId"]}', method='PATCH',
                               data=dict(draft=False, make_latest='false', target_commitish=commit))
     if release['draft']:
@@ -268,8 +309,6 @@ def publish(api, receipt, expected, receipt_path, commit):
     verify_release(api, release, expected, files)
     base_url = RESOURCE_PACKAGE['downloadBaseUrl'].format(tag=receipt['tag'])
     public_files = [(base_url, row) for row in files]
-    public_files.extend((RESOURCE_PACKAGE['downloadBaseUrl'].format(tag=resource_release_metadata(row['sourceVersion'])['tag_name']), row)
-                        for row in reused)
     for attempt in range(4):
         try:
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -280,8 +319,11 @@ def publish(api, receipt, expected, receipt_path, commit):
             if attempt == 3:
                 raise
             time.sleep(3 * (attempt + 1))
-    verified = dict(receipt, status='PASS_PUBLISHED_MODEL_RESOURCES', sourceCommit=commit,
+    verified = dict(receipt, status='PUBLIC_ASSETS_VERIFIED', sourceCommit=commit,
                     url=release['html_url'], metadataBlobs=blobs)
+    write(receipt_path, verified)
+    retire_older_releases(api, release, verified, receipt_path)
+    verified['status'] = 'PASS_PUBLISHED_MODEL_RESOURCES'
     write(receipt_path, verified)
     storage = checked_catalog_path(WORKSPACE / 'ModelReleaseReceipts', receipt['tag'] + '.json')
     write(storage, verified)
@@ -304,6 +346,7 @@ def main():
                        help='Read missing ZIPs from an archive using the existing workspace pack index.')
     final = commands.add_parser('publish')
     final.add_argument('--commit', required=True)
+    final.add_argument('--native-result', type=Path, required=True)
     args = parser.parse_args()
     workspace = checked_catalog_path(args.workspace)
     if not any(workspace.is_relative_to(root) and workspace != root for root in (ARTIFACTS, WORKSPACE)):
@@ -324,7 +367,7 @@ def main():
         else:
             if receipt['repository'] != api.repository or receipt['tag'] != expected['tag_name']:
                 raise ValueError('The release receipt targets a different distribution.')
-            publish(api, receipt, expected, receipt_path, args.commit)
+            publish(api, receipt, expected, receipt_path, args.commit, args.native_result)
 
 
 if __name__ == '__main__':

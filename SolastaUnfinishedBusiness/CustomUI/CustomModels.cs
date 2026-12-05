@@ -3618,11 +3618,10 @@ public static class CustomModels
                 internal Transform[] ReplacementBones;
                 internal readonly Transform RootBone = renderer is SkinnedMeshRenderer skin ? skin.rootBone : null;
                 internal bool Superseded;
-                internal (string Name, int Occurrence)[] WeightChannels = PhysicalWeightChannels(original);
+                internal (string Name, int Occurrence)[] WeightChannels = [];
                 internal (string Name, int Occurrence)[] OriginalWeightChannels;
                 internal float[] OriginalWeights;
-                internal float[] Weights = Enumerable.Range(0, original.blendShapeCount)
-                    .Select(index => renderer is SkinnedMeshRenderer skin ? skin.GetBlendShapeWeight(index) : 0f).ToArray();
+                internal float[] Weights = [];
             }
 
             internal IReadOnlyDictionary<SkinnedMeshRenderer, SkinMeshSource> Installed => _installed;
@@ -6721,7 +6720,23 @@ public static class CustomModels
                 catch (InvalidOperationException) { return false; }
             }
 
-            internal void Apply(bool restart = true)
+            internal static void ApplyOrdinaryGraphs(GraphicsCharacter graphics, IReadOnlyList<SourceGraph> graphs)
+            {
+                if (graphs.Count == 0) return;
+                var sources = Capture(graphics, graphs.SelectMany(graph => graph._changes.Keys));
+                if (sources == null || sources.Values.Any(source => source.ClothOwner || !source.AcceptsCurrentMesh()) ||
+                    graphs.Any(graph => graph._graphics != graphics || graph.NeedsNamedWeights ||
+                        graph._changes.Any(pair => sources[pair.Key].Original != pair.Value.Source.Original)))
+                    throw new InvalidOperationException("An ordinary skin transition has a different source owner.");
+
+                // These independent transitions only assign meshes and weights. The
+                // native hierarchy is resolved once, before applying them synchronously.
+                foreach (var graph in graphs) graph.ApplyTransition(true, ordinarySourcesVerified: true);
+            }
+
+            internal void Apply(bool restart = true) => ApplyTransition(restart, ordinarySourcesVerified: false);
+
+            private void ApplyTransition(bool restart, bool ordinarySourcesVerified)
             {
                 if (_started) throw new InvalidOperationException("The native skin source is already in a transition.");
                 ValidateSources(false);
@@ -6731,8 +6746,11 @@ public static class CustomModels
                 foreach (var skin in _skins)
                 {
                     CaptureWeights(skin);
-                    skin.OriginalWeightChannels = (ValueTuple<string, int>[])skin.WeightChannels.Clone();
-                    skin.OriginalWeights = (float[])skin.Weights.Clone();
+                    if (NeedsNamedWeights)
+                    {
+                        skin.OriginalWeightChannels = (ValueTuple<string, int>[])skin.WeightChannels.Clone();
+                        skin.OriginalWeights = (float[])skin.Weights.Clone();
+                    }
                 }
                 CaptureDonorWeights();
                 CompleteJobs();
@@ -6757,9 +6775,12 @@ public static class CustomModels
                     ValidateRelations();
                     if (restart) InitOwners();
                     PrepareNativeSurfaceFinishes();
-                    RestoreWeights(true);
+                    if (_owners.Count != 0) RestoreWeights(true);
                     ValidateRelations(true);
-                    var current = Capture(_graphics, _changes.Keys);
+                    var current = ordinarySourcesVerified
+                        ? _changes.Keys.ToDictionary(renderer => renderer,
+                            renderer => new SkinMeshSource(renderer, renderer.sharedMesh))
+                        : Capture(_graphics, _changes.Keys);
                     if (current == null || _changes.Any(pair => !current.TryGetValue(pair.Key, out var value) ||
                         value.Original != pair.Value.Mesh || !value.OwnerCurrent || !value.AcceptsCurrentMesh()))
                         throw new InvalidOperationException("The changed skin source was not retained by its native owner.");
@@ -6880,7 +6901,7 @@ public static class CustomModels
                 RestoreWeights(false);
                 RestoreVerification();
                 if (restart) InitOwners(true);
-                RestoreWeights(false);
+                if (_owners.Count != 0) RestoreWeights(false);
                 ValidateRestoredState(allowDestroyedOwners: true);
                 ValidateRelations(false);
             }
@@ -7015,11 +7036,15 @@ public static class CustomModels
                 return channels.Select((channel, index) => (channel, values[index]))
                     .ToDictionary(value => value.channel, value => value.Item2);
             }
-            private static void CaptureWeights(NativeSkin skin)
+            private bool NeedsNamedWeights => _owners.Count != 0 || _paletteBindings.Count != 0 || _physicalChannels.Count != 0;
+
+            private void CaptureWeights(NativeSkin skin)
             {
                 if (skin.Renderer is not SkinnedMeshRenderer renderer || !renderer || !renderer.sharedMesh) return;
-                skin.WeightChannels = PhysicalWeightChannels(renderer.sharedMesh);
-                skin.Weights = Enumerable.Range(0, skin.WeightChannels.Length).Select(renderer.GetBlendShapeWeight).ToArray();
+                var mesh = renderer.sharedMesh;
+                if (NeedsNamedWeights) skin.WeightChannels = PhysicalWeightChannels(mesh);
+                if (skin.Weights.Length != mesh.blendShapeCount) skin.Weights = new float[mesh.blendShapeCount];
+                for (var index = 0; index < skin.Weights.Length; index++) skin.Weights[index] = renderer.GetBlendShapeWeight(index);
             }
             private void CaptureDonorWeights()
             {
@@ -7050,6 +7075,14 @@ public static class CustomModels
                     if (skin.Superseded || skin.Renderer is not SkinnedMeshRenderer renderer || !renderer) continue;
                     var mesh = installed ? skin.Replacement : skin.Original;
                     if (!mesh) continue;
+                    if (!NeedsNamedWeights)
+                    {
+                        // A plain source has the verified original channel prefix.
+                        // Extra channels start at zero and disappear on restoration.
+                        for (var index = 0; index < mesh.blendShapeCount; index++)
+                            renderer.SetBlendShapeWeight(index, index < skin.Weights.Length ? skin.Weights[index] : 0f);
+                        continue;
+                    }
                     var own = PhysicalWeights(skin.WeightChannels, skin.Weights);
                     var original = !installed && skin.OriginalWeightChannels != null
                         ? PhysicalWeights(skin.OriginalWeightChannels, skin.OriginalWeights) : null;

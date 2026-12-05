@@ -5243,7 +5243,7 @@ def include_character_mesh_authoring(manifest_path, assembly, authoring_path):
 
 
 def reusable_resource_packs(index, previous_digest, previous_catalog, files, version, maximum_bytes, configuration):
-    """Reuse complete verified archives from earlier releases."""
+    """Identify complete archive groups whose verified members are unchanged."""
     previous_release = resource_release_metadata(index['version'], configuration)
 
     def version_key(value):
@@ -5335,7 +5335,8 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
     if not files:raise ValueError('An empty resource catalog cannot be packaged.')
     render_material_files(manifest)
     owner=dict(schemaVersion=1,kind='CharacterResourcePacks',source=str(manifest_path),
-        sourceSha256=sha(manifest_path),version=release_version,maximumBytes=maximum_bytes)
+        sourceSha256=sha(manifest_path),version=release_version,maximumBytes=maximum_bytes,
+        distribution='self-contained')
     if mesh_authoring is not None:
         owner['meshAuthoringSha256'] = sha(mesh_authoring)
     previous = None
@@ -5365,8 +5366,10 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
                                          files, release_version, maximum_bytes, configuration)
         verify_character_mesh_authoring(manifest_path, manifest, assembly, previous_path.parent,
                                         published_index=published_index)
-    inherited_files = {member for pack in reused for member in pack['files']}
-    remaining = [row for row in files if row['file'] not in inherited_files]
+    by_name = {row['file']: row for row in files}
+    retained_groups = {pack['file']: [by_name[member] for member in pack['files']] for pack in reused}
+    grouped_files = {row['file'] for group in retained_groups.values() for row in group}
+    remaining = [row for row in files if row['file'] not in grouped_files]
     partitions = (remaining,)
     if previous is not None:
         # Warm caches can satisfy unchanged files independently of the update pack.
@@ -5377,19 +5380,23 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
         partitions = (changed, unchanged)
     groups = [group for partition in partitions for group in resource_pack_groups(partition, maximum_bytes)]
     if len(reused)+len(groups)>configuration['maximumPacks']:raise ValueError('The content set exceeds its declared pack count.')
-    inherited_names = {pack['file'] for pack in reused}
     names = [configuration['archiveName'].format(ordinal=number) for number in range(1, configuration['maximumPacks'] + 1)]
-    groups = dict(zip((name for name in names if name not in inherited_names), groups))
+    groups = {**retained_groups, **dict(zip((name for name in names if name not in retained_groups), groups))}
     files_configuration=configuration['files']
     output.mkdir(parents=True,exist_ok=True);marker=output/files_configuration['packageInputs'];metadata=output/files_configuration['packs']
     release_path=output/files_configuration['release']
     base_url=configuration['downloadBaseUrl'].format(tag=release['tag_name'])
 
     def deliver(pack, path):
-        if consume_pack is not None:
-            consume_pack(pack, path)
+        if consume_pack is None:
+            return False
+        if consume_pack(pack, path) is False:
             if path is not None:
-                path.unlink()
+                raise ValueError('The resource consumer rejected a completed archive: ' + pack['file'])
+            return False
+        if path is not None:
+            path.unlink()
+        return True
 
     prior = None
     missing_packs = {}
@@ -5398,26 +5405,32 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
         if metadata.exists():
             prior=read(metadata)
             if prior['files']!=files:raise ValueError('Resource lengths changed after packaging.')
-            if prior['baseUrl']!=base_url:raise ValueError('The resource distribution configuration changed.')
-            expected = {**{pack['file']: pack['files'] for pack in reused},
-                        **{name: [row['file'] for row in group] for name, group in groups.items()}}
+            if (prior['schemaVersion'], prior['version'], prior['catalogSha256'], prior['baseUrl']) != (
+                    1, release_version, owner['sourceSha256'], base_url):
+                raise ValueError('The resource distribution configuration changed.')
+            expected = {name: [row['file'] for row in group] for name, group in groups.items()}
             archived = {pack['file']: pack['files'] for pack in prior['packs']}
             if (len(archived) != len(prior['packs']) or archived != expected or
-                    [pack for pack in prior['packs'] if 'sourceVersion' in pack] != reused):
+                    any('sourceVersion' in pack for pack in prior['packs'])):
                 raise ValueError('The saved archive plan differs from its inputs.')
             for pack in prior['packs']:
-                if pack['file'] in inherited_names:
-                    continue
+                if (type(pack['bytes']) is not int or not 0 < pack['bytes'] <= maximum_bytes or
+                        not re.fullmatch('[a-f0-9]{64}', pack['sha256'])):
+                    raise ValueError('The saved archive identity is invalid.')
                 path=checked_catalog_path(output,pack['file'])
                 if not path.exists():
-                    if consume_pack is None:
+                    if not index_only and not deliver(pack, None):
                         missing_packs[pack['file']] = pack
-                    else:
-                        deliver(pack, None)
                     continue
-                if path.stat().st_size!=pack['bytes'] or pack['bytes']>maximum_bytes or sha(path)!=pack['sha256']:
+                if path.stat().st_size!=pack['bytes'] or sha(path)!=pack['sha256']:
                     raise ValueError('A completed resource pack changed.')
                 deliver(pack,path)
+            if index_only:
+                for row in files:
+                    if sha(manifest_path.parent / row['file']) != row['sha256']:
+                        raise ValueError('A resource changed during packaging: ' + row['file'])
+                if sha(manifest_path) != owner['sourceSha256']:
+                    raise ValueError('The resource catalog changed during packaging.')
             if not missing_packs:
                 write(release_path, release)
                 return prior
@@ -5429,7 +5442,7 @@ def create_resource_packs(manifest_path, output_directory, release_version, maxi
     # Seekable ZIP_STORED output uses a 30-byte local header, a 20-byte
     # ZIP64 local extra, a 46-byte central header and both UTF-8 filenames.
     # Every group also owns the 22-byte end-of-central-directory record.
-    packs=list(reused)
+    packs=[]
     for name,group in groups.items():
         path = checked_catalog_path(output, name)
         temporary = checked_catalog_path(output, name + '.writing')

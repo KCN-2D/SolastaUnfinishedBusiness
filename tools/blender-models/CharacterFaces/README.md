@@ -217,7 +217,7 @@ HeadはLOD0を先に生成し、その`Coefficient.json`のpath/SHAをLOD1/2の�
 
 採用するカスタムキャラクターモデル資源を変更したときは、実ゲームで確認したモデルパックをGitHub Releasesへ公開し、MODに同梱するmanifestと配布パック一覧を同じ版へ更新します。
 
-配信には`release_resources.py`を使います。`stage`は実ゲームの`Result.json`から候補manifestを照合し、分割ZIPを1本ずつ下書きへ送り、GitHub上のSHA256が一致したZIPを作業先から取り除きます。生成した配布パック一覧と候補manifestをMOD同梱先へ反映し、正式ビルドと実ゲーム検証の後、同じコミットの配布タグをプッシュします。`publish`はタグ先の同梱ファイルと下書きの内容を照合して公開し、利用者向けダウンロードURLを確認します。確認後に配布コミットをブランチへプッシュします。
+配布パック一覧と候補manifestをMOD同梱先へ反映し、正式ビルドと実ゲーム検証を行います。`release_resources.py stage --native-result <Result.json>`はその検証結果を照合し、未転送の分割ZIPを1本ずつ作ってGitHubの下書きへ転送します。GitHub上のSHA256が一致すると作業先のZIPを解放します。配布タグをプッシュした後、`publish --commit <コミットSHA> --native-result <Result.json>`でタグ先の同梱ファイル、下書き、実ゲームの全bundle照合記録を検査します。公開してすべてのダウンロードURLを確認した後、旧版のモデル配信を削除します。
 
 `package-resources`は、manifestに載るbundleを分割ZIPにまとめ、`CharacterModels.packs.json`と公開設定の`CharacterModels.release.json`を作成します。
 
@@ -226,18 +226,18 @@ HeadはLOD0を先に生成し、その`Coefficient.json`のpath/SHAをLOD1/2の�
   .\tools\blender-models\CharacterFaces\build_models.py `
   --workspace <配布作業先> package-resources `
   --manifest <候補catalog>\CharacterModels.manifest.json `
-  --output <パック出力先> --release-version <年.月.日.連番>
+  --output <パック出力先> --release-version <年.月.日.連番> --index-only
 ```
 
 配布パック一覧をmanifestとともにMODへ同梱し、分割ZIPを一覧のURLへ配置します。モデルbundleは生成物として管理します。ゲーム側は最大4パックを並行して取得し、一覧のSHA256を照合して展開します。中断した取得は保存済みの位置から再開し、検証済みの内容を再利用します。保存先は`Mods/SolastaUnfinishedBusinessContent/CharacterModels/`です。
 
-既公開の分割ZIPを引き継ぐ場合は、`package-resources`と`stage`に `--previous-manifest` と `--previous-packs` を指定します。全収録ファイルが一致するZIPは公開済みURLを参照します。描画材質の登録を削除する場合は、`--retire-render-material` に登録キーを指定します。
+前回と同じ分割構成を使う場合は、`package-resources`と`stage`に `--previous-manifest` と `--previous-packs` を指定します。内容が一致するZIPも今回の配布先に配置します。描画材質の登録を削除する場合は、`--retire-render-material` に登録キーを指定します。
 
 候補の再ビルドでは、`--local-pack-cache <前回の分割ZIPのフォルダ>`で入力と全収録ファイルを照合し、同じZIPをハードリンクで共有します。再利用したZIPは今回の配布先に登録されます。
 
 整理した分割ZIPが必要になった場合は、同じ入力で `package-resources` を実行すると、配布パック一覧に記録されたSHA256と一致する欠落分だけが復元されます。
 
-検証済みのbundleを使う実機検証では、`--index-only` で配布パック一覧を作成できます。検査用の一時ZIPを1本ずつ生成し、検証後に削除します。
+`--index-only`では一時ZIPを1本ずつ作って配布パック一覧を検証します。同じ入力で再開した場合はbundleのSHA256を照合し、配布パック一覧を再利用します。
 
 分割ZIPを共有フォルダーへ移した後は、`stage --archived-packs <ZIPの保存先>`を使います。既存の配布パック一覧と各ZIPのSHA-256を照合し、保存先から直接アップロードします。
 

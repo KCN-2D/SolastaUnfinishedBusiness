@@ -52,10 +52,12 @@ internal static partial class RacesContext
     {
         private const float CellSize = .032f;
         private const float CrossingCellSize = .016f;
-        private readonly float _reach;
         private readonly Dictionary<Vector3Int, List<int>> _cells = [];
-        private readonly Triangle[] _triangles;
-        private readonly Lazy<Dictionary<Vector3Int, List<int>>> _crossingCells;
+        private readonly Stack<List<int>> _availableCells = new();
+        private Triangle[] _triangles = [];
+        private int _triangleCount;
+        private float _reach;
+        private Lazy<Dictionary<Vector3Int, List<int>>> _crossingCells;
 
         private readonly struct Triangle
         {
@@ -92,11 +94,27 @@ internal static partial class RacesContext
 
         internal ContactSurface(Vector3[] points, int[] indices, float reach, Bounds? region = null)
         {
+            _crossingCells = new Lazy<Dictionary<Vector3Int, List<int>>>(BuildCrossingCells);
+            Rebuild(points, indices, reach, region);
+        }
+
+        internal void Rebuild(Vector3[] points, int[] indices, float reach, Bounds? region,
+            CancellationToken cancellation = default)
+        {
+            foreach (var cell in _cells.Values)
+            {
+                cell.Clear();
+                _availableCells.Push(cell);
+            }
+            _cells.Clear();
+            _triangleCount = 0;
+            if (_crossingCells.IsValueCreated)
+                _crossingCells = new Lazy<Dictionary<Vector3Int, List<int>>>(BuildCrossingCells);
             _reach = reach;
             var margin = Vector3.one * reach;
-            var surface = new List<Triangle>();
             for (var index = 0; index < indices.Length; index += 3)
             {
+                if ((index & 255) == 0) cancellation.ThrowIfCancellationRequested();
                 var a = points[indices[index]];
                 var b = points[indices[index + 1]];
                 var c = points[indices[index + 2]];
@@ -117,23 +135,26 @@ internal static partial class RacesContext
                 if (area < 1e-9f) continue;
                 var low = Cell(minimum);
                 var high = Cell(maximum);
-                var ordinal = surface.Count;
+                var ordinal = _triangleCount++;
+                if (ordinal == _triangles.Length) Array.Resize(ref _triangles, Math.Max(16, ordinal * 2));
                 // Barycentric edge tolerance also permits a small extension past these bounds.
                 var padding = Vector3.one * (1e-6f + (first.magnitude + second.magnitude) * .000025f);
-                surface.Add(new Triangle(a, first, second, cross / area,
+                _triangles[ordinal] = new Triangle(a, first, second, cross / area,
                     triangleMinimum - padding, triangleMaximum + padding,
-                    new Vector3Int(indices[index], indices[index + 1], indices[index + 2])));
+                    new Vector3Int(indices[index], indices[index + 1], indices[index + 2]));
                 for (var x = low.x; x <= high.x; x++)
                 for (var y = low.y; y <= high.y; y++)
                 for (var z = low.z; z <= high.z; z++)
                 {
                     var key = new Vector3Int(x, y, z);
-                    if (!_cells.TryGetValue(key, out var triangles)) _cells.Add(key, triangles = []);
+                    if (!_cells.TryGetValue(key, out var triangles))
+                    {
+                        triangles = _availableCells.Count != 0 ? _availableCells.Pop() : [];
+                        _cells.Add(key, triangles);
+                    }
                     triangles.Add(ordinal);
                 }
             }
-            _triangles = surface.ToArray();
-            _crossingCells = new Lazy<Dictionary<Vector3Int, List<int>>>(BuildCrossingCells);
         }
 
         private static Vector3Int Cell(Vector3 point) => Vector3Int.FloorToInt(point / CellSize);
@@ -144,7 +165,7 @@ internal static partial class RacesContext
             // Projection searches include a margin. Intersection searches only
             // need cells occupied by the actual triangles.
             var cells = new Dictionary<Vector3Int, List<int>>();
-            for (var index = 0; index < _triangles.Length; index++)
+            for (var index = 0; index < _triangleCount; index++)
             {
                 ref readonly var triangle = ref _triangles[index];
                 var low = CrossingCell(triangle.Minimum);
@@ -365,12 +386,13 @@ internal static partial class RacesContext
             cancellation.ThrowIfCancellationRequested();
             // Each garment can share its captured local positions across several skin parts.
             // The worker applies the bind transform for the specific part it is fitting.
-            var neutralGarment = ProjectGarment(garment.Neutral);
+            var neutralGarment = workspace.NeutralGarment;
+            ProjectGarment(garment.Neutral, neutralGarment);
             if (neutralGarment.IsEmpty) continue;
             Check(input.Skin.Upper, garment.Upper, upperCorrection);
             Check(input.Skin.Lower, garment.Lower, lowerCorrection);
 
-            ContactSurface ProjectGarment(Vector3[] points)
+            void ProjectGarment(Vector3[] points, ContactSurface surface)
             {
                 var projected = workspace.ProjectedGarment(points.Length);
                 for (var index = 0; index < points.Length; index++)
@@ -378,14 +400,16 @@ internal static partial class RacesContext
                     if ((index & 255) == 0) cancellation.ThrowIfCancellationRequested();
                     projected[index] = toSkin.MultiplyPoint3x4(points[index]);
                 }
-                return new ContactSurface(projected, garment.Triangles, WardrobeReach, region);
+                surface.Rebuild(projected, garment.Triangles, WardrobeReach, region, cancellation);
             }
 
             void Check(Vector3[] posed, Vector3[] posedGarment, float[] correction)
             {
                 if (posed == null) return;
-                var endpointGarment = ReferenceEquals(posedGarment, garment.Neutral) ? neutralGarment :
-                    ProjectGarment(posedGarment);
+                var garmentMoves = !ReferenceEquals(posedGarment, garment.Neutral);
+                if (!garmentMoves && ReferenceEquals(posed, neutralSkin)) return;
+                var endpointGarment = garmentMoves ? workspace.EndpointGarment : neutralGarment;
+                if (garmentMoves) ProjectGarment(posedGarment, endpointGarment);
                 if (endpointGarment.IsEmpty) return;
                 Array.Clear(sampled, 0, vertexCount);
                 for (var index = 0; index < triangles.Length; index += 3)
@@ -1505,6 +1529,8 @@ internal static partial class RacesContext
         internal float[] UpperCorrection = [], LowerCorrection, EasedCorrection;
         internal bool[] SampledSkin;
         internal int[] WardrobeWelds;
+        internal readonly ContactSurface NeutralGarment = new([], [], WardrobeReach);
+        internal readonly ContactSurface EndpointGarment = new([], [], WardrobeReach);
         private Vector3[] _projectedGarment = [];
 
         internal static SurfaceContactWorkspace Rent(int vertices, int edgeEstimate)

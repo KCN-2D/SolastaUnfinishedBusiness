@@ -701,7 +701,7 @@ function Assert-AssetStorageOwner($Data,[string]$Path) {
 function Register-AssetAuthoringJob {
     param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$JobDirectory,
         [Parameter(Mandatory)][string]$AssetDirectory,[Parameter(Mandatory)][string]$ResultPath,
-        [string[]]$DependencyPath=@(),$Session,[switch]$DisposableProject)
+        [string[]]$DependencyPath=@(),$Session,[switch]$DisposableProject,[string]$ActivityFile)
     $storageOperation=Enter-AssetStorageOperation $Project
     try{
 
@@ -731,6 +731,11 @@ function Register-AssetAuthoringJob {
             if((Test-AssetStorageWithin $assets $claim.assetDirectory)-or(Test-AssetStorageWithin $claim.assetDirectory $assets)-or
                 (Test-AssetStorageWithin $job $claim.jobDirectory)-or(Test-AssetStorageWithin $claim.jobDirectory $job)){throw 'Authoring output is already owned by another job.'}
         }
+    }
+    if ($ActivityFile) {
+        $activity = Get-AssetStoragePath $ActivityFile
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $activity))
+        Write-AssetWorkerJson $activity ([ordered]@{schemaVersion=1;directory=$job})
     }
     Write-AssetWorkerJson $path $data
     return [pscustomobject]@{path=$path;ownerId=$owner;project=$context.project}

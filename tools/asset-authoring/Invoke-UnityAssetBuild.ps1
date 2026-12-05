@@ -40,6 +40,7 @@ $workspaceMarker = 'SolastaUBAssetAuthoring:UnityWorkspace:1'
 $projectMarker = 'SolastaUBAssetAuthoring:UnityProject:1'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $authoringRoot = Join-Path $PSScriptRoot 'workspace'
+$activityFile = Join-Path $repoRoot 'tools/game-test/artifacts/AuthoringActivity.json'
 
 function Test-WithinPath([string] $Child, [string] $Parent) {
     $fullChild = [IO.Path]::GetFullPath($Child).TrimEnd('\')
@@ -433,7 +434,7 @@ function Invoke-MaterialFieldBuild($Validated) {
         [IO.File]::Copy($materialFieldInput.privateSource.path,$Validated.sourceDestination,$false);$sourceCopied=$true
         if((Get-FileHash -LiteralPath $Validated.sourceDestination).Hash.ToLowerInvariant() -cne $materialFieldInput.privateSource.sha256){throw 'The copied material-field source changed.'}
         $session=Start-AssetBackgroundEditor -Project $project -Editor $editor -Cli $cli -SourceSha256 $materialFieldInput.ownerSource.sha256 -TimeoutSeconds $TimeoutSeconds
-        $ownership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory $Validated.generated -ResultPath $wrapper -DependencyPath $Validated.dependencyPaths -Session $session
+        $ownership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory $Validated.generated -ResultPath $wrapper -DependencyPath $Validated.dependencyPaths -Session $session -ActivityFile $activityFile
         if(Test-Path -LiteralPath $Validated.hold){throw 'Material-field HOLD arrived before request; the Editor will close normally without encoding.'}
         [IO.File]::WriteAllText($marker,$Validated.sha256,[Text.UTF8Encoding]::new($false))
         $deadline=[DateTime]::UtcNow.AddSeconds($TimeoutSeconds);$lastReadError=$null
@@ -833,7 +834,7 @@ if (![string]::IsNullOrWhiteSpace($GuiProjectPath)) {
     $reportPath = Join-Path $bundleOutput 'unity-report.json'
     $logPath = $reportPath
     $startedUtc = [DateTime]::UtcNow
-    $jobOwnership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory (Split-Path -Parent $inputDirectory) -ResultPath $reportPath -DependencyPath $dependencyPaths -Session $backgroundSession
+    $jobOwnership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory (Split-Path -Parent $inputDirectory) -ResultPath $reportPath -DependencyPath $dependencyPaths -Session $backgroundSession -ActivityFile $activityFile
     $request = @{ schemaVersion = 1; jobId = $jobId; inputSha256 = $inputHash; colorSpace = $ColorSpace; kind = $(if ($meshBatch) { 'mesh-batch-templates' } elseif ($meshJob) { 'mesh-templates' } elseif ($materialJob) { 'materials' } else { 'rig' }) } | ConvertTo-Json
     $temporaryRequest = Join-Path $runRoot 'request.writing'
     [IO.File]::WriteAllText($temporaryRequest, $request)
@@ -883,7 +884,7 @@ else {
     $reportPath = Join-Path $bundleOutput 'unity-report.json'
     $logPath = Join-Path $runRoot 'Editor.log'
     $startedUtc = [DateTime]::UtcNow
-    $jobOwnership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory (Join-Path $project 'Assets') -ResultPath $reportPath -DependencyPath $dependencyPaths -DisposableProject
+    $jobOwnership=Register-AssetAuthoringJob -Project $project -JobDirectory $runRoot -AssetDirectory (Join-Path $project 'Assets') -ResultPath $reportPath -DependencyPath $dependencyPaths -DisposableProject -ActivityFile $activityFile
     $arguments = @(
         '-batchmode', '-nographics', '-quit', '-noUpm',
         '-projectPath', $project,

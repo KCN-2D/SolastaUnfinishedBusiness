@@ -468,8 +468,41 @@ function Invoke-GtGit([string[]] $Arguments) {
     return $result
 }
 
+function Assert-GtSelfContainedModelPacks($Distribution) {
+    if ($Distribution.schemaVersion -ne 1) { throw 'Unsupported character model archive index.' }
+    $archives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $declared = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $packed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in $Distribution.files) {
+        if (-not $declared.Add([string]$file.file)) { throw 'Duplicate character model declaration.' }
+    }
+    foreach ($pack in $Distribution.packs) {
+        if ($pack.PSObject.Properties['sourceVersion']) {
+            throw 'Package every character model archive in the current release.'
+        }
+        if ($pack.file -cnotmatch '^CharacterModels-[0-9]{2}\.zip$' -or -not $archives.Add([string]$pack.file)) {
+            throw 'Invalid or duplicate character model archive.'
+        }
+        foreach ($name in $pack.files) {
+            if (-not $packed.Add([string]$name)) { throw 'A character model is assigned to multiple archives.' }
+        }
+    }
+    if (-not $declared.Count -or -not $archives.Count -or -not $packed.SetEquals($declared)) {
+        throw 'The current release does not cover all declared character model files.'
+    }
+}
+
+function Assert-GtStagedModelDistribution([string]$BaseCommit) {
+    $comparison = @(if ($BaseCommit) { $BaseCommit })
+    $changes = @(Invoke-GtGit (@('diff','--cached','--name-only') + $comparison + '--'))
+    $inputs = @(Invoke-GtGit (@('diff','--cached','--name-only','--diff-filter=ACMRT') +
+        $comparison + @('--','SolastaUnfinishedBusiness/')))
+    Assert-GtModelDistributionChange $changes -PackageInputs $inputs -Staged
+}
+
 function Assert-GtModelDistributionChange(
-    [string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs, [switch]$RequirePublishedCommit
+    [string[]]$ChangedPaths, [string]$PublishedCommit, [string[]]$PackageInputs, [switch]$RequirePublishedCommit,
+    [switch]$Staged
 ) {
     . (Join-Path $script:GameTestBuildRoot 'internal/PackagedBlenderModels.ps1')
     $distribution = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels'
@@ -493,13 +526,17 @@ function Assert-GtModelDistributionChange(
             throw 'The working tree contains character model changes awaiting a game-verified, published release.'
         }
     }
-    if ($packsChanged -and $PublishedCommit) {
+    if ($packsChanged -and ($PublishedCommit -or $Staged)) {
         $distributionFile = (Invoke-GtGit @('show', "${PublishedCommit}:$packs")) -join "`n" | ConvertFrom-Json
-        $configuration = Read-GtObject (Join-Path $script:GameTestRepo 'tools/blender-models/CharacterFaces/resource-package.json')
+        Assert-GtSelfContainedModelPacks $distributionFile
+        $configurationPath = "${PublishedCommit}:tools/blender-models/CharacterFaces/resource-package.json"
+        $configuration = (Invoke-GtGit @('show', $configurationPath)) -join "`n" | ConvertFrom-Json
         $tag = $configuration.tagName.Replace('{version}', [string]$distributionFile.version)
         if ($tag -cnotmatch '^[A-Za-z0-9_.-]+$' -or $distributionFile.baseUrl -cne $configuration.downloadBaseUrl.Replace('{tag}', $tag)) {
             throw 'The character model distribution has an invalid release location.'
         }
+    }
+    if ($packsChanged -and $PublishedCommit) {
         $receiptPath = Join-Path $script:AssetAuthoringWorkspace "ModelReleaseReceipts/$tag.json"
         if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) {
             throw "Publish and verify the model release referenced by this branch: $tag."
@@ -1353,7 +1390,7 @@ function Get-GtNativeUserDataCompanions([string]$Run) {
 }
 
 function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$OwnerSources,
-    [string[]]$WorkDirectories, [string]$RegisteredWork) {
+    [string[]]$WorkDirectories, [string[]]$ActivityFiles) {
     if (-not $Cached -or $Cached.status -ne 'PASS' -or -not $Cached.PSObject.Properties['cleanupSources'] -or
         -not $Cached.PSObject.Properties['workDirectories'] -or
         -not $Cached.PSObject.Properties['cleanupCompletedUtc'] -or -not $Cached.cleanupCompletedUtc) {
@@ -1368,11 +1405,13 @@ function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$
         }
         if (-not $covered) { return $false }
     }
-    # Registered producer activity can introduce new disposable output even
-    # when the previously held directories still have complete protection.
-    if (-not [IO.File]::Exists($RegisteredWork)) { return $false }
-    Assert-GtPlainPath $RegisteredWork
-    return [IO.File]::GetLastWriteTimeUtc($RegisteredWork) -le (ConvertTo-GtUtcDate $Cached.cleanupCompletedUtc)
+    $completed = ConvertTo-GtUtcDate $Cached.cleanupCompletedUtc
+    foreach ($path in $ActivityFiles) {
+        if (-not [IO.File]::Exists($path)) { continue }
+        Assert-GtPlainPath $path
+        if ([IO.File]::GetLastWriteTimeUtc($path) -gt $completed) { return $false }
+    }
+    return $true
 }
 
 function Get-GtStorageCleanupCompletedUtc($Cleanup) {

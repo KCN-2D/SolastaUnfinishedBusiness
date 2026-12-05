@@ -86,6 +86,9 @@ try {
     Assert-GtTree $installed
     Assert-GtFile (Join-Path $installed 'SolastaUnfinishedBusiness.dll')
     Assert-GtGameStopped
+    if (-not $ValidateOnly) {
+        Write-GtJson (Join-Path $script:GameTestArtifactRoot 'VerificationActivity.json') ([ordered]@{schemaVersion=1;directory=$run})
+    }
     $markerPath=Join-Path $game 'Mods\.UBGameTestTransaction.json'
     if (Test-Path -LiteralPath $markerPath) { throw "A previous transaction requires recovery: $markerPath" }
     if (Test-Path -LiteralPath (Join-Path $game 'Mods\UBRuntimeVerification')) { throw 'An existing verification mod requires recovery before a new run.' }
