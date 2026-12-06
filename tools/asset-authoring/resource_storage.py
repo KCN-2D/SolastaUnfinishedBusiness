@@ -292,6 +292,8 @@ def _stored_size(path, info):
 def inventory_tools(root):
     """Report logical, unique and stored bytes for the selected tree."""
     root=Path(root).resolve();shared={}
+    workspace_prefixes = [workspace.relative_to(root).parts for workspace in (ARTIFACTS, WORKSPACE)
+                          if workspace.is_relative_to(root)]
     def summary():
         return dict(files=0, logicalBytes=0, singleLinkBytes=0, singleLinkStoredBytes=0, links=collections.Counter())
     def add(row, info, identity, stored):
@@ -329,7 +331,12 @@ def inventory_tools(root):
                 relative=path.relative_to(root)
                 add(total, info, identity, stored)
                 add(extensions[path.suffix.lower()], info, identity, stored)
-                for depth in range(1,min(4,len(relative.parts))):
+                depth_limit = 3
+                for prefix in workspace_prefixes:
+                    if relative.parts[:len(prefix)] == prefix:
+                        depth_limit = max(depth_limit, len(prefix) + 1)
+                        break
+                for depth in range(1, min(depth_limit + 1, len(relative.parts))):
                     add(groups['/'.join(relative.parts[:depth])], info, identity, stored)
     def totals(row):
         unique = row['singleLinkBytes']

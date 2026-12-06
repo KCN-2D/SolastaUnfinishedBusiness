@@ -97,6 +97,12 @@ public static class CharacterViewportPatcher
     public static class GraphicsCharacterCreated_Patch
     {
         [UsedImplicitly]
+        public static void Prefix(CharacterViewport __instance, GraphicsCharacter __0)
+        {
+            PortraitsContext.CaptureCustomizationHeadFraming(__instance, __0);
+        }
+
+        [UsedImplicitly]
         public static void Postfix(CharacterViewport __instance, GraphicsCharacter __0)
         {
             __instance.rawImage.enabled = true;

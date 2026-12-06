@@ -1313,8 +1313,9 @@ function Get-GtToolRun([string]$Path,$Result) {
         $identityPath=$auditPath
         $caseId='@ToolAudit'
     } else {
-        if($null -eq $Result -or 'kind' -notin $Result.PSObject.Properties.Name -or $Result.kind -cnotin @('tool-contracts','tool-storage')){return $null}
-        $storageReport=$Result.kind -ceq 'tool-storage'
+        if($null -eq $Result -or 'kind' -notin $Result.PSObject.Properties.Name -or
+            $Result.kind -cnotin @('tool-contracts','tool-storage','tool-verification-storage','tool-storage-inventory')){return $null}
+        $storageReport=$Result.kind -cne 'tool-contracts'
         $expectedName=if($storageReport){'ToolStorage'}else{'Contracts'}
         $completedStatuses=if($storageReport){@('PASS','INCOMPLETE')}else{@('PASS')}
         $owner=Read-GtObject (Join-Path $Path 'Directory.json')
@@ -1325,7 +1326,12 @@ function Get-GtToolRun([string]$Path,$Result) {
         $completed=([datetime]$Result.completedUtc).ToUniversalTime()
         if($completed -lt ([datetime]$Result.startedUtc).ToUniversalTime()){throw 'Tool completion precedes its start.'}
         $identityPath=Join-Path $Path 'Result.json'
-        $caseId=if($storageReport){'@ToolStorage'}else{'@ToolContracts'}
+        $caseId=switch -CaseSensitive ($Result.kind) {
+            'tool-storage' {'@ToolStorage'}
+            'tool-verification-storage' {'@ToolVerificationStorage'}
+            'tool-storage-inventory' {'@ToolStorageInventory'}
+            default {'@ToolContracts'}
+        }
         if($storageReport){
             foreach($entry in Get-ChildItem -LiteralPath $Path -Force){
                 if($entry.PSIsContainer -or $entry.Name -cnotmatch
@@ -1417,6 +1423,7 @@ function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$
 function Get-GtStorageCleanupCompletedUtc($Cleanup) {
     if (-not $Cleanup -or -not $Cleanup.PSObject.Properties['applied'] -or -not $Cleanup.applied -or
         -not $Cleanup.PSObject.Properties['completedUtc'] -or -not $Cleanup.completedUtc) { return }
+    if ($Cleanup.PSObject.Properties['kind'] -and $Cleanup.kind -cne 'tool-storage') { return }
     if ($Cleanup.status -ceq 'PASS') { return $Cleanup.completedUtc }
     if ($Cleanup.status -cne 'INCOMPLETE' -or -not $Cleanup.PSObject.Properties['resourceLifecycle'] -or
         -not $Cleanup.resourceLifecycle -or $Cleanup.resourceLifecycle.status -cne 'references-closed-payloads-planned' -or

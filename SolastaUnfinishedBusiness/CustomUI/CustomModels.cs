@@ -3095,10 +3095,13 @@ public static class CustomModels
                 _installed.TryGetValue(renderer, out var installed) && current != null && current.Original == installed.Original &&
                 current.OwnerCurrent && current.AcceptsCurrentMesh();
 
+            internal const string PhysicalRestKeyPrefix = "physical-rest:";
+            internal const string NativeBindingKeyPrefix = "native-skin-binding:";
+
             private static string PhysicalRestKey(string text)
             {
                 using var hash = CreateAssetSha256();
-                return "physical-rest:2:" + BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(text))).Replace("-", "");
+                return PhysicalRestKeyPrefix + "2:" + BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(text))).Replace("-", "");
             }
 
             private Matrix4x4 RendererCanonicalFrame(Transform target)
@@ -3853,7 +3856,7 @@ public static class CustomModels
                 {
                     _originalHash = fingerprint(Original);
                     _contexts = Children.Select(child => (int)Invoke(Get(child, "Deformer"), "GetDataHash")).ToArray();
-                    return _originalHash + ":" + string.Join(":", Sources.Select(fingerprint)) + ":" +
+                    return NativeBindingKeyPrefix + _originalHash + ":" + string.Join(":", Sources.Select(fingerprint)) + ":" +
                            string.Join(":", Changed.Select(row => row.Index + ":" + row.Binding.Fingerprint)) +
                            ":context:" + string.Join(":", _contexts);
                 }

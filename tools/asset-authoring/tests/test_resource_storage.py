@@ -841,6 +841,29 @@ class ResourceStorageTest(unittest.TestCase):
             self.assertEqual(subset['storedFileBytes'],4)
             self.assertEqual(subset['exclusiveStoredFileBytes'],0)
 
+    def test_repository_inventory_includes_individual_evidence_and_authoring_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            artifacts = root / 'tools/game-test/artifacts'
+            workspace = root / 'tools/asset-authoring/workspace'
+            known = artifacts / 'FaceReview'
+            source = workspace / 'FaceSource'
+            known.mkdir(parents=True)
+            source.mkdir(parents=True)
+            payload = known / 'Cache.bundle'
+            payload.write_bytes(b'payload')
+            os.link(payload, source / payload.name)
+            (known / 'Case.json').write_bytes(b'case')
+            with patch.multiple(storage, ARTIFACTS=artifacts, WORKSPACE=workspace), \
+                 patch.object(storage, '_stored_size', side_effect=lambda _, info: info.st_size):
+                result = storage.inventory_tools(root)
+            groups = {row['path']: row for row in result['groups']}
+            self.assertEqual(result['storedFileBytes'], 11)
+            self.assertEqual(groups['tools/game-test/artifacts/FaceReview']['storedFileBytes'], 11)
+            self.assertEqual(groups['tools/game-test/artifacts/FaceReview']['exclusiveStoredFileBytes'], 4)
+            self.assertEqual(groups['tools/asset-authoring/workspace/FaceSource']['storedFileBytes'], 7)
+            self.assertEqual(groups['tools/asset-authoring/workspace/FaceSource']['exclusiveStoredFileBytes'], 0)
+
     @contextlib.contextmanager
     def owned_workspace(self,*,canonical=False):
         with tempfile.TemporaryDirectory()as directory:

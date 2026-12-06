@@ -348,10 +348,10 @@ internal static partial class RacesContext
         }
         foreach (var renderer in graphics.BlendShapeRenderers)
         {
-            if (IsProtectedBodyRenderer(graphics, renderer)) continue;
+            if (IsProtectedBodyRenderer(graphics, renderer, out var headAttachment)) continue;
             var mesh = renderer ? renderer.sharedMesh : null;
             var index = NativeBodyShapeFrame(mesh);
-            if (index >= 0) SetBlendShapeWeight(renderer, index, selection.Value);
+            if (index >= 0) SetBlendShapeWeight(renderer, index, headAttachment ? selection.DefaultValue : selection.Value);
         }
         ApplySupplementalBodyShape(graphics, selection);
         return false;
@@ -481,6 +481,7 @@ internal static partial class RacesContext
 
     private const string BodyVolumePositive = "UB_BodyVolumePositive";
     private const string BodyVolumeNegative = "UB_BodyVolumeNegative";
+    private const string BodyShapeGeometryKeyPrefix = "body-shape:";
     private const string YouthfulFace = "UB_YouthfulFace";
     private const string ElderlyFace = "UB_ElderlyFace";
     // The factory registers native body renderers by blend-shape count and drives
@@ -496,7 +497,6 @@ internal static partial class RacesContext
         if (renderer.GetBlendShapeWeight(index) != weight) renderer.SetBlendShapeWeight(index, weight);
     }
     private static readonly ConditionalWeakTable<Mesh, BodyShapeRest> BodyShapeRestCache = new();
-    private static readonly ConditionalWeakTable<Mesh, string> BodyShapeMeshIdentities = new();
     private static readonly BodyShapeField[] BodyShapeFields = new BodyShapeField[2];
     private static readonly HashSet<string> BodyShapeErrors = [];
     private static readonly HashSet<BodyShapePresentation> BodyShapeOwners = [];
@@ -505,6 +505,8 @@ internal static partial class RacesContext
     internal static void UnloadBodyShapes()
     {
         _bodyShapesUnloading = true;
+        _nativeRestProxy?.Destroy();
+        _nativeRestProxy = null;
         foreach (var owner in BodyShapeOwners.ToArray()) owner.Release(Main.IsApplicationQuitting);
         UnloadCharacterModels();
         const MorphotypeElementDefinition.ElementCategory category = MorphotypeElementDefinition.ElementCategory.Musculature;
@@ -799,7 +801,13 @@ internal static partial class RacesContext
 
             // Keep the previous frame on screen while the same camera still
             // evaluates visibility and lets the new cloth and animation settle.
-            _stagingTarget = RenderTexture.GetTemporary(target.descriptor);
+            var descriptor = target.descriptor;
+            if (descriptor.width % 2 == 0 && descriptor.height % 2 == 0)
+            {
+                descriptor.width /= 2;
+                descriptor.height /= 2;
+            }
+            _stagingTarget = RenderTexture.GetTemporary(descriptor);
             _previewCamera = camera;
             _previewTarget = target;
             camera.targetTexture = _stagingTarget;
@@ -854,7 +862,7 @@ internal static partial class RacesContext
     internal static void NoteAppearanceEdit(RulesetCharacter character, CharacterViewport viewport,
         MorphotypeElementDefinition.ElementCategory category)
     {
-        if (character == null || !UsesCompleteCharacterModels || !viewport ||
+        if (character == null || !viewport ||
             viewport.GraphicsCharacter is not GraphicsCharacterHero preview || !preview ||
             !ReferenceEquals(preview.RulesetCharacter, character)) return;
 
@@ -939,10 +947,11 @@ internal static partial class RacesContext
     internal static bool ShouldDelayAppearancePortrait(RulesetCharacter character)
     {
         if (character == null || !AppearanceEdits.TryGetValue(character, out var edit)) return false;
-        // Once accepted, this selection can load a portrait in the same frame.
-        // The portrait's own sources still have to settle before capture.
+        // Let the viewport finish its native part swap before assembling a
+        // second actor for the portrait.
         if (edit.SelectionQueued && edit.Running && edit.Preview && edit.ApplyingFace &&
-            edit.ApplyingRevision == edit.Revision) return false;
+            edit.ApplyingRevision == edit.Revision)
+            return edit.SelectionFrame == Time.frameCount || CharacterModelCreations.ContainsKey(edit.Preview);
         if (edit.SelectionFrame == Time.frameCount) return true;
         if (!edit.Running || !edit.Preview) return false;
         return edit.ApplyingFace ||
@@ -5529,8 +5538,12 @@ internal static partial class RacesContext
                 : key.StartsWith(FaceAgeKeyPrefix, StringComparison.Ordinal) ||
                   key.StartsWith(NoseSurfaceKeyPrefix, StringComparison.Ordinal)
                     ? _unusedFaceData
-                    : key.StartsWith(PreviewWardrobeContactKeyPrefix, StringComparison.Ordinal)
-                        ? _unusedPreviewWardrobeData
+                    : key.StartsWith(PreviewWardrobeContactKeyPrefix, StringComparison.Ordinal) ||
+                      key.StartsWith(BodyShapeGeometryKeyPrefix, StringComparison.Ordinal) ||
+                      key.StartsWith(GroomWardrobeProfileKeyPrefix, StringComparison.Ordinal) ||
+                      key.StartsWith(CustomModels.SkinMeshSource.SourceGraph.PhysicalRestKeyPrefix, StringComparison.Ordinal) ||
+                      key.StartsWith(CustomModels.SkinMeshSource.SourceGraph.NativeBindingKeyPrefix, StringComparison.Ordinal)
+                        ? _unusedBodyData
                         : _unusedDerivedData;
             internal int Owners;
             internal LinkedListNode<string> Unused;
@@ -5541,8 +5554,10 @@ internal static partial class RacesContext
             new(MaximumUnusedDerivedBytes / 4, MaximumUnusedDerivedEntries / 4);
         private static readonly UnusedDerivedData _unusedFaceData =
             new(MaximumUnusedDerivedBytes / 8, MaximumUnusedDerivedEntries / 8);
-        private static readonly UnusedDerivedData _unusedPreviewWardrobeData =
+        private static readonly UnusedDerivedData _unusedBodyData =
             new(MaximumUnusedDerivedBytes / 2, MaximumUnusedDerivedEntries / 2);
+        private static readonly UnusedDerivedData[] UnusedDerivedPools =
+            [_unusedGroomData, _unusedFaceData, _unusedBodyData, _unusedDerivedData];
         private static long _unusedDerivedBytes;
         private UnityEngine.Object[] RetainDerivedData(string key, Func<UnityEngine.Object[]> create) =>
             RetainSourceData(_derivedKeys, key, create, null);
@@ -5595,23 +5610,17 @@ internal static partial class RacesContext
         }
         internal static void ClearUnusedDerivedData()
         {
-            foreach (var pool in new[] { _unusedDerivedData, _unusedGroomData, _unusedFaceData, _unusedPreviewWardrobeData })
+            foreach (var pool in UnusedDerivedPools)
                 while (pool.Keys.First != null) DestroyUnusedDerivedData(pool.Keys.First.Value);
         }
         private static void TrimUnusedDerivedData()
         {
-            while (_unusedDerivedData.Keys.Count + _unusedGroomData.Keys.Count + _unusedFaceData.Keys.Count +
-                   _unusedPreviewWardrobeData.Keys.Count >
-                   MaximumUnusedDerivedEntries ||
+            while (UnusedDerivedPools.Sum(pool => pool.Keys.Count) > MaximumUnusedDerivedEntries ||
                    _unusedDerivedBytes > MaximumUnusedDerivedBytes)
             {
-                // The editor and its portrait release these results between adjacent selections.
-                var oldest = _unusedGroomData.ExceedsPreferredSize ? _unusedGroomData.Keys.First
-                    : _unusedFaceData.ExceedsPreferredSize ? _unusedFaceData.Keys.First
-                    : _unusedPreviewWardrobeData.ExceedsPreferredSize ? _unusedPreviewWardrobeData.Keys.First
-                    : _unusedDerivedData.Keys.First ?? _unusedPreviewWardrobeData.Keys.First ??
-                      _unusedFaceData.Keys.First ?? _unusedGroomData.Keys.First;
-                DestroyUnusedDerivedData(oldest.Value);
+                // The preferred shares add up to less than the global limit.
+                // Keep reusable fitted data ahead of unclassified transients.
+                DestroyUnusedDerivedData(UnusedDerivedPools.First(pool => pool.ExceedsPreferredSize).Keys.First.Value);
             }
         }
         private void ReleaseDerivedData() => ReleaseSourceData(_derivedKeys);
@@ -6609,6 +6618,7 @@ internal static partial class RacesContext
                     }
                 }
             }
+            var hasDefaultHeadShape = TryGetBodyShapeSelection(graphics, out var bodyShape);
             foreach (var groom in _skins)
             {
                 if (!grooms.TryGetValue(groom.Renderer, out var beard) || groom.Renderer.forceRenderingOff ||
@@ -6659,6 +6669,8 @@ internal static partial class RacesContext
                 var revision = beard ? 42 : protectScalpCover ? 54 : 49;
                 var headChannel = NativeBodyShapeFrame(head.Renderer.sharedMesh);
                 var headMuscle = headChannel >= 0 ? head.Renderer.GetBlendShapeWeight(headChannel) : 0f;
+                if (headChannel >= 0 && hasDefaultHeadShape && graphics.BlendShapeRenderers.Contains(head.Renderer))
+                    headMuscle = bodyShape.DefaultValue;
                 if (!BodyShapeFinite(headMuscle)) headMuscle = 0f;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"{GroomContactKeyPrefix}{revision}:{groom.AuthoredIdentity}:" +
@@ -8655,59 +8667,105 @@ internal static partial class RacesContext
         }));
     }
 
+    private static NativeRestProxy _nativeRestProxy;
+
+    private sealed class NativeRestProxy
+    {
+        private readonly GameObject _host = new("Body shape rest proxy") { hideFlags = HideFlags.HideAndDontSave };
+        private readonly SkinnedMeshRenderer _skin;
+        private readonly List<Transform> _bones = [];
+
+        internal NativeRestProxy()
+        {
+            _host.SetActive(false);
+            _skin = _host.AddComponent<SkinnedMeshRenderer>();
+            _skin.enabled = false;
+        }
+
+        internal bool IsAlive => _host;
+        internal int BoneCapacity => _bones.Count;
+
+        internal void Bake(Mesh source, Mesh target)
+        {
+            var bindPoses = source.bindposes;
+            if (bindPoses.Length == 0) throw new InvalidOperationException("A body mesh has no bind bones.");
+            while (_bones.Count < bindPoses.Length)
+            {
+                var bone = new GameObject("Bind proxy").transform;
+                bone.SetParent(_host.transform, false);
+                _bones.Add(bone);
+            }
+
+            var bones = new Transform[bindPoses.Length];
+            for (var index = 0; index < bones.Length; index++)
+            {
+                var matrix = bindPoses[index].inverse;
+                var bone = _bones[index];
+                var x = (Vector3)matrix.GetColumn(0);
+                var y = (Vector3)matrix.GetColumn(1);
+                var z = (Vector3)matrix.GetColumn(2);
+                var scale = new Vector3(x.magnitude, y.magnitude, z.magnitude);
+                if (scale.x < 1e-8f || scale.y < 1e-8f || scale.z < 1e-8f) throw new InvalidOperationException("A body bindpose is singular.");
+                if (Vector3.Dot(Vector3.Cross(x, y), z) < 0f) scale.x = -scale.x;
+                bone.localPosition = matrix.GetColumn(3);
+                bone.localRotation = Quaternion.LookRotation(z / scale.z, y / scale.y);
+                bone.localScale = scale;
+                var identity = bone.localToWorldMatrix * bindPoses[index];
+                for (var component = 0; component < 16; component++)
+                {
+                    if (!BodyShapeFinite(identity[component]) || Mathf.Abs(identity[component] - Matrix4x4.identity[component]) > 0.0001f)
+                        throw new InvalidOperationException("A body bindpose did not form an identity skin matrix.");
+                }
+                bones[index] = bone;
+            }
+
+            _skin.sharedMesh = source;
+            _skin.bones = bones;
+            _skin.rootBone = bones[0];
+            for (var index = 0; index < source.blendShapeCount; index++) _skin.SetBlendShapeWeight(index, 0f);
+            _skin.BakeMesh(target);
+        }
+
+        internal void Reset()
+        {
+            _skin.sharedMesh = null;
+            _skin.bones = [];
+            _skin.rootBone = null;
+        }
+
+        internal void Destroy()
+        {
+            if (_host) UnityEngine.Object.Destroy(_host);
+        }
+    }
+
     internal static T ReadNativeRestMesh<T>(Mesh mesh, Func<Mesh, T> read)
     {
-        GameObject host = null;
+        if (mesh.isReadable) return read(mesh);
+
+        // A nested read rents a different proxy. The cached one owns no source
+        // mesh and retains only a bounded number of inactive transforms.
+        const int maximumRetainedBones = 256;
+        var proxy = _nativeRestProxy;
+        _nativeRestProxy = null;
+        if (proxy?.IsAlive != true) proxy = new NativeRestProxy();
         Mesh baked = null;
         try
         {
-            var readable = mesh;
-            if (!mesh.isReadable)
-            {
-                var bindPoses = mesh.bindposes;
-                host = new GameObject("Body shape rest proxy") { hideFlags = HideFlags.HideAndDontSave };
-                host.SetActive(false);
-                var skin = host.AddComponent<SkinnedMeshRenderer>();
-                skin.enabled = false;
-                var bones = new Transform[bindPoses.Length];
-                for (var index = 0; index < bones.Length; index++)
-                {
-                    var matrix = bindPoses[index].inverse;
-                    var bone = new GameObject("Bind proxy").transform;
-                    bone.SetParent(host.transform, false);
-                    var x = (Vector3)matrix.GetColumn(0);
-                    var y = (Vector3)matrix.GetColumn(1);
-                    var z = (Vector3)matrix.GetColumn(2);
-                    var scale = new Vector3(x.magnitude, y.magnitude, z.magnitude);
-                    if (scale.x < 1e-8f || scale.y < 1e-8f || scale.z < 1e-8f) throw new InvalidOperationException("A body bindpose is singular.");
-                    if (Vector3.Dot(Vector3.Cross(x, y), z) < 0f) scale.x = -scale.x;
-                    bone.localPosition = matrix.GetColumn(3);
-                    bone.localRotation = Quaternion.LookRotation(z / scale.z, y / scale.y);
-                    bone.localScale = scale;
-                    var identity = bone.localToWorldMatrix * bindPoses[index];
-                    for (var component = 0; component < 16; component++)
-                    {
-                        if (!BodyShapeFinite(identity[component]) || Mathf.Abs(identity[component] - Matrix4x4.identity[component]) > 0.0001f)
-                            throw new InvalidOperationException("A body bindpose did not form an identity skin matrix.");
-                    }
-                    bones[index] = bone;
-                }
-                if (bones.Length == 0) throw new InvalidOperationException("A body mesh has no bind bones.");
-                skin.sharedMesh = mesh;
-                skin.bones = bones;
-                skin.rootBone = bones[0];
-                for (var index = 0; index < mesh.blendShapeCount; index++) skin.SetBlendShapeWeight(index, 0f);
-                baked = new Mesh();
-                skin.BakeMesh(baked);
-                readable = baked;
-            }
-
-            return read(readable);
+            baked = new Mesh();
+            proxy.Bake(mesh, baked);
+            return read(baked);
         }
         finally
         {
-            if (host) { host.SetActive(false); UnityEngine.Object.Destroy(host); }
             if (baked) UnityEngine.Object.Destroy(baked);
+            if (proxy.IsAlive && !_bodyShapesUnloading && _nativeRestProxy == null &&
+                proxy.BoneCapacity <= maximumRetainedBones)
+            {
+                proxy.Reset();
+                _nativeRestProxy = proxy;
+            }
+            else proxy.Destroy();
         }
     }
 
@@ -9310,18 +9368,18 @@ internal static partial class RacesContext
         GraphicsCharacterDefinitions.BodyPart.Beard or
         GraphicsCharacterDefinitions.BodyPart.Horns or GraphicsCharacterDefinitions.BodyPart.Tail;
 
-    private static bool IsProtectedBodyRenderer(GraphicsCharacter graphics, SkinnedMeshRenderer renderer)
+    private static bool IsProtectedBodyRenderer(GraphicsCharacter graphics, SkinnedMeshRenderer renderer, out bool headAttachment)
     {
+        headAttachment = false;
         foreach (var slots in new[] { graphics.ShapeSkinnedMeshRenderersPerBodySlot, graphics.ArmorSkinnedMeshRenderersPerBodySlot })
         {
             if (slots == null) continue;
             for (var slot = 0; slot < slots.Length; slot++)
             {
-                // Native head muscle frames carry the same neck/shoulder cut as
-                // the body. Other identity parts retain their independent motion.
-                if (IsBodyIdentityPart((GraphicsCharacterDefinitions.BodyPart)slot) &&
-                    slot != (int)GraphicsCharacterDefinitions.BodyPart.Head &&
-                    slots[slot] != null && slots[slot].Contains(renderer)) return true;
+                var part = (BodyPart)slot;
+                if (!IsBodyIdentityPart(part) || slots[slot]?.Contains(renderer) != true) continue;
+                if (part != BodyPart.Head) return true;
+                headAttachment = true;
             }
         }
         return false;
@@ -9422,6 +9480,10 @@ internal static partial class RacesContext
 
         private GraphicsCharacter _graphics;
         private BodyShapeField _baseField, _field;
+        private string _fieldGeometryKey;
+        private Animator _spacingRig;
+        private Avatar _spacingAvatar;
+        private ConditionalWeakTable<Transform, UnboundBoneSpacing> _unboundBoneSpacing;
         private Animator _fieldRig;
         private Avatar _fieldAvatar;
         private RulesetCharacter _fieldActor;
@@ -9790,7 +9852,7 @@ internal static partial class RacesContext
         }
 
         private static string GeometryKey(GraphicsCharacter graphics, BodyShapeField field,
-            List<BodyShapeRenderer> rows, bool supplemental)
+            List<BodyShapeRenderer> rows, bool supplemental, Func<Transform, float> boneLength)
         {
             // Only immutable geometry is shared. The live renderer, cloth graph and
             // current weights are rebound by each presentation after a cache hit.
@@ -9804,7 +9866,7 @@ internal static partial class RacesContext
             foreach (var row in rows)
             {
                 var native = NativeBodyShapeFrame(row.Original);
-                writer.Write(BodyShapeMeshIdentities.GetValue(row.Original, static _ => Guid.NewGuid().ToString("N")));
+                writer.Write(GeometrySource(row.Original));
                 writer.Write(row.UseNativeFrame);
                 writer.Write(row.HeadAttachment);
                 writer.Write(row.CalibrationSource);
@@ -9822,12 +9884,76 @@ internal static partial class RacesContext
                         writer.Write(node.name);
                     }
                     writer.Write(false);
-                    writer.Write(BodyShapeBoneLength(bone));
+                    writer.Write(boneLength(bone));
                 }
             }
             writer.Flush();
             hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-            return "body-volume:3:" + BitConverter.ToString(hash.Hash).Replace("-", "");
+            return "body-volume:5:" + BitConverter.ToString(hash.Hash).Replace("-", "");
+        }
+
+        private static string GeometrySource(Mesh mesh)
+        {
+            var center = mesh.bounds.center;
+            var size = mesh.bounds.size;
+            return FormattableString.Invariant(
+                $"{CharacterModelFingerprint(mesh)}:{center.x:R},{center.y:R},{center.z:R},{size.x:R},{size.y:R},{size.z:R}");
+        }
+
+        private static Dictionary<Transform, float> RestBoneLengths(IEnumerable<BodyShapeRenderer> rows)
+        {
+            var lengths = new Dictionary<Transform, float>();
+            var poses = new List<Matrix4x4>();
+            var palette = new Dictionary<Transform, int>();
+            foreach (var row in rows)
+            {
+                var bones = row.Renderer.bones;
+                row.Original.GetBindposes(poses);
+                var count = Math.Min(bones.Length, poses.Count);
+                palette.Clear();
+                for (var index = 0; index < count; index++)
+                {
+                    if (bones[index] && !palette.ContainsKey(bones[index])) palette.Add(bones[index], index);
+                }
+                foreach (var pair in palette)
+                {
+                    var parent = pair.Key.parent;
+                    if (!parent || lengths.ContainsKey(pair.Key) || !palette.TryGetValue(parent, out var parentIndex)) continue;
+                    var restPoint = poses[pair.Value].inverse.MultiplyPoint3x4(Vector3.zero);
+                    var length = poses[parentIndex].MultiplyPoint3x4(restPoint).magnitude;
+                    if (BodyShapeFinite(length) && length > 0.0001f) lengths.Add(pair.Key, length);
+                }
+            }
+            return lengths;
+        }
+
+        private sealed class UnboundBoneSpacing(Transform parent, float length)
+        {
+            internal readonly Transform Parent = parent;
+            internal readonly float Length = length;
+        }
+
+        private float UnboundRestBoneLength(Transform bone)
+        {
+            var rig = _graphics.Animator;
+            var avatar = rig ? rig.avatar : null;
+            if (_unboundBoneSpacing == null || _spacingRig != rig || _spacingAvatar != avatar)
+            {
+                _spacingRig = rig;
+                _spacingAvatar = avatar;
+                _unboundBoneSpacing = new ConditionalWeakTable<Transform, UnboundBoneSpacing>();
+            }
+            // A twist bone can be in the skin palette without its parent.
+            // Keep the spacing acquired for this rig across animation frames.
+            var parent = bone.parent;
+            if (_unboundBoneSpacing.TryGetValue(bone, out var spacing))
+            {
+                if (spacing.Parent == parent) return spacing.Length;
+                _unboundBoneSpacing.Remove(bone);
+            }
+            var length = BodyShapeBoneLength(bone);
+            _unboundBoneSpacing.Add(bone, new UnboundBoneSpacing(parent, length));
+            return length;
         }
         internal void Refresh(GraphicsCharacter graphics, BodyShapeField field, float value, float defaultValue, bool supplemental)
         {
@@ -9850,8 +9976,7 @@ internal static partial class RacesContext
                 bool NativeChannels(BodyShapeRenderer row) => NativeBodyShapeFrame(row.Original) >= 0 &&
                     graphics.BlendShapeRenderers.Contains(row.Renderer);
                 bool SupportsSupplementalChannels(BodyShapeRenderer row) => supplemental &&
-                    (!row.Identity || row.HeadAttachment) &&
-                    (!row.UseNativeFrame || NativeBodyShapeFrame(row.Original) < 0);
+                    (row.HeadAttachment || !row.Identity && !row.UseNativeFrame);
                 bool SupplementalChannels(BodyShapeRenderer row) =>
                     (supplementalWeight != 0f || _interactivePreview) && SupportsSupplementalChannels(row);
                 IEnumerable<BodyShapeRenderer> PhysicalConsumers(IEnumerable<BodyShapeRenderer> candidates) =>
@@ -9898,6 +10023,15 @@ internal static partial class RacesContext
                     _fieldSources.AddRange(FieldInputs().Select(row => new FieldSource(row)));
                     _fieldSourcesReady = true;
                 }
+                Dictionary<Transform, float> restLengths = null;
+                float BoneLength(Transform bone)
+                {
+                    // Calibration and fitted layers use the same authored spacing.
+                    // Animation can translate the same rig between two face selections.
+                    restLengths ??= RestBoneLengths(sources.Concat(rows.Where(row => !row.Identity)).Distinct());
+                    return restLengths.TryGetValue(bone, out var length) ? length : UnboundRestBoneLength(bone);
+                }
+
                 // Head parts can include the neck, shoulders and upper chest. Their
                 // body-weighted attachments share the body field; facial bones stay fixed.
                 var bodyRows = rows.Where(SupplementalChannels).ToList();
@@ -9911,11 +10045,19 @@ internal static partial class RacesContext
                 }
                 string calibrationKey = null;
                 var fieldAttempted = false;
+                string CalibrationKey() => calibrationKey ??= GeometryKey(graphics, field, sources, supplemental, BoneLength);
                 BodyShapeField GetField()
                 {
-                    if (_field != null || fieldAttempted) return _field;
+                    var key = CalibrationKey();
+                    if (_fieldGeometryKey == key || fieldAttempted) return _field;
                     fieldAttempted = true;
-                    try { _field = supplemental ? BodyShapeField.Complete(field, sources) : null; }
+                    _field = null;
+                    _fieldGeometryKey = null;
+                    try
+                    {
+                        _field = BodyShapeField.Complete(field, sources, physicalLength: BoneLength);
+                        _fieldGeometryKey = key;
+                    }
                     catch (Exception exception)
                     {
                         // Native rows retain their own frames if supplemental calibration is unavailable.
@@ -9964,8 +10106,12 @@ internal static partial class RacesContext
                         // cached per part and calibration, so a new face does not evict
                         // unchanged body and garment calculations. Live cloth ownership
                         // is still installed as one complete transition below.
-                        calibrationKey ??= GeometryKey(graphics, field, sources, supplemental);
-                        var key = calibrationKey + ":" + GeometryKey(graphics, field, [row], supplemental);
+                        var headBones = row.UseNativeFrame && row.HeadAttachment ? WardrobeHeadBones(row.Renderer) : null;
+                        var key = headBones != null
+                            ? BodyShapeGeometryKeyPrefix + "native-head:" + GeometrySource(row.Original) + ":" +
+                              new string(headBones.Select(protectedBone => protectedBone ? '1' : '0').ToArray())
+                            : BodyShapeGeometryKeyPrefix + CalibrationKey() + ":" +
+                              GeometryKey(graphics, field, [row], supplemental, BoneLength);
                         if (!pieceData.Contains(key)) CharacterModelPresentation.ReleaseSourceData(pieceData);
                         var cached = CharacterModelPresentation.ExistingSourceData(pieceData, key);
                         if (cached != null)
@@ -9977,7 +10123,7 @@ internal static partial class RacesContext
                             continue;
                         }
                         var count = _pieces.Count;
-                        BodyShapePiece.Create(row, GetField, GetSeams, _pieces, supplemental);
+                        BodyShapePiece.Create(row, headBones, GetField, GetSeams, _pieces, BoneLength);
                         if (_pieces.Count == count)
                         {
                             CharacterModelPresentation.RetainPreparedSourceData(pieceData, key, [new TextAsset("null")]);
@@ -10076,7 +10222,7 @@ internal static partial class RacesContext
                         if (_sourceGraph?.ConsumesPhysicalChannels(row.Renderer) == true) continue;
                         var native = NativeBodyShapeFrame(row.Original);
                         if (native >= 0 && graphics.BlendShapeRenderers.Contains(row.Renderer))
-                            SetBlendShapeWeight(row.Renderer, native, row.UseNativeFrame ? value : defaultValue);
+                            SetBlendShapeWeight(row.Renderer, native, row.UseNativeFrame && !row.HeadAttachment ? value : defaultValue);
                     }
                 }
                 foreach (var piece in _pieces)
@@ -10088,7 +10234,7 @@ internal static partial class RacesContext
                     _previewRequiresPhysicalRest = _sourceGraph != null ||
                         rows.Any(row => row.Source.ClothOwner && (!row.Identity || row.HeadAttachment) &&
                             (row.UseNativeFrame && NativeChannels(row) || SupportsSupplementalChannels(row)));
-                    foreach (var row in rows.Where(row => (!row.Identity || row.HeadAttachment) && row.UseNativeFrame && NativeChannels(row)))
+                    foreach (var row in rows.Where(row => !row.Identity && row.UseNativeFrame && NativeChannels(row)))
                         AddPreviewChannel(row.Renderer, row.Source, NativeBodyShapeFrame(row.Original), 0);
                     foreach (var piece in _pieces)
                     {
@@ -10201,8 +10347,12 @@ internal static partial class RacesContext
             {
                 if (current != null)
                 {
+                    var restoredSource = current.OriginalSource;
                     current.Release(false);
                     _pieces.Remove(current);
+                    // The row was captured while the ordinary body overlay was installed.
+                    // The new clearance overlay starts from the source just restored.
+                    if (restoredSource != null) skin.Source = restoredSource;
                 }
                 var replacement = new BodyShapePiece(skin, fitted, (current?.Expansion ?? 0f) + WardrobeReach);
                 replacement.Retained();
@@ -10218,7 +10368,7 @@ internal static partial class RacesContext
         {
             using var text = new System.IO.StringWriter(System.Globalization.CultureInfo.InvariantCulture);
             if (preview) text.Write(PreviewWardrobeContactKeyPrefix);
-            text.Write("wardrobe-clearance:4:");
+            text.Write("wardrobe-clearance:5:");
             using var writer = new JsonTextWriter(text);
             writer.WriteStartArray();
             writer.WriteValue(neutral);
@@ -10335,7 +10485,12 @@ internal static partial class RacesContext
                 if (propagateFailure) throw;
                 return;
             }
-            _baseField = _field = null;
+            _baseField = null;
+            if (destroying || ApplyingAppearanceEdit(_graphics) == null)
+            {
+                _field = null;
+                _fieldGeometryKey = null;
+            }
             _fieldRig = null;
             _fieldAvatar = null;
             _fieldActor = null;
@@ -10422,13 +10577,16 @@ internal static partial class RacesContext
             bounds.Expand(expansion * 2f);
             _appliedBounds = bounds;
         }
-        internal static void Create(BodyShapeRenderer row, Func<BodyShapeField> getField, Func<BodyShapeSeams> getSeams,
-            List<BodyShapePiece> pieces, bool supplemental)
+        internal static void Create(BodyShapeRenderer row, bool[] headBones, Func<BodyShapeField> getField,
+            Func<BodyShapeSeams> getSeams, List<BodyShapePiece> pieces, Func<Transform, float> boneLength)
         {
-            var hasNativeFrame = row.UseNativeFrame && NativeBodyShapeFrame(row.Original) >= 0;
-            // A native frame already fits this asset's skin and clothing. Supplemental
-            // fields fill missing deformation; they do not mask authored native motion.
-            if ((row.Identity && !row.HeadAttachment) || !supplemental || hasNativeFrame) return;
+            if (row.UseNativeFrame)
+            {
+                // Keep the authored head at the race default. Add the native change
+                // only where the head mesh follows the neck and torso.
+                if (headBones != null) CreateHeadAttachment(row, ReadBodyShapeRest(row.Original), headBones, pieces);
+                return;
+            }
             var rest = ReadBodyShapeRest(row.Original);
             var bones = row.Renderer.bones.Take(rest.BindPoses.Length).ToArray();
             if (bones.Length < rest.BindPoses.Length) throw new InvalidOperationException("The body's original bone mapping is incomplete.");
@@ -10437,7 +10595,7 @@ internal static partial class RacesContext
             var field = getField();
             if (field == null) return;
             var names = bones.Select(bone => bone.name).ToArray();
-            var lengths = bones.Select(BodyShapeBoneLength).ToArray();
+            var lengths = bones.Select(boneLength).ToArray();
             var inverse = rest.BindPoses.Select(matrix => matrix.inverse).ToArray();
             var anchors = new int[bones.Length];
             foreach (var index in rest.WeightedBones)
@@ -10568,6 +10726,49 @@ internal static partial class RacesContext
                     result += inverse[anchor].MultiplyVector(field.Evaluate(names[anchor], point) * lengths[anchor]) * (weight / total);
                 }
                 return result;
+            }
+        }
+
+        private static void CreateHeadAttachment(BodyShapeRenderer row, BodyShapeRest rest, bool[] headBones,
+            List<BodyShapePiece> pieces)
+        {
+            if (rest.Muscular == null) return;
+            var mobility = WardrobeSkinMobility(row.Original, headBones);
+            if (mobility == null) return;
+            var welds = EquipmentWelds(rest.Vertices);
+            mobility = WeldWardrobeSkinMobility(mobility, welds, rest.Vertices.Length);
+            using var frame = CharacterModelMeshData.Frame.Rent(rest.Vertices.Length);
+            var maximum = 0f;
+            var changed = false;
+            for (var vertex = 0; vertex < rest.Vertices.Length; vertex++)
+            {
+                var weight = mobility[welds[vertex]];
+                frame.Positions[vertex] = rest.Muscular[vertex] * weight;
+                frame.Normals[vertex] = rest.MuscularNormals[vertex] * weight;
+                frame.Tangents[vertex] = rest.MuscularTangents[vertex] * weight;
+                maximum = Mathf.Max(maximum, frame.Positions[vertex].magnitude);
+                changed |= frame.Positions[vertex] != Vector3.zero || frame.Normals[vertex] != Vector3.zero ||
+                           frame.Tangents[vertex] != Vector3.zero;
+            }
+            if (!changed) return;
+
+            var mesh = CopyReadableSkin(row.Original);
+            try
+            {
+                mesh.AddBlendShapeFrame(BodyVolumePositive, 100f, frame.Positions, frame.Normals, frame.Tangents);
+                for (var vertex = 0; vertex < rest.Vertices.Length; vertex++)
+                {
+                    frame.Positions[vertex] = -frame.Positions[vertex];
+                    frame.Normals[vertex] = -frame.Normals[vertex];
+                    frame.Tangents[vertex] = -frame.Tangents[vertex];
+                }
+                mesh.AddBlendShapeFrame(BodyVolumeNegative, 100f, frame.Positions, frame.Normals, frame.Tangents);
+                pieces.Add(new BodyShapePiece(row, mesh, maximum));
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(mesh);
+                throw;
             }
         }
 

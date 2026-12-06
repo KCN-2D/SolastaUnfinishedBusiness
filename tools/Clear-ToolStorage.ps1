@@ -5,17 +5,25 @@ param(
     [Parameter(ParameterSetName='Retirement')]
     [string]$ResourceBaseline,
     [Parameter(ParameterSetName='Retirement')]
+    [Parameter(ParameterSetName='Verification')]
     [string[]]$PreserveDirectory=@(),
     [Parameter(ParameterSetName='Retirement')]
     [ValidateRange(1,10)][int]$KeepAcceptedCatalogs=2,
     [Parameter(ParameterSetName='Retirement')]
+    [Parameter(ParameterSetName='Verification')]
     [ValidateRange(0,36500)][double]$MaxTestAgeDays=0,
     [Parameter(ParameterSetName='Retirement')]
+    [Parameter(ParameterSetName='Verification')]
     [ValidateRange(0,9223372036854775807)][long]$MaxTestBytes=40000000000,
     [Parameter(ParameterSetName='Retirement')]
+    [Parameter(ParameterSetName='Verification')]
     [switch]$Apply,
+    [Parameter(Mandatory,ParameterSetName='Verification')]
+    [switch]$VerificationOnly,
     [Parameter(Mandatory,ParameterSetName='Inventory')]
     [switch]$InventoryOnly,
+    [Parameter(ParameterSetName='Inventory')]
+    [string]$CompareToReport,
     [string]$InventoryDirectory,
     [switch]$PassThru
 )
@@ -45,8 +53,28 @@ if(-not $EvidenceRoot){$EvidenceRoot=Join-Path $script:GameTestArtifactRoot 'Too
 $evidence=Get-GtPath $EvidenceRoot
 if(-not(Test-GtWithin $evidence $script:GameTestArtifactRoot)){throw 'Storage reports must be inside game-test/artifacts.'}
 Assert-GtPlainPath $evidence
+$previousReport=$null
+$previousInventory=$null
+if($CompareToReport){
+    $previousPath=Get-GtPath $CompareToReport
+    if(-not(Test-GtWithin $previousPath $script:GameTestArtifactRoot)){throw 'The comparison report must be inside game-test/artifacts.'}
+    Assert-GtFile $previousPath
+    $previousReport=Read-GtObject $previousPath
+    $previousInventoryPath=Join-Path (Split-Path -Parent $previousPath) 'StorageInventory.json'
+    if($previousReport.kind -notin @('tool-storage-inventory','tool-storage','tool-verification-storage') -or
+        $previousReport.status -notin @('PASS','INCOMPLETE') -or $null -eq $previousReport.availableBytesAfter -or
+        $previousReport.toolInventory -ne $previousInventoryPath){throw 'The comparison report has no completed storage inventory.'}
+    Assert-GtFile $previousInventoryPath
+    $previousInventory=Read-GtObject $previousInventoryPath
+    if($previousInventory.status -cne 'PASS_TOOL_STORAGE_INVENTORY' -or
+        ($InventoryDirectory -and (Get-GtPath $InventoryDirectory) -ne (Get-GtPath $previousInventory.root))){
+        throw 'Storage inventory comparisons require the same root.'
+    }
+    $InventoryDirectory=$previousInventory.root
+}
 if($Apply){
-    foreach($name in @('Solasta','Unity','blender')){
+    $processes=if($VerificationOnly){@('Solasta')}else{@('Solasta','Unity','blender')}
+    foreach($name in $processes){
         $state=Get-VerificationProcessState -Name $name
         if(-not $state.querySucceeded -or $state.matches.Count){throw "Storage cleanup requires a verified stopped $name process."}
     }
@@ -68,6 +96,50 @@ function Invoke-ToolInventory([string]$Directory) {
     Invoke-ResourceStorageStage 'StorageInventory.log' $arguments
     $report['toolInventory']=Join-Path $operation 'StorageInventory.json'
 }
+
+function Write-ToolInventoryDelta {
+    $current=Read-GtObject $report.toolInventory
+    if($current.status -cne 'PASS_TOOL_STORAGE_INVENTORY' -or
+        (Get-GtPath $current.root) -ne (Get-GtPath $previousInventory.root)){
+        throw 'Storage inventory comparisons require the same root.'
+    }
+    $previousByPath=@{}
+    foreach($group in $previousInventory.groups){$previousByPath.Add($group.path,$group)}
+    $currentByPath=@{}
+    foreach($group in $current.groups){$currentByPath.Add($group.path,$group)}
+    $paths=(@($previousByPath.Keys) + @($currentByPath.Keys)) | Sort-Object -Unique
+    $groups=@(foreach($path in $paths){
+        $before=$previousByPath[$path];$after=$currentByPath[$path]
+        $change=[long]$(if($after){$after.storedFileBytes})-[long]$(if($before){$before.storedFileBytes})
+        $exclusive=[long]$(if($after){$after.exclusiveStoredFileBytes})-[long]$(if($before){$before.exclusiveStoredFileBytes})
+        if($change -ne 0 -or $exclusive -ne 0){
+            [ordered]@{path=$path;storedBytesChange=$change;exclusiveStoredBytesChange=$exclusive}
+        }
+    })
+    $delta=Join-Path $operation 'StorageDelta.json'
+    Write-GtJson $delta ([ordered]@{schemaVersion=1;root=$current.root;previousReport=$previousPath;
+        availableBytesChange=[long]$freeBefore-[long]$previousReport.availableBytesAfter;
+        storedBytesChange=[long]$current.storedFileBytes-[long]$previousInventory.storedFileBytes;
+        groups=@($groups | Sort-Object {$_.exclusiveStoredBytesChange} -Descending)})
+    $report['inventoryDelta']=$delta
+}
+
+function Invoke-VerificationRetirement([string[]]$ReferencePath, [string[]]$Preserve, [double]$MaxAgeDays,
+    [long]$MaxRetainedBytes, [switch]$Apply) {
+    $cleanup=Join-Path $PSScriptRoot 'game-test/Clear-GameTestArtifacts.ps1'
+    $scope=@{ArtifactRoot=$script:GameTestArtifactRoot;ReferencePath=$ReferencePath;
+        PreserveDirectory=(@($operation)+$Preserve);Apply=$Apply;PassThru=$true}
+    $report.testCleanup=& $cleanup @scope -PruneSuperseded -MaxAgeDays $MaxAgeDays `
+        -MaxRetainedBytes $MaxRetainedBytes -KeepLatestPerCase 2
+    $policy=(Read-GtObject $report.testCleanup.path).policy
+    $report['testRetention']=[ordered]@{limitBytes=$MaxRetainedBytes;retainedBytes=$policy.retainedBytes;
+        budgetSatisfied=$policy.budgetSatisfied}
+    $report['metadataCleanup']=& $cleanup @scope -PruneReports -PruneLooseFiles
+    if($policy.budgetSatisfied -eq $false){
+        "Referenced or unresolved evidence exceeds the test retention budget ($($policy.retainedBytes) bytes)."
+    }
+}
+
 function Invoke-ToolStorageRetirement {
     param(
         [string]$ResourceBaseline,
@@ -126,11 +198,7 @@ function Invoke-ToolStorageRetirement {
                 logicalBytes=[long]($result.actions | Measure-Object bytes -Sum | ForEach-Object {$_.Sum});retainedBytes=$result.retainedBytes;budgetSatisfied=$result.budgetSatisfied}
         }
     })
-    $report.testCleanup=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneSuperseded -MaxAgeDays $MaxTestAgeDays -MaxRetainedBytes $MaxTestBytes -KeepLatestPerCase 2 -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
-    $testPolicy=(Read-GtObject $report.testCleanup.path).policy
-    $report['testRetention']=[ordered]@{limitBytes=$MaxTestBytes;retainedBytes=$testPolicy.retainedBytes;
-        budgetSatisfied=$testPolicy.budgetSatisfied}
-    $report['metadataCleanup']=& $cleanup -ArtifactRoot $script:GameTestArtifactRoot -PruneReports -PruneLooseFiles -ReferencePath $operationReferences -PreserveDirectory (@($operation)+$PreserveDirectory) -Apply:$Apply -PassThru
+    $testIssue=Invoke-VerificationRetirement $operationReferences $PreserveDirectory $MaxTestAgeDays $MaxTestBytes -Apply:$Apply
     if($pythonAvailable){
         Invoke-ToolInventory $InventoryDirectory
     }
@@ -140,9 +208,7 @@ function Invoke-ToolStorageRetirement {
     if($receipts -and ($receipts.status -like 'retained-*' -or $receipts.unverifiedRetained.Count)){
         'Some retired assembly receipts could not be verified. See AssemblyReceiptLifecycle.json.'
     }
-    if($testPolicy.budgetSatisfied -eq $false){
-        "Referenced or unresolved evidence exceeds the test retention budget ($($testPolicy.retainedBytes) bytes)."
-    }
+    if($testIssue){$testIssue}
     foreach($authoring in $report.authoringCleanup | Where-Object { $_.budgetSatisfied -eq $false }){
         "Referenced or unresolved authoring jobs exceed their retention budget. See $($authoring.path)."
     })
@@ -154,7 +220,15 @@ try{
         $report.kind='tool-storage-inventory'
         if(-not $pythonAvailable){throw 'Tool storage inventory requires the authoring Python environment.'}
         Invoke-ToolInventory -Directory $InventoryDirectory
+        if($previousInventory){Write-ToolInventoryDelta}
         $report.status='PASS'
+    }elseif($VerificationOnly){
+        $report.kind='tool-verification-storage'
+        if($InventoryDirectory -and -not $pythonAvailable){throw 'Tool storage inventory requires the authoring Python environment.'}
+        $issue=Invoke-VerificationRetirement @() $PreserveDirectory $MaxTestAgeDays $MaxTestBytes -Apply:$Apply
+        if($InventoryDirectory){Invoke-ToolInventory $InventoryDirectory}
+        $report.status=if($issue){'INCOMPLETE'}else{'PASS'}
+        if($issue){$report['issues']=@($issue);Write-Warning $issue}
     }else{
         Invoke-ToolStorageRetirement -ResourceBaseline $ResourceBaseline -PreserveDirectory $PreserveDirectory `
             -KeepAcceptedCatalogs $KeepAcceptedCatalogs -MaxTestAgeDays $MaxTestAgeDays -MaxTestBytes $MaxTestBytes -Apply:$Apply

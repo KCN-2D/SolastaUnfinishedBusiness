@@ -13,11 +13,18 @@ namespace SolastaUnfinishedBusiness.Models;
 
 public static class PortraitsContext
 {
-    private static readonly ConditionalWeakTable<CharacterViewport, Transform> ViewportFramingTargets = new();
+    private static readonly ConditionalWeakTable<CharacterViewport, ViewportFraming> ViewportFramingTargets = new();
     private static readonly ConditionalWeakTable<GraphicsCharacter, HashSet<Component>> ViewportClothResets = new();
     private const float PortraitShadowStrength = .38f;
     private static ConditionalWeakTable<CharacterViewport, PortraitLighting> _viewportLights = new();
     private static readonly Dictionary<Light, PortraitShadow> PortraitShadows = [];
+
+    private sealed class ViewportFraming(GraphicsCharacter character)
+    {
+        internal readonly GraphicsCharacter Character = character;
+        internal Transform Target;
+        internal Pose? InitialHead;
+    }
 
     private sealed class PortraitShadow(Light light, LightShadows shadows, float strength)
     {
@@ -167,31 +174,30 @@ public static class PortraitsContext
             return;
         }
 
-        var source = camera.Follow;
-        if (source.TryGetComponent<FollowIKTarget>(out var follow) && follow.FollowTransform)
+        var source = FramingSource(camera.Follow);
+
+        var framing = GetViewportFraming(viewport, character);
+        if (!framing.Target)
         {
-            // A slow-follow proxy may still be converging when a close-up starts.
-            // Sample its actual bone before detaching the framing from animation.
-            source = follow.FollowTransform;
+            framing.Target = new GameObject("UB_CharacterViewportFraming").transform;
         }
 
-        if (!ViewportFramingTargets.TryGetValue(viewport, out var target) || !target)
-        {
-            ViewportFramingTargets.Remove(viewport);
-            target = new GameObject("UB_CharacterViewportFraming").transform;
-            ViewportFramingTargets.Add(viewport, target);
-        }
-
-        // Preserve each native close-up/body target when switching cameras, then keep
-        // the framing attached to the actor root rather than its breathing/head bones.
+        var target = framing.Target;
+        // Root parenting keeps the framing aligned with user rotation.
         target.SetParent(character.transform, false);
-        // Cinemachine's authored face offset uses the target's axes as well as its
-        // position. Replacing those axes with the actor root shifts the close-up.
-        target.SetPositionAndRotation(source.position, source.rotation);
+        var customizationCloseUp = viewport.mode == CharacterViewport.Mode.CharacterCustomization &&
+                                   viewport.target == CharacterViewport.Target.HeadSlowLerp;
+        if (customizationCloseUp && framing.InitialHead is { } headPose)
+        {
+            target.localPosition = headPose.position;
+            target.localRotation = headPose.rotation;
+        }
+        else
+        {
+            target.SetPositionAndRotation(source.position, source.rotation);
+        }
 
-        if (viewport.mode == CharacterViewport.Mode.CharacterCustomization &&
-            viewport.target == CharacterViewport.Target.HeadSlowLerp &&
-            camera.GetCinemachineComponent<Cinemachine.CinemachineTransposer>() is { } transposer)
+        if (customizationCloseUp && camera.GetCinemachineComponent<Cinemachine.CinemachineTransposer>() is { } transposer)
         {
             // The bone is below the visible center of the face. Offset by a fraction
             // of the camera's view height so the adjustment scales with its lens.
@@ -202,6 +208,39 @@ public static class PortraitsContext
 
         camera.Follow = target;
         camera.LookAt = target;
+    }
+
+    internal static void CaptureCustomizationHeadFraming(CharacterViewport viewport, GraphicsCharacter character)
+    {
+        if (viewport.mode != CharacterViewport.Mode.CharacterCustomization || !character ||
+            !character.TryGetBoneTransform(AnimationDefinitions.BoneType.HeadSlowLerp, out var head) || !head)
+        {
+            return;
+        }
+
+        // The model's initial framing serves both creation and the saved-character editor.
+        // Keep it through body and face changes while this viewport owns the same model.
+        var root = character.transform;
+        head = FramingSource(head);
+        GetViewportFraming(viewport, character).InitialHead ??=
+            new Pose(root.InverseTransformPoint(head.position), Quaternion.Inverse(root.rotation) * head.rotation);
+    }
+
+    // A slow-follow proxy may still be converging when a close-up starts.
+    private static Transform FramingSource(Transform source) =>
+        source.TryGetComponent<FollowIKTarget>(out var follow) && follow.FollowTransform ? follow.FollowTransform : source;
+
+    private static ViewportFraming GetViewportFraming(CharacterViewport viewport, GraphicsCharacter character)
+    {
+        if (ViewportFramingTargets.TryGetValue(viewport, out var framing))
+        {
+            if (framing.Character == character) return framing;
+            ReleaseViewportFraming(viewport);
+        }
+
+        framing = new ViewportFraming(character);
+        ViewportFramingTargets.Add(viewport, framing);
+        return framing;
     }
 
     internal static void ReleaseFailedViewportBinding(CharacterViewport viewport)
@@ -232,12 +271,13 @@ public static class PortraitsContext
 
     internal static void ReleaseViewportFraming(CharacterViewport viewport)
     {
-        if (!ViewportFramingTargets.TryGetValue(viewport, out var target))
+        if (!ViewportFramingTargets.TryGetValue(viewport, out var framing))
         {
             return;
         }
 
         ViewportFramingTargets.Remove(viewport);
+        var target = framing.Target;
         if (!target)
         {
             return;

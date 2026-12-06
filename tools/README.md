@@ -37,6 +37,10 @@ Windowsで実行するコマンドと絶対パスは `\` を使います。URL�
 
 `-InventoryDirectory .`でリポジトリ全体を計測します。`-Apply`と組み合わせると、整理後のリポジトリ全体を同じ実行で計測できます。`StorageInventory.json`の`sharedPathBytes`は同じファイルへの複数パスによる集計分、`storedFileBytes`は共有を除き圧縮を反映したファイル保存量、`exclusiveStoredFileBytes`は計測範囲内だけにリンクがあるファイルの保存量です。
 
+`-InventoryOnly -CompareToReport '<前回のResult.json>'`で同じ範囲を再計測し、ドライブ空き容量とフォルダー別の保存量の差を`StorageDelta.json`に記録します。
+
+容量増加の内訳は`StorageInventory.json`の`groups`で、実ゲーム検証と資産制作の作業フォルダーごとに確認できます。実ゲーム検証の証跡だけを整理する場合は`-VerificationOnly`で対象を確認し、`-Apply`で適用します。
+
 モデルのbundleと、制作記録が宣言する材質・テクスチャ等の中間データを整理します。採用中と直前のモデル、その再制作に必要な原本を保持します。継続中の作業は、整理の実行ごとに`-PreserveDirectory`で指定します。完了・失敗・中断した候補は作成日時にかかわらず整理対象です。採用の判定には、実機確認の記録と一致するcatalogのSHA256を使います。
 
 資源データの整理後、再利用や復元の参照がなくなった旧制作記録も、対応するcatalog manifestを照合して整理します。

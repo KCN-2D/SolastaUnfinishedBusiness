@@ -1016,7 +1016,7 @@ internal static partial class RacesContext
     {
         var triangles = SurfaceTriangles(mesh, skin.Renderer, true);
         var rest = ReadBodyShapeRest(mesh);
-        var skinSurface = CaptureSurface(mesh, rest, skin.UseNativeFrame, triangles);
+        var skinSurface = CaptureSurface(mesh, rest, skin, triangles);
         var garments = new List<(WardrobeSurface Surface, Matrix4x4 ToSkin)>(wardrobe.Count);
         foreach (var (row, garment, toSkin) in wardrobe)
         {
@@ -1024,7 +1024,7 @@ internal static partial class RacesContext
             {
                 var garmentTriangles = SurfaceTriangles(garment, row.Renderer, false);
                 surface = garmentTriangles.Length == 0 ? null :
-                    CaptureSurface(garment, ReadBodyShapeRest(garment), row.UseNativeFrame, garmentTriangles);
+                    CaptureSurface(garment, ReadBodyShapeRest(garment), row, garmentTriangles);
                 garmentSurfaces.Add(row, surface);
             }
             if (surface != null) garments.Add((surface, toSkin));
@@ -1032,10 +1032,14 @@ internal static partial class RacesContext
         return new WardrobeContactInput(skinSurface, rest.Vertices, rest.Normals, skin.HeadAttachment,
             WardrobeSkinMobility(mesh, headBones), garments);
 
-        WardrobeSurface CaptureSurface(Mesh source, BodyShapeRest shape, bool useNativeFrame, int[] surfaceTriangles) =>
-            new(surfaceTriangles, BodySurfaceAt(source, shape, useNativeFrame, neutral, neutral),
-                neutral < 100f ? BodySurfaceAt(source, shape, useNativeFrame, 100f, neutral) : null,
-                neutral > 0f ? BodySurfaceAt(source, shape, useNativeFrame, 0f, neutral) : null);
+        WardrobeSurface CaptureSurface(Mesh source, BodyShapeRest shape, BodyShapeRenderer row, int[] surfaceTriangles)
+        {
+            var nativeWeight = row.HeadAttachment ? neutral : (float?)null;
+            return new WardrobeSurface(surfaceTriangles,
+                BodySurfaceAt(source, shape, row.UseNativeFrame, neutral, neutral),
+                neutral < 100f ? BodySurfaceAt(source, shape, row.UseNativeFrame, 100f, neutral, nativeWeight) : null,
+                neutral > 0f ? BodySurfaceAt(source, shape, row.UseNativeFrame, 0f, neutral, nativeWeight) : null);
+        }
     }
 
     private static (Vector3[] Positive, Vector3[] Negative) WardrobeClearanceFrames(
@@ -1211,7 +1215,8 @@ internal static partial class RacesContext
             out toSkin, out _, out _, resolvePalette: false);
     }
 
-    private static Vector3[] BodySurfaceAt(Mesh mesh, BodyShapeRest rest, bool usesMuscle, float value, float neutral)
+    private static Vector3[] BodySurfaceAt(Mesh mesh, BodyShapeRest rest, bool usesMuscle, float value, float neutral,
+        float? nativeWeight = null)
     {
         var difference = value - neutral;
         var channel = difference == 0f ? -1 : mesh.GetBlendShapeIndex(difference > 0f ? BodyVolumePositive : BodyVolumeNegative);
@@ -1221,7 +1226,7 @@ internal static partial class RacesContext
         var points = (Vector3[])rest.Vertices.Clone();
         if (appliesMuscle)
         {
-            var amount = value * .01f;
+            var amount = (nativeWeight ?? value) * .01f;
             for (var index = 0; index < points.Length; index++) points[index] += rest.Muscular[index] * amount;
         }
         if (channel < 0) return points;
@@ -1634,6 +1639,8 @@ internal static partial class RacesContext
 
     private const float GroomContactReach = .024f;
 
+    private const string GroomWardrobeProfileKeyPrefix = "groom-wardrobe:";
+
     private sealed class GroomWardrobe : IDisposable
     {
         private const int Columns = 96, Rows = 64;
@@ -1943,7 +1950,7 @@ internal static partial class RacesContext
                 sectionKeys.Add($"{geometry.Fingerprint}:{string.Join(",", slots)}:{string.Join(",", coordinates)}");
             }
             if (sections.Count == 0) return;
-            var key = "groom-wardrobe:5:" + string.Join("|", sectionKeys);
+            var key = GroomWardrobeProfileKeyPrefix + "5:" + string.Join("|", sectionKeys);
             var data = CharacterModelPresentation.RetainSourceData(_profileKeys, key, () => BuildProfile(sections), null);
             _profile = (Texture2D)data[0];
 

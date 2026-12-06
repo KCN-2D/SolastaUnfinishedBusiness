@@ -1926,22 +1926,26 @@ function Get-VerificationProcessState {
         Add-StorageCheck 'tool diagnostics survive deletion with original identity hashes' (@($toolApplied.retiredRuns|Where-Object {$_.kind -eq 'tool' -and $_.identitySha256 -match '^[a-f0-9]{64}$'}).Count -eq 3)
         $storageRoot = Join-Path $script:GameTestArtifactRoot 'WorkspaceCleanupReceipts'
         foreach ($fixture in @(
-            @{name='older-cleanup';days=3;applied=$true},
-            @{name='current-cleanup';days=2;applied=$true},
-            @{name='newer-preview';days=1;applied=$false}
+            @{name='older-cleanup';days=3;applied=$true;kind='tool-storage'},
+            @{name='current-cleanup';days=2;applied=$true;kind='tool-storage'},
+            @{name='newer-preview';days=1;applied=$false;kind='tool-storage'},
+            @{name='verification-only';days=1;applied=$true;kind='tool-verification-storage'},
+            @{name='inventory-only';days=1;applied=$false;kind='tool-storage-inventory'}
         )) {
             $receiptDirectory = Join-Path $storageRoot $fixture.name
             [void][IO.Directory]::CreateDirectory($receiptDirectory)
             Write-GtJson (Join-Path $receiptDirectory 'Directory.json') @{schemaVersion=1;layout='GameTest';requestedName='ToolStorage';directory=$receiptDirectory}
             $date = [datetime]::UtcNow.AddDays(-$fixture.days)
-            Write-GtJson (Join-Path $receiptDirectory 'Result.json') @{schemaVersion=1;kind='tool-storage';evidenceDirectory=$receiptDirectory;
+            Write-GtJson (Join-Path $receiptDirectory 'Result.json') @{schemaVersion=1;kind=$fixture.kind;evidenceDirectory=$receiptDirectory;
                 status='PASS';applied=$fixture.applied;startedUtc=$date.AddMinutes(-1).ToString('O');completedUtc=$date.ToString('O')}
         }
         $storagePrune = Invoke-StorageCleanup $storageRoot -Prune -Apply -Options @{MaxRetainedBytes=1;KeepLatestPerCase=0}
-        Add-StorageCheck 'budget cleanup retains the newest applied workspace receipt even after a newer preview' (
+        Add-StorageCheck 'budget cleanup keeps the latest workspace receipt through newer preview, verification, and inventory passes' (
             [IO.File]::Exists((Join-Path $storageRoot 'current-cleanup/Result.json')) -and
             -not [IO.Directory]::Exists((Join-Path $storageRoot 'older-cleanup')) -and
             -not [IO.Directory]::Exists((Join-Path $storageRoot 'newer-preview')) -and
+            -not [IO.Directory]::Exists((Join-Path $storageRoot 'verification-only')) -and
+            -not [IO.Directory]::Exists((Join-Path $storageRoot 'inventory-only')) -and
             @($storagePrune.retainedDirectories | Where-Object reason -ceq 'latest-workspace-cleanup').Count -eq 1)
         $lateAudit=Join-Path $toolRoot 'late-file'
         Set-StorageQueryMutation (Join-Path $lateAudit 'new.txt') @{new='consumer'} 1
