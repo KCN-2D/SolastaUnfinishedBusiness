@@ -27,8 +27,10 @@ public static class GameConsolePatcher
         internal static void Prefix(
             GuiTextFragment __instance,
             ref TextBreaker.FragmentInfo fragmentInfo,
-            GameRecordEntry entry)
+            GameRecordEntry entry,
+            out RulesetCharacterMonster __state)
         {
+            __state = null;
             // GuiTextFragment instances are pooled. Native Bind only writes tooltip data when
             // the new fragment has content, so reset every tooltip state before every bind.
             var tooltip = __instance.FragmentTooltip;
@@ -38,6 +40,20 @@ public static class GameConsolePatcher
             if (tooltip != null)
             {
                 tooltip.Disabled = false;
+                Tooltips.SetNpcPortraitContext(tooltip);
+            }
+
+            if (entry is GameConsoleEntry console &&
+                LiveMonsterTooltipBindings.TryGetValue(console, out var bindings) &&
+                fragmentInfo.tooltipContent is { } token && bindings.TryGetValue(token, out var binding) &&
+                binding.ParameterIndex < console.Parameters.Count)
+            {
+                // Resolve the usual definition tooltip for the recorded creature. The live actor
+                // supplies the portrait independently of what stats the tooltip may disclose.
+                var original = console.Parameters[binding.ParameterIndex];
+                fragmentInfo.tooltipContent = original.tooltipContent;
+                fragmentInfo.tooltipClass = original.tooltipClass;
+                binding.TryGetCharacter(out __state);
             }
 
             ResolveFragmentTooltip(
@@ -50,7 +66,7 @@ public static class GameConsolePatcher
         [UsedImplicitly]
         internal static void Postfix(
             GuiTextFragment __instance,
-            GameRecordEntry entry)
+            RulesetCharacterMonster __state)
         {
             var tooltip = __instance.FragmentTooltip;
 
@@ -59,13 +75,10 @@ public static class GameConsolePatcher
                 return;
             }
 
-            if (entry is GameConsoleEntry consoleEntry &&
-                TryGetLiveFriendlyMonsterTooltipCharacter(
-                    consoleEntry,
-                    tooltip.Content,
-                    out var monster))
+            if (__state != null)
             {
-                Tooltips.TrySetupLiveFriendlyMonsterTooltip(tooltip, monster);
+                Tooltips.SetNpcPortraitContext(tooltip, __state);
+                Tooltips.TrySetupLiveFriendlyMonsterTooltip(tooltip, __state);
             }
 
             var displayable = IsDisplayableBoundTooltip(tooltip);
@@ -98,7 +111,7 @@ public static class GameConsolePatcher
         {
             var parameters = entry?.Parameters;
 
-            if (character is not RulesetCharacterMonster { Side: RuleDefinitions.Side.Ally } monster ||
+            if (character is not RulesetCharacterMonster monster ||
                 parameters is not { Count: > 0 })
             {
                 return;
@@ -118,16 +131,16 @@ public static class GameConsolePatcher
             }
 
             var token =
-                $"{LiveFriendlyMonsterTooltipTokenPrefix}{monster.Guid:X16}:{parameterIndex}";
-            var bindings = LiveFriendlyMonsterTooltipBindings.GetValue(
+                $"{LiveMonsterTooltipClass}:{monster.Guid:X16}:{parameterIndex}";
+            var bindings = LiveMonsterTooltipBindings.GetValue(
                 entry,
-                _ => new Dictionary<string, LiveFriendlyMonsterConsoleBinding>(
+                _ => new Dictionary<string, LiveMonsterConsoleBinding>(
                     StringComparer.Ordinal));
 
             // Native character parameters retain only the static MonsterDefinition.
             // Keep an entry-local runtime binding so two same-named summoned creatures can
             // still be rebound to their exact live RulesetCharacter at fragment bind.
-            bindings[token] = new LiveFriendlyMonsterConsoleBinding(
+            bindings[token] = new LiveMonsterConsoleBinding(
                 parameterIndex,
                 monster);
         }
@@ -183,7 +196,7 @@ public static class GameConsolePatcher
             // BreakdownFragments copies these temporary values into non-serialized UI
             // fragments. The finalizer restores the record parameters before returning,
             // so saves and multiplayer record payloads keep the native representation.
-            __state = PrepareLiveFriendlyMonsterTooltipParameters(__instance);
+            __state = PrepareLiveMonsterTooltipParameters(__instance);
         }
 
         [UsedImplicitly]
@@ -191,7 +204,7 @@ public static class GameConsolePatcher
             Exception __exception,
             List<OriginalTooltip> __state)
         {
-            RestoreLiveFriendlyMonsterTooltipParameters(__state);
+            RestoreLiveMonsterTooltipParameters(__state);
 
             return __exception;
         }
@@ -863,7 +876,7 @@ public static class GameConsolePatcher
 
         if (string.Equals(
                 tooltip.TooltipClass,
-                LiveFriendlyMonsterTooltipClass,
+                LiveMonsterTooltipClass,
                 StringComparison.Ordinal))
         {
             return false;
@@ -880,32 +893,11 @@ public static class GameConsolePatcher
         };
     }
 
-    private static bool TryGetLiveFriendlyMonsterTooltipCharacter(
-        GameConsoleEntry entry,
-        string token,
-        out RulesetCharacterMonster monster)
-    {
-        monster = null;
-
-        if (string.IsNullOrEmpty(token) ||
-            !token.StartsWith(
-                LiveFriendlyMonsterTooltipTokenPrefix,
-                StringComparison.Ordinal) ||
-            !LiveFriendlyMonsterTooltipBindings.TryGetValue(entry, out var bindings) ||
-            !bindings.TryGetValue(token, out var binding))
-        {
-            return false;
-        }
-
-        return binding.TryGetCharacter(out monster) &&
-               monster is { Side: RuleDefinitions.Side.Ally };
-    }
-
-    private static List<OriginalTooltip> PrepareLiveFriendlyMonsterTooltipParameters(
+    private static List<OriginalTooltip> PrepareLiveMonsterTooltipParameters(
         GameConsoleEntry entry)
     {
         if (entry == null ||
-            !LiveFriendlyMonsterTooltipBindings.TryGetValue(entry, out var bindings))
+            !LiveMonsterTooltipBindings.TryGetValue(entry, out var bindings))
         {
             return null;
         }
@@ -940,22 +932,22 @@ public static class GameConsolePatcher
                         parameter.tooltipContent,
                         parameter.tooltipClass));
                 parameter.tooltipContent = binding.Key;
-                parameter.tooltipClass = LiveFriendlyMonsterTooltipClass;
+                parameter.tooltipClass = LiveMonsterTooltipClass;
             }
 
             return originals;
         }
         catch (Exception exception)
         {
-            RestoreLiveFriendlyMonsterTooltipParameters(originals);
+            RestoreLiveMonsterTooltipParameters(originals);
             Trace.LogException(
-                new Exception("Failed to bind a live friendly monster tooltip.", exception));
+                new Exception("Failed to bind a live monster tooltip.", exception));
 
             return null;
         }
     }
 
-    private static void RestoreLiveFriendlyMonsterTooltipParameters(
+    private static void RestoreLiveMonsterTooltipParameters(
         IEnumerable<OriginalTooltip> originals)
     {
         if (originals == null)
@@ -981,14 +973,13 @@ public static class GameConsolePatcher
     ];
 
     private const int MaximumDefinitionTitleCacheEntries = 256;
-    private const string LiveFriendlyMonsterTooltipClass = "UBLiveFriendlyMonster";
-    private const string LiveFriendlyMonsterTooltipTokenPrefix = "UBLiveFriendlyMonster:";
+    private const string LiveMonsterTooltipClass = "UBLiveMonster";
 
     private static readonly Dictionary<string, BaseDefinition[]> DefinitionsByTitleCache =
         new(StringComparer.Ordinal);
     private static readonly ConditionalWeakTable<
         GameConsoleEntry,
-        Dictionary<string, LiveFriendlyMonsterConsoleBinding>> LiveFriendlyMonsterTooltipBindings = new();
+        Dictionary<string, LiveMonsterConsoleBinding>> LiveMonsterTooltipBindings = new();
 
     private readonly struct OriginalTooltip(
         TextParameter parameter,
@@ -1000,11 +991,11 @@ public static class GameConsolePatcher
         internal string TooltipClass { get; } = tooltipClass;
     }
 
-    private readonly struct LiveFriendlyMonsterConsoleBinding
+    private readonly struct LiveMonsterConsoleBinding
     {
         private readonly WeakReference<RulesetCharacterMonster> character;
 
-        internal LiveFriendlyMonsterConsoleBinding(
+        internal LiveMonsterConsoleBinding(
             int parameterIndex,
             RulesetCharacterMonster character)
         {

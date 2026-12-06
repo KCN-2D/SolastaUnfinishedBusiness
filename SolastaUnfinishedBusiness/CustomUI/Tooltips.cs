@@ -22,8 +22,8 @@ internal static class Tooltips
 {
     private const string DistanceTextAnchorObjectName = "DistanceTextAnchorObject";
 
-    private static readonly ConditionalWeakTable<Image, RawImage> HeaderPortraits = new();
     private static readonly ConditionalWeakTable<TooltipPanel, AdaptiveTooltipLayoutState> AdaptiveTooltipLayouts = new();
+    private static readonly ConditionalWeakTable<ITooltip, WeakReference<RulesetCharacterMonster>> NpcPortraitContexts = new();
 
     private static GameObject _tooltipInfoCharacterDescription;
     private static GameObject _distanceTextObject;
@@ -189,13 +189,13 @@ internal static class Tooltips
 
         image.enabled = true;
 
-        if (!HeaderPortraits.TryGetValue(image, out var portrait) || !portrait)
-        {
-            return;
-        }
+        PortraitsContext.ReleasePortraitOverlay(image);
+    }
 
-        SimulacrumPortraits.Release(portrait);
-        portrait.gameObject.SetActive(false);
+    internal static void SetNpcPortraitContext(ITooltip tooltip, RulesetCharacterMonster monster = null)
+    {
+        NpcPortraitContexts.Remove(tooltip);
+        if (monster != null) NpcPortraitContexts.Add(tooltip, new WeakReference<RulesetCharacterMonster>(monster));
     }
 
     internal static void UpdateHeaderPortrait(
@@ -208,47 +208,27 @@ internal static class Tooltips
                 GuiMonsterDefinition.TooltipClassMonsterDefinition,
                 StringComparison.Ordinal) != true ||
             tooltip.DataProvider is not IMonsterBasicInfoProvider ||
-            tooltip.DataProvider is ISpellParametersProvider ||
-            GetSimulacrum(tooltip) is not { } duplicate)
+            tooltip.DataProvider is ISpellParametersProvider)
         {
             return;
         }
 
-        if (!HeaderPortraits.TryGetValue(image, out var portrait) || !portrait)
+        var monster = ResolveCharacter(tooltip) as RulesetCharacterMonster ??
+                      (tooltip.DataProvider as LiveFriendlyMonsterTooltipProvider)?.Character;
+        if (monster == null && NpcPortraitContexts.TryGetValue(tooltip, out var reference))
+            reference.TryGetTarget(out monster);
+        var parent = mask ? mask : image.rectTransform.parent;
+        if (monster is RulesetCharacterSimulacrum duplicate)
         {
-            var portraitObject = new GameObject(
-                "SimulacrumPortrait",
-                typeof(RectTransform),
-                typeof(CanvasRenderer),
-                typeof(RawImage));
-            var portraitTransform = portraitObject.GetComponent<RectTransform>();
-
-            portraitTransform.SetParent(
-                mask ? mask : image.rectTransform.parent,
-                false);
-            portraitTransform.anchorMin = Vector2.zero;
-            portraitTransform.anchorMax = Vector2.one;
-            portraitTransform.offsetMin = Vector2.zero;
-            portraitTransform.offsetMax = Vector2.zero;
-            portraitTransform.pivot = new Vector2(0.5f, 0.5f);
-            portrait = portraitObject.GetComponent<RawImage>();
-            portrait.raycastTarget = false;
-            HeaderPortraits.Remove(image);
-            HeaderPortraits.Add(image, portrait);
+            var portrait = PortraitsContext.GetPortraitOverlay(image, parent);
+            portrait.gameObject.SetActive(true);
+            image.enabled = false;
+            SimulacrumPortraits.TryAssign(duplicate, portrait);
         }
-
-        portrait.gameObject.SetActive(true);
-        image.enabled = false;
-        SimulacrumPortraits.TryAssign(duplicate, portrait);
-    }
-
-    private static RulesetCharacterSimulacrum GetSimulacrum(ITooltip tooltip)
-    {
-        var duplicate = ResolveCharacter(tooltip) as RulesetCharacterSimulacrum;
-
-        return duplicate ??
-               (tooltip?.DataProvider as LiveFriendlyMonsterTooltipProvider)
-               ?.Character as RulesetCharacterSimulacrum;
+        else
+        {
+            PortraitsContext.BindNpcPortrait(monster, image, parent);
+        }
     }
 
     internal static void FitConditionHeaderImage(TooltipFeatureHeader header, ITooltip tooltip)

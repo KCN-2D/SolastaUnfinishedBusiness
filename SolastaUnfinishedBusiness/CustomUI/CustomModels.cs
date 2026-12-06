@@ -9546,20 +9546,29 @@ public static class CustomModels
         }
         var body = model == null ? null : graphics.transform.Find("UB_MonsterModel_" + model.Name);
         var mesh = body ? body.GetComponent<MeshFilter>()?.sharedMesh : null;
-        if (!mesh)
+        if (!mesh && graphics.bonesDictionary.TryGetValue(boneType, out var bone) && bone)
         {
-            return graphics.GetBoneTransform(boneType);
+            if (!graphics.HeadTarget)
+            {
+                parameters.ForceLightingOffset = true;
+                parameters.LightingOffset = Vector3.zero;
+            }
+
+            return bone;
         }
 
-        // Portraits follow the authored silhouette without changing the model's attack anchors.
-        var bounds = new Bounds(body.TransformPoint(mesh.bounds.center), Vector3.zero);
-        foreach (var renderer in body.GetComponentsInChildren<Renderer>(true))
+        // Whole-model portraits also cover creatures whose rig has no head bone.
+        var bounds = mesh ? new Bounds(body.TransformPoint(mesh.bounds.center), Vector3.zero) : default;
+        var hasBounds = mesh != null;
+        var renderers = body ? body.GetComponentsInChildren<Renderer>(true) : graphics.Renderers;
+        foreach (var renderer in renderers)
         {
-            if (renderer.enabled && renderer.gameObject.activeInHierarchy)
-            {
-                bounds.Encapsulate(renderer.bounds);
-            }
+            if (!renderer || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+            if (hasBounds) bounds.Encapsulate(renderer.bounds);
+            else bounds = renderer.bounds;
+            hasBounds = true;
         }
+        if (!hasBounds) bounds = new Bounds(graphics.transform.position, Vector3.one);
 
         var target = graphics.transform.Find("UB_MonsterPhotoTarget");
         if (!target)
@@ -9570,7 +9579,7 @@ public static class CustomModels
         target.position = bounds.center;
 
         const float fieldOfView = 30f;
-        var radius = bounds.extents.magnitude;
+        var radius = Mathf.Max(0.1f, bounds.extents.magnitude);
         var distance = radius * 1.2f / Mathf.Sin(fieldOfView * Mathf.Deg2Rad / 2f);
         parameters.ForceFollowOffset = true;
         parameters.FollowOffset = new Vector3(0, radius * 0.5f, -distance);

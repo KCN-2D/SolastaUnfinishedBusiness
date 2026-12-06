@@ -517,6 +517,11 @@ public static class PortraitsContext
     }
 
     private static readonly ConditionalWeakTable<RawImage, PortraitRequest> Requests = new();
+    private static readonly ConditionalWeakTable<Image, RawImage> PortraitOverlays = new();
+    private static readonly Dictionary<RawImage, NpcPortraitBinding> NpcPortraits = new();
+    private const int PortraitWidth = 256;
+    private const int PortraitHeight = 384;
+    private static int _npcModelRevision;
 
     internal static void BeginBinding(GuiCharacter character, RawImage image)
     {
@@ -525,7 +530,7 @@ public static class PortraitsContext
             return;
         }
 
-        Requests.Remove(image);
+        Release(image);
         Requests.Add(image, new PortraitRequest(character));
     }
 
@@ -534,6 +539,7 @@ public static class PortraitsContext
         if (image)
         {
             Requests.Remove(image);
+            NpcPortraits.Remove(image);
         }
     }
 
@@ -566,14 +572,13 @@ public static class PortraitsContext
         Action response)
     {
         var monster = character?.RulesetCharacterMonster;
-        if (!image || monster?.MonsterDefinition.GetFirstSubFeatureOfType<CustomModels.MonsterModel>() == null ||
-            ServiceRepository.GetService<IGraphicsCharacterPhotoService>() is not { } service)
+        if (!image || monster?.MonsterDefinition == null ||
+            !HasAuthoredMonsterModel(monster) && GetNpcPortraitReference(monster)?.RuntimeKeyIsValid() == true)
         {
             return false;
         }
 
-        // Native monster plates use a definition sprite instead of photographing the live model.
-        // Keep the native photo cache and binding guard used by the other character portraits.
+        // The native monster path dereferences a sprite even for a model without one.
         image.texture = null;
         image.gameObject.SetActive(false);
 
@@ -587,12 +592,186 @@ public static class PortraitsContext
             back.gameObject.SetActive(true);
         }
 
-        RequestCharacterPortrait(service, monster, texture =>
-        {
-            image.texture = texture;
-            CompletePortraitBinding(image, group, back, null, response);
-        }, false, 256, 384, default, image);
+        BindNpcPortrait(character, image, group, back, response);
         return true;
+    }
+
+    internal static void BindNpcPortrait(GuiCharacter character, RawImage image, RectTransform group,
+        RectTransform back, Action response)
+    {
+        if (!image || character?.RulesetCharacterMonster is not { } monster) return;
+
+        var originalTexture = image.texture;
+        var originalVisible = image.gameObject.activeSelf;
+        var originalGroup = group && group.gameObject.activeSelf;
+        var originalBack = back && back.gameObject.activeSelf;
+        var responsePending = true;
+        Requests.TryGetValue(image, out var owner);
+        BindNpcPortrait(monster, image, texture =>
+        {
+            image.texture = texture ? texture : originalTexture;
+            if (texture)
+            {
+                var notify = responsePending ? response : null;
+                responsePending = false;
+                CompletePortraitBinding(image, group, back, null, notify);
+            }
+            else
+            {
+                if (group) group.gameObject.SetActive(originalGroup);
+                if (back) back.gameObject.SetActive(originalBack);
+                image.gameObject.SetActive(originalVisible);
+            }
+
+            if (IsCurrentRequest(image, owner))
+                ChangePortrait(character, image);
+        });
+    }
+
+    private static UnityEngine.AddressableAssets.AssetReferenceSprite GetNpcPortraitReference(
+        RulesetCharacterMonster monster) => (monster?.HumanoidMonsterPresentationDefinition as BaseDefinition ??
+            monster?.MonsterDefinition)?.GuiPresentation?.SpriteReference;
+
+    private static bool HasAuthoredMonsterModel(RulesetCharacterMonster monster) =>
+        monster?.MonsterDefinition?.GetFirstSubFeatureOfType<CustomModels.MonsterModel>() != null;
+
+    internal static RawImage GetPortraitOverlay(Image image, Transform parent)
+    {
+        if (PortraitOverlays.TryGetValue(image, out var overlay) && overlay) return overlay;
+
+        var child = new GameObject("UB_Portrait", typeof(RectTransform), typeof(CanvasRenderer), typeof(RawImage),
+            typeof(AspectRatioFitter));
+        overlay = child.GetComponent<RawImage>();
+        var rect = overlay.rectTransform;
+        rect.SetParent(parent, false);
+        rect.anchorMin = Vector2.zero;
+        rect.anchorMax = Vector2.one;
+        rect.offsetMin = Vector2.zero;
+        rect.offsetMax = Vector2.zero;
+        overlay.raycastTarget = false;
+        var fitter = child.GetComponent<AspectRatioFitter>();
+        fitter.aspectRatio = (float)PortraitWidth / PortraitHeight;
+        fitter.aspectMode = AspectRatioFitter.AspectMode.FitInParent;
+        child.SetActive(false);
+        PortraitOverlays.Remove(image);
+        PortraitOverlays.Add(image, overlay);
+        return overlay;
+    }
+
+    internal static void ReleasePortraitOverlay(Image image)
+    {
+        if (!image || !PortraitOverlays.TryGetValue(image, out var overlay) || !overlay) return;
+
+        NpcPortraits.TryGetValue(overlay, out var binding);
+        Release(overlay);
+        binding?.Display(null);
+        SimulacrumPortraits.Release(overlay);
+        overlay.texture = null;
+        overlay.gameObject.SetActive(false);
+        if (binding == null) image.enabled = true;
+    }
+
+    internal static void BindNpcPortrait(RulesetCharacterMonster monster, Image image, Transform parent = null)
+    {
+        if (monster == null || !image) return;
+
+        var overlay = GetPortraitOverlay(image, parent ? parent : image.rectTransform);
+        var fitter = overlay.GetComponent<AspectRatioFitter>();
+        var originalVisible = image.gameObject.activeSelf;
+        var originalEnabled = image.enabled;
+        BindNpcPortrait(monster, overlay, texture =>
+        {
+            if (!image) return;
+            overlay.texture = texture;
+            overlay.color = image.color;
+            if (texture) fitter.aspectRatio = (float)texture.width / texture.height;
+            overlay.gameObject.SetActive(texture);
+            image.enabled = !texture && originalEnabled;
+            image.gameObject.SetActive(texture || originalVisible);
+        });
+    }
+
+    private static void BindNpcPortrait(RulesetCharacterMonster monster, RawImage image, Action<Texture> display)
+    {
+        var binding = new NpcPortraitBinding(monster, image, display);
+        NpcPortraits[image] = binding;
+        binding.Refresh();
+    }
+
+    internal static void RefreshNpcPortraits()
+    {
+        _npcModelRevision++;
+        if (ServiceRepository.GetService<IGraphicsCharacterPhotoService>() is GraphicsCharacterPhotoManager manager)
+        {
+            foreach (var npc in manager.activeCharacterPhotoByRulesetCharacter.Keys.OfType<RulesetCharacterMonster>().ToArray())
+                manager.RefreshActiveCharacterPhoto(npc, null);
+        }
+
+        foreach (var pair in NpcPortraits.ToArray())
+        {
+            if (pair.Key) pair.Value.Refresh();
+            else NpcPortraits.Remove(pair.Key);
+        }
+    }
+
+    internal static void ReleaseNpcPortrait(RulesetCharacterMonster monster)
+    {
+        foreach (var pair in NpcPortraits.ToArray())
+        {
+            if (pair.Value.Character != monster) continue;
+            NpcPortraits.Remove(pair.Key);
+            if (pair.Key) pair.Value.Display(null);
+        }
+
+        if (ServiceRepository.GetService<IGraphicsCharacterPhotoService>() is GraphicsCharacterPhotoManager manager &&
+            PhotoServices.TryGetValue(manager, out var state) && state.NpcRevisions.Remove(monster))
+        {
+            manager.ReleaseCharacterPhoto(monster);
+        }
+    }
+
+    internal static void ReleaseNpcPortraits(GraphicsCharacterPhotoManager manager)
+    {
+        if (PhotoServices.TryGetValue(manager, out var state)) state.NpcRevisions.Clear();
+        var bindings = NpcPortraits.ToArray();
+        NpcPortraits.Clear();
+        foreach (var pair in bindings)
+            if (pair.Key) pair.Value.Display(null);
+    }
+
+    private sealed class NpcPortraitBinding(RulesetCharacterMonster monster, RawImage image, Action<Texture> display)
+    {
+        private int _request;
+        internal RulesetCharacterMonster Character => monster;
+        internal void Display(Texture texture) => display(texture);
+
+        internal void Refresh()
+        {
+            var request = ++_request;
+            if (!(HasAuthoredMonsterModel(monster) || RacesContext.UsesNpcModelPortrait(monster)) ||
+                ServiceRepository.GetService<IGraphicsCharacterPhotoService>() is not { } service)
+            {
+                display(null);
+                return;
+            }
+
+            if (service is GraphicsCharacterPhotoManager manager)
+            {
+                var revisions = PhotoServices.GetValue(manager, _ => new PhotoServiceState()).NpcRevisions;
+                if (!revisions.TryGetValue(monster, out var revision) || revision != _npcModelRevision)
+                {
+                    revisions[monster] = _npcModelRevision;
+                    if (manager.photoByRulesetCharacter.ContainsKey(monster))
+                        manager.RefreshCharacterPhoto(monster, default, null);
+                }
+            }
+
+            RequestCompletedPhoto(service, monster, false, texture =>
+            {
+                if (image && request == _request && NpcPortraits.TryGetValue(image, out var current) &&
+                    ReferenceEquals(current, this)) display(texture);
+            });
+        }
     }
 
     internal static void CompletePortraitBinding(
@@ -702,8 +881,8 @@ public static class PortraitsContext
         bool activePortrait,
         Action<Texture> response,
         bool useOnlyExisting = false,
-        int width = 256,
-        int height = 384,
+        int width = PortraitWidth,
+        int height = PortraitHeight,
         GraphicsCharacterPhotoManager.PhotoParameters parameters = default,
         bool forceRefresh = false)
     {
@@ -852,9 +1031,13 @@ public static class PortraitsContext
         bool dontLoadWieldedItems,
         IEnumerator values)
     {
-        var id = factory.CreateGraphicsCharacterRequest(characterType, character, layerIndex, created,
+        if (!RenderRequests.TryGetValue(values, out var request))
+            return factory.CreateGraphicsCharacterRequest(characterType, character, layerIndex, created,
+                forceDestroyClothes, dontLoadWieldedItems);
+
+        var id = factory.CreateGraphicsCharacterRequest(characterType, character, layerIndex, request.GraphicsReady,
             forceDestroyClothes, dontLoadWieldedItems);
-        if (RenderRequests.TryGetValue(values, out var request)) request.AttachFactory(factory, id);
+        request.AttachFactory(factory, id, created);
         return id;
     }
 
@@ -888,13 +1071,19 @@ public static class PortraitsContext
             if (!request.IsCurrent()) yield break;
             while (true)
             {
-                if (!request.IsCurrent() && request.TryAbortObsoleteFactoryRequest()) yield break;
-                if (request.IsCurrent() && request.IsAppearanceFitPending)
+                if (request.IsCurrent())
                 {
-                    yield return null;
-                    continue;
+                    if (!request.TryBeginCapture())
+                    {
+                        yield return null;
+                        continue;
+                    }
                 }
-                if (request.IsCurrent()) request.PrepareCaptureDetail();
+                else if (request.OwnsCapture || request.TryAbortObsoleteFactoryRequest())
+                {
+                    yield break;
+                }
+
                 if (!values.MoveNext()) break;
                 yield return values.Current;
             }
@@ -910,11 +1099,12 @@ public static class PortraitsContext
             }
             finally
             {
-                request.RestoreCaptureDetail();
+                request.EndCapture(completed);
                 if (request.IsCurrent())
                 {
                     PhotoServices.GetValue(request.Manager, _ => new PhotoServiceState()).Requests
                         .Remove((request.Character, request.Active));
+                    if (!completed) request.TryAbortObsoleteFactoryRequest();
                     var photos = request.Active
                         ? request.Manager.activeCharacterPhotoByRulesetCharacter
                         : request.Manager.photoByRulesetCharacter;
@@ -939,6 +1129,10 @@ public static class PortraitsContext
                     }
 
                     request.Respond(texture);
+                }
+                else if (!completed)
+                {
+                    request.TryAbortObsoleteFactoryRequest();
                 }
             }
         }
@@ -1022,7 +1216,8 @@ public static class PortraitsContext
         }
 
         // Detach the whole released batch before callbacks can reenter either photo mode.
-        if (state.Requests.Count == 0) PhotoServices.Remove(manager);
+        if (state.Requests.Count == 0 && state.NpcRevisions.Count == 0 && state.CaptureOwner == null)
+            PhotoServices.Remove(manager);
         try
         {
             foreach (var request in cancelled) request.TryAbortObsoleteFactoryRequest();
@@ -1067,6 +1262,65 @@ public static class PortraitsContext
     private sealed class PhotoServiceState
     {
         internal readonly Dictionary<(RulesetCharacter, bool), PhotoRenderRequest> Requests = new();
+        internal readonly Dictionary<RulesetCharacterMonster, int> NpcRevisions = new();
+        internal PhotoRenderRequest CaptureOwner;
+    }
+
+    private sealed class PhotoCaptureRig
+    {
+        private readonly GraphicsCharacterPhotoManager _manager;
+        private readonly Transform _root;
+        private readonly Transform _lighting;
+        private readonly Cinemachine.CinemachineVirtualCamera _virtualCamera;
+        private readonly Camera _camera;
+        private readonly bool _rootActive;
+        private readonly bool _lightingActive;
+        private readonly Vector3 _lightingPosition;
+        private readonly Transform _follow;
+        private readonly Transform _lookAt;
+        private readonly float _fieldOfView;
+        private readonly Vector3 _followOffset;
+        private readonly Vector2 _screenOffset;
+        private readonly RenderTexture _target;
+        private readonly CameraClearFlags _clearFlags;
+
+        internal PhotoCaptureRig(GraphicsCharacterPhotoManager manager)
+        {
+            var mode = (int)CharacterViewport.Mode.Photo;
+            _manager = manager;
+            _root = manager.PortraitRoots[mode];
+            _lighting = manager.PortraitLightingRoots[mode];
+            _virtualCamera = manager.PortraitVirtualCameras[mode].Cameras[0];
+            _camera = manager.PortraitCameras[mode];
+            _rootActive = _root.gameObject.activeSelf;
+            _lightingActive = _lighting.gameObject.activeSelf;
+            _lightingPosition = _lighting.position;
+            _follow = _virtualCamera.Follow;
+            _lookAt = _virtualCamera.LookAt;
+            _fieldOfView = _virtualCamera.m_Lens.FieldOfView;
+            _followOffset = manager.photoTransposer.m_FollowOffset;
+            _screenOffset = new Vector2(manager.photoComposer.m_ScreenX, manager.photoComposer.m_ScreenY);
+            _target = _camera.targetTexture;
+            _clearFlags = _camera.clearFlags;
+        }
+
+        internal void Restore()
+        {
+            if (!_manager) return;
+            _root.gameObject.SetActive(_rootActive);
+            _lighting.gameObject.SetActive(_lightingActive);
+            _lighting.position = _lightingPosition;
+            _virtualCamera.Follow = _follow;
+            _virtualCamera.LookAt = _lookAt;
+            _virtualCamera.m_Lens.FieldOfView = _fieldOfView;
+            _manager.photoTransposer.m_FollowOffset = _followOffset;
+            _manager.photoComposer.m_ScreenX = _screenOffset.x;
+            _manager.photoComposer.m_ScreenY = _screenOffset.y;
+            var temporary = _camera.targetTexture;
+            _camera.targetTexture = _target;
+            _camera.clearFlags = _clearFlags;
+            if (temporary && temporary != _target) RenderTexture.ReleaseTemporary(temporary);
+        }
     }
 
     internal sealed class PhotoRenderRequest(
@@ -1078,6 +1332,10 @@ public static class PortraitsContext
         private GraphicsCharacterFactoryManager _factory;
         private int _factoryRequest = -1;
         private bool _factoryStopped;
+        private GraphicsCharacter _graphics;
+        private Action<GraphicsCharacter> _created;
+        private PhotoServiceState _captureState;
+        private PhotoCaptureRig _captureRig;
         private LODGroup _captureLod;
         internal readonly List<Action<Texture>> Responses = [];
         internal readonly List<Action<Texture>> NativeResponses = [];
@@ -1086,35 +1344,55 @@ public static class PortraitsContext
         internal RulesetCharacter Character { get; } = character;
         internal RenderTexture Texture { get; } = texture;
         internal bool Active { get; } = active;
-        private GraphicsCharacter Graphics => _factory && _factoryRequest >= 0 &&
-            _factory.characterPerRequestId.TryGetValue(_factoryRequest, out var graphics) ? graphics : null;
-        internal bool IsAppearanceFitPending => RacesContext.HasPendingAppearanceFit(Graphics);
+        internal bool OwnsCapture => _captureState != null;
 
-        internal void PrepareCaptureDetail()
+        internal bool TryBeginCapture()
         {
-            var group = RacesContext.CompleteModelPortraitLod(Graphics);
-            if (!group || !group.enabled || !group.gameObject.activeInHierarchy) return;
-            if (_captureLod && _captureLod != group) RestoreCaptureDetail();
-            _captureLod = group;
-            group.ForceLOD(0);
+            if (OwnsCapture || !_graphics) return true;
+            var state = PhotoServices.GetValue(Manager, _ => new PhotoServiceState());
+            if (state.CaptureOwner != null || RacesContext.HasPendingAppearanceFit(_graphics)) return false;
+
+            // Native capture shares the photo rig across requests and keeps it active across a yield.
+            // Resource preparation can overlap, but only the current subject may enter the rig.
+            _captureRig = new PhotoCaptureRig(Manager);
+            _captureState = state;
+            state.CaptureOwner = this;
+            _captureLod = RacesContext.CompleteModelPortraitLod(_graphics);
+            if (_captureLod && _captureLod.enabled && _captureLod.gameObject.activeInHierarchy) _captureLod.ForceLOD(0);
+            _created(_graphics);
+            return true;
         }
 
-        internal void RestoreCaptureDetail()
+        internal void EndCapture(bool completed)
         {
-            if (_captureLod && _captureLod.enabled && _captureLod.gameObject.activeInHierarchy) _captureLod.ForceLOD(-1);
-            _captureLod = null;
+            if (!OwnsCapture) return;
+            try
+            {
+                if (_captureLod && _captureLod.enabled && _captureLod.gameObject.activeInHierarchy) _captureLod.ForceLOD(-1);
+                if (!completed) _captureRig.Restore();
+            }
+            finally
+            {
+                _captureLod = null;
+                _captureRig = null;
+                _captureState.CaptureOwner = null;
+                _captureState = null;
+            }
         }
 
-        internal void AttachFactory(IGraphicsCharacterFactoryService factory, int requestId)
+        internal void GraphicsReady(GraphicsCharacter graphics) => _graphics = graphics;
+
+        internal void AttachFactory(IGraphicsCharacterFactoryService factory, int requestId, Action<GraphicsCharacter> created)
         {
             _factory = factory as GraphicsCharacterFactoryManager;
             _factoryRequest = requestId;
+            _created = created;
             _factoryStopped = false;
         }
 
         internal bool TryAbortObsoleteFactoryRequest()
         {
-            if (IsCurrent()) return false;
+            if (IsCurrent() || OwnsCapture) return false;
             if (_factoryStopped) return true;
             if (ReferenceEquals(_factory, null) || _factoryRequest < 0) return false;
             var id = _factoryRequest;

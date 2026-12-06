@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using SolastaUnfinishedBusiness.CustomUI;
 using UnityEngine;
 using static GraphicsCharacterDefinitions;
 
@@ -983,6 +984,60 @@ internal static partial class RacesContext
             HangingLengths = new();
         private static readonly ConditionalWeakTable<Mesh, Dictionary<Matrix4x4, (Vector4 Left, Vector4 Right)>>
             TempleSurfaces = new();
+        private static readonly ConditionalWeakTable<Mesh, ContourGeometry> WardrobeGeometry = new();
+
+        private sealed class ContourGeometry
+        {
+            internal readonly Vector3[] Vertices;
+            internal readonly int[][] Triangles;
+            internal readonly string Fingerprint;
+
+            internal ContourGeometry(Mesh mesh)
+            {
+                // The clearance contour only needs garment positions and triangle topology.
+                Vertices = mesh.vertices;
+                HashSet<int> invalidVertices = null;
+                for (var index = 0; index < Vertices.Length; index++)
+                {
+                    if (BodyShapeFinite(Vertices[index])) continue;
+                    (invalidVertices ??= []).Add(index);
+                    Vertices[index] = Vector3.zero;
+                }
+
+                Triangles = new int[mesh.subMeshCount][];
+                using var sha = CustomModels.CreateAssetSha256();
+                using var stream = new CustomModels.FingerprintHashStream(sha);
+                using var writer = new CustomModels.FingerprintWriter(stream);
+                CharacterModelWriteVectors(writer, Vertices, null);
+                writer.Write(Triangles.Length);
+                for (var slot = 0; slot < Triangles.Length; slot++)
+                {
+                    var indices = mesh.GetTopology(slot) == MeshTopology.Triangles ? mesh.GetTriangles(slot) : [];
+                    if (invalidVertices != null)
+                    {
+                        // Native clothing clones may contain points that do not form a drawable surface.
+                        var kept = 0;
+                        for (var index = 0; index < indices.Length; index += 3)
+                        {
+                            if (invalidVertices.Contains(indices[index]) || invalidVertices.Contains(indices[index + 1]) ||
+                                invalidVertices.Contains(indices[index + 2])) continue;
+                            indices[kept++] = indices[index];
+                            indices[kept++] = indices[index + 1];
+                            indices[kept++] = indices[index + 2];
+                        }
+
+                        Array.Resize(ref indices, kept);
+                    }
+
+                    Triangles[slot] = indices;
+                    CharacterModelWriteInts(writer, indices);
+                }
+
+                writer.Flush();
+                sha.TransformFinalBlock([], 0, 0);
+                Fingerprint = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            }
+        }
 
         private readonly MaterialPropertyBlock _properties = new();
         private readonly List<Material> _materials = [];
@@ -1177,17 +1232,21 @@ internal static partial class RacesContext
             // The simplified equipment can lose the collar's side faces. All hair detail
             // levels use the same outline to keep the contact and silhouette continuous.
             var detail = wardrobe.Where(row => row.Level >= 0).Select(row => row.Level).DefaultIfEmpty(-1).Min();
-            var sections = new List<(Mesh Mesh, Matrix4x4 ToField, int[] Slots)>();
+            var sections = new List<(ContourGeometry Geometry, Matrix4x4 ToField, int[] Slots)>();
             var sectionKeys = new List<string>();
             foreach (var (renderer, mesh, level) in wardrobe)
             {
                 if (level >= 0 && level != detail) continue;
                 var index = Array.IndexOf(renderer.bones, _chest);
-                var rest = ReadBodyShapeRest(mesh);
-                if (index < 0 || index >= rest.BindPoses.Length) continue;
+                if (index < 0) continue;
+                var bindPoses = mesh.bindposes;
+                if (index >= bindPoses.Length) continue;
                 var slots = SurfaceSubMeshes(mesh, renderer, false);
                 if (slots.Length == 0) continue;
-                var field = _chestToField * rest.BindPoses[index];
+                var geometry = WardrobeGeometry.GetValue(mesh,
+                    static sourceMesh => ReadNativeRestMesh(sourceMesh, static readable => new ContourGeometry(readable)));
+                if (slots.All(slot => geometry.Triangles[slot].Length == 0)) continue;
+                var field = _chestToField * bindPoses[index];
                 var coordinates = new int[16];
                 // World-to-local roundoff can differ when the preview turns. Project each
                 // cached outline from the same field, at a precision of ten micrometres.
@@ -1196,11 +1255,11 @@ internal static partial class RacesContext
                     coordinates[element] = Mathf.RoundToInt(field[element] * 100000f);
                     field[element] = coordinates[element] * .00001f;
                 }
-                sections.Add((mesh, field, slots));
-                sectionKeys.Add($"{CharacterModelFingerprint(mesh)}:{string.Join(",", slots)}:{string.Join(",", coordinates)}");
+                sections.Add((geometry, field, slots));
+                sectionKeys.Add($"{geometry.Fingerprint}:{string.Join(",", slots)}:{string.Join(",", coordinates)}");
             }
             if (sections.Count == 0) return;
-            var key = "groom-wardrobe:4:" + string.Join("|", sectionKeys);
+            var key = "groom-wardrobe:5:" + string.Join("|", sectionKeys);
             var data = CharacterModelPresentation.RetainSourceData(_profileKeys, key, () => BuildProfile(sections), null);
             _profile = (Texture2D)data[0];
 
@@ -1220,16 +1279,15 @@ internal static partial class RacesContext
             return _materials.Any(material => material && material.HasProperty(property));
         }
 
-        private static UnityEngine.Object[] BuildProfile(List<(Mesh Mesh, Matrix4x4 ToField, int[] Slots)> sections)
+        private static UnityEngine.Object[] BuildProfile(List<(ContourGeometry Geometry, Matrix4x4 ToField, int[] Slots)> sections)
         {
             var back = new float[Columns * Rows];
             var front = new float[Columns * Rows];
             var radial = SystemInfo.SupportsTextureFormat(TextureFormat.RGBAFloat) ? new float[Columns * Rows] : null;
-            foreach (var (mesh, toField, slots) in sections)
+            foreach (var (geometry, toField, slots) in sections)
             {
-                var rest = ReadBodyShapeRest(mesh);
-                var vertices = rest.Vertices.Select(toField.MultiplyPoint3x4).ToArray();
-                var indices = ReadSurfaceTriangles(mesh, slots);
+                var vertices = geometry.Vertices.Select(toField.MultiplyPoint3x4).ToArray();
+                var indices = slots.SelectMany(slot => geometry.Triangles[slot]).ToArray();
                 for (var index = 0; index < indices.Length; index += 3)
                 {
                     var a = vertices[indices[index]];

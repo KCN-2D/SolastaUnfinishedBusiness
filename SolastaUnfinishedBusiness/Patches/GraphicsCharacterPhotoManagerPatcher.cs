@@ -125,6 +125,7 @@ public static class GraphicsCharacterPhotoManagerPatcher
         internal static void Prefix(GraphicsCharacterPhotoManager __instance,
             out PortraitsContext.PhotoReleaseState __state)
         {
+            PortraitsContext.ReleaseNpcPortraits(__instance);
             __state = PortraitsContext.CaptureAllPhotoRelease(__instance);
         }
 

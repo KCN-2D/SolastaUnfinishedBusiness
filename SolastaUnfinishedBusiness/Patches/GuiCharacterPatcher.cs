@@ -650,11 +650,15 @@ public static class GuiCharacterPatcher
         public static void Postfix(
             GuiCharacter __instance,
             RawImage portraitImage,
+            RectTransform portraitGroup,
+            RectTransform portraitBack,
+            System.Action response,
             bool __state)
         {
             if (!__state)
             {
                 PortraitsContext.ChangePortrait(__instance, portraitImage);
+                PortraitsContext.BindNpcPortrait(__instance, portraitImage, portraitGroup, portraitBack, response);
             }
         }
     }

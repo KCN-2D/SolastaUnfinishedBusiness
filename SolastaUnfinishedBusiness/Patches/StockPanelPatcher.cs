@@ -6,6 +6,7 @@ using HarmonyLib;
 using JetBrains.Annotations;
 using SolastaUnfinishedBusiness.Api.Helpers;
 using SolastaUnfinishedBusiness.CustomUI;
+using SolastaUnfinishedBusiness.Models;
 using UnityEngine;
 
 namespace SolastaUnfinishedBusiness.Patches;
@@ -13,6 +14,29 @@ namespace SolastaUnfinishedBusiness.Patches;
 [UsedImplicitly]
 public static class StockPanelPatcher
 {
+    private static void ReleaseMerchantPortraits(StockPanel panel)
+    {
+        PortraitsContext.ReleasePortraitOverlay(panel.merchantPortraitImage);
+        PortraitsContext.ReleasePortraitOverlay(panel.merchantPortraitBackupImage);
+    }
+
+    [HarmonyPatch(typeof(StockPanel), nameof(StockPanel.Bind))]
+    [UsedImplicitly]
+    public static class Bind_Patch
+    {
+        [UsedImplicitly]
+        private static void Prefix(StockPanel __instance) => ReleaseMerchantPortraits(__instance);
+
+        [UsedImplicitly]
+        private static void Postfix(StockPanel __instance)
+        {
+            var image = __instance.merchantPortraitImage.gameObject.activeSelf
+                ? __instance.merchantPortraitImage
+                : __instance.merchantPortraitBackupImage;
+            PortraitsContext.BindNpcPortrait(__instance.GuiMerchantCharacter?.RulesetCharacterMonster, image);
+        }
+    }
+
     [HarmonyPatch(typeof(StockPanel), nameof(StockPanel.Refresh))]
     [UsedImplicitly]
     public static class Refresh_Patch
@@ -86,6 +110,9 @@ public static class StockPanelPatcher
     [UsedImplicitly]
     public static class Unbind_Patch
     {
+        [UsedImplicitly]
+        private static void Prefix(StockPanel __instance) => ReleaseMerchantPortraits(__instance);
+
         [UsedImplicitly]
         private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
             instructions.ReplaceCalls(AccessTools.Method(typeof(Gui), nameof(Gui.ReleaseChildrenToPool)), 2,

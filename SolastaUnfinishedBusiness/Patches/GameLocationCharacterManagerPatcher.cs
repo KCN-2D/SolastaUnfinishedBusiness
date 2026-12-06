@@ -22,6 +22,18 @@ namespace SolastaUnfinishedBusiness.Patches;
 [UsedImplicitly]
 public static class GameLocationCharacterManagerPatcher
 {
+    [HarmonyPatch(typeof(GameLocationCharacterManager), nameof(GameLocationCharacterManager.UnbindCharacter))]
+    [UsedImplicitly]
+    public static class UnbindCharacter_Patch
+    {
+        [UsedImplicitly]
+        public static void Prefix([HarmonyArgument(0)] GameLocationCharacter character)
+        {
+            if (character?.RulesetCharacter is RulesetCharacterMonster monster)
+                PortraitsContext.ReleaseNpcPortrait(monster);
+        }
+    }
+
     [HarmonyPatch(typeof(GameLocationCharacterManager), "UpdateImpl")]
     [SuppressMessage("Minor Code Smell", "S101:Types should be named in PascalCase", Justification = "Patch")]
     [UsedImplicitly]

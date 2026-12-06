@@ -469,6 +469,11 @@ internal static partial class RacesContext
     private static bool UsesCompleteCharacterModels =>
         SettingsContext.GuiModManagerInstance.EnableCustomFaces && _characterModelCatalog?.UsesCompleteParts == true;
 
+    internal static bool UsesNpcModelPortrait(RulesetCharacterMonster monster) =>
+        monster?.MonsterDefinition != null && SettingsContext.GuiModManagerInstance.EnableCustomFaces &&
+        (monster.HumanoidMonsterPresentationDefinition || UsesCompleteCharacterModels &&
+            _characterModelCatalog.TryGetRootPrefab(CharacterModelRootKey(monster), out _));
+
     private static CharacterModelCatalog CharacterModelMeshCatalog =>
         SettingsContext.GuiModManagerInstance.EnableCustomFaces && !UsesCompleteCharacterModels
             ? _characterModelCatalog
@@ -718,6 +723,7 @@ internal static partial class RacesContext
                 else RefreshCharacterModels(graphics);
             }
         if (!SettingsContext.GuiModManagerInstance.EnableCustomFaces) ReleaseUnusedCharacterModelCatalog();
+        PortraitsContext.RefreshNpcPortraits();
     }
 
     private static void RefreshNativeCharacterModel(IGraphicsCharacterFactoryService factory, GraphicsCharacter graphics)
@@ -730,7 +736,7 @@ internal static partial class RacesContext
     {
         if (_characterModelCatalog is { HasPreparedSources: false } catalog &&
             (_characterModelsUnloading || catalog.IsRetiring || !SettingsContext.GuiModManagerInstance.EnableCustomFaces) &&
-            !catalog.HasLiveSourceOwners &&
+            !catalog.HasLiveSourceOwners && !catalog.HasPackOwners &&
             !CharacterModelOwners.Any(owner => owner && owner.HasCatalogSources))
         {
             catalog.Dispose();
@@ -3132,6 +3138,7 @@ internal static partial class RacesContext
         private int _preparedSources, _preparedNativeSourceReferences;
         internal bool HasPreparedSources => _preparedSources != 0;
         internal bool HasLiveSourceOwners => _nativeSources.Values.Any(entry => entry.Owners != 0);
+        internal bool HasPackOwners => _bundles.Values.Any(entry => entry.Owners != 0);
         internal bool IsRetiring { get; private set; }
         internal void Retire() => IsRetiring = true;
         internal sealed class PreparedSources(CharacterModelCatalog catalog) : IDisposable
@@ -5132,9 +5139,9 @@ internal static partial class RacesContext
         {
             if (_disposed) return;
             if (HasPreparedSources) throw new InvalidOperationException("Custom character model native sources are still preparing.");
-            if (_nativeSources.Values.Any(entry => entry.Owners != 0))
+            if (HasLiveSourceOwners)
                 throw new InvalidOperationException("Custom character model presentations still own native appearance sources.");
-            if (_bundles.Values.Any(entry => entry.Owners != 0))
+            if (HasPackOwners)
                 throw new InvalidOperationException("Custom character model presentations still own catalog packs.");
             _disposed = true;
             while (_unusedClothMeshes.First is { } unused) DestroyClothMesh(unused.Value);
