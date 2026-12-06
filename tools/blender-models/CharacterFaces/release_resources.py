@@ -276,7 +276,7 @@ def verify_public_asset(url, row):
     return row['name']
 
 
-def publish(api, receipt, expected, receipt_path, commit, native_result):
+def publish(api, receipt, expected, receipt_path, commit, native_result, *, keep_older=False):
     if receipt['status'] not in ('DRAFT_ASSETS_VERIFIED', 'PUBLIC_ASSETS_VERIFIED', 'PASS_PUBLISHED_MODEL_RESOURCES'):
         raise ValueError('The draft assets must be verified before publication.')
     if re.fullmatch('[a-f0-9]{40}', commit) is None:
@@ -322,7 +322,8 @@ def publish(api, receipt, expected, receipt_path, commit, native_result):
     verified = dict(receipt, status='PUBLIC_ASSETS_VERIFIED', sourceCommit=commit,
                     url=release['html_url'], metadataBlobs=blobs)
     write(receipt_path, verified)
-    retire_older_releases(api, release, verified, receipt_path)
+    if not keep_older:
+        retire_older_releases(api, release, verified, receipt_path)
     verified['status'] = 'PASS_PUBLISHED_MODEL_RESOURCES'
     write(receipt_path, verified)
     storage = checked_catalog_path(WORKSPACE / 'ModelReleaseReceipts', receipt['tag'] + '.json')
@@ -347,6 +348,7 @@ def main():
     final = commands.add_parser('publish')
     final.add_argument('--commit', required=True)
     final.add_argument('--native-result', type=Path, required=True)
+    final.add_argument('--keep-older', action='store_true', help='Keep existing published model packs available.')
     args = parser.parse_args()
     workspace = checked_catalog_path(args.workspace)
     if not any(workspace.is_relative_to(root) and workspace != root for root in (ARTIFACTS, WORKSPACE)):
@@ -367,7 +369,7 @@ def main():
         else:
             if receipt['repository'] != api.repository or receipt['tag'] != expected['tag_name']:
                 raise ValueError('The release receipt targets a different distribution.')
-            publish(api, receipt, expected, receipt_path, args.commit, args.native_result)
+            publish(api, receipt, expected, receipt_path, args.commit, args.native_result, keep_older=args.keep_older)
 
 
 if __name__ == '__main__':

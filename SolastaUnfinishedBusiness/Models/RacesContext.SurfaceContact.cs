@@ -435,9 +435,51 @@ internal static partial class RacesContext
         return maps;
     }
 
+    private static bool[] WardrobeHeadBones(SkinnedMeshRenderer renderer)
+    {
+        var bones = renderer.bones.Select(IsHeadArticulation).ToArray();
+        return bones.Contains(true) ? bones : null;
+
+        static bool IsHeadArticulation(Transform bone)
+        {
+            for (var current = bone; current; current = current.parent)
+                if (current.name is "Bip001 Head" or "Bip001 Jaw") return true;
+            return false;
+        }
+    }
+
+    private static float[] WardrobeSkinMobility(Mesh mesh, bool[] headBones)
+    {
+        if (headBones == null) return null;
+        var weights = mesh.boneWeights;
+        if (weights.Length != mesh.vertexCount) return null;
+        var count = mesh.bindposes.Length;
+        if (headBones.Length < count) Array.Resize(ref headBones, count);
+        // Keep fully head-driven skin in its authored shape and taper the
+        // correction through the neck vertices shared with the torso.
+        return weights.Select(weight => Mathf.SmoothStep(0f, 1f,
+            BodyShapeBodyWeight(weight, headBones, out _))).ToArray();
+    }
+
+    private static float[] WeldWardrobeSkinMobility(float[] mobility, int[] welds, int vertexCount)
+    {
+        if (mobility == null) return null;
+        var result = (float[])mobility.Clone();
+        for (var vertex = 0; vertex < vertexCount; vertex++)
+        {
+            var first = welds[vertex];
+            result[first] = Mathf.Min(result[first], mobility[vertex]);
+        }
+        return result;
+    }
+
+    private static bool HasWardrobeSkinContact(float[] mobility, int a, int b, int c) =>
+        mobility == null || mobility[a] > 0f || mobility[b] > 0f || mobility[c] > 0f;
+
     private static (int Covered, int Overlapping, int Near) EquipmentDepth(
         EquipmentSurface exterior, EquipmentSurface lining, float[] offset = null, float clearance = WardrobeClearance,
-        CancellationToken cancellation = default, bool skin = false, bool requireIntersection = false)
+        CancellationToken cancellation = default, bool skin = false, bool requireIntersection = false,
+        float[] skinMobility = null)
     {
         if (!exterior.IsNear(lining)) return default;
         var covered = 0;
@@ -454,6 +496,7 @@ internal static partial class RacesContext
             var a = triangles[face];
             var b = triangles[face + 1];
             var c = triangles[face + 2];
+            if (!HasWardrobeSkinContact(skinMobility, a, b, c)) continue;
             var first = points[a];
             var second = points[b];
             var third = points[c];
@@ -498,7 +541,7 @@ internal static partial class RacesContext
     }
 
     private static Vector3[] FitCoveredEquipment(EquipmentPose pose, EquipmentSurface target, float[] offsets,
-        CancellationToken cancellation)
+        CancellationToken cancellation, float[] skinMobility = null)
     {
         var welded = pose.Welds;
         var normals = new Vector3[target.Points.Length];
@@ -522,21 +565,23 @@ internal static partial class RacesContext
             eased[last] = Mathf.Max(eased[last], offsets[first] - falloff);
         }
         var displacement = new Vector3[target.Points.Length];
+        var mobility = WeldWardrobeSkinMobility(skinMobility, welded, displacement.Length);
         for (var index = 0; index < displacement.Length; index++)
             if (index == welded[index] && eased[index] > 0f)
-                displacement[index] = -normals[index].normalized * eased[index];
+                displacement[index] = -normals[index].normalized * (eased[index] * (mobility?[index] ?? 1f));
         // A tight fold or a buckle can have edges much shorter than the
         // clearance. Keep its faces oriented before rebasing to the skin.
         LimitSurfaceOffsets(target.Points, target.Triangles, welded, displacement, Matrix4x4.identity,
             preserveShape: false, cancellation: cancellation);
-        var result = new Vector3[displacement.Length];
-        for (var index = 0; index < result.Length; index++)
+        Vector3[] result = null;
+        for (var index = 0; index < displacement.Length; index++)
         {
             var shift = displacement[welded[index]];
             if (shift == Vector3.zero) continue;
             var offset = pose.ToRestDirection(index, -shift);
-            if (BodyShapeFinite(offset))
-                result[index] = Vector3.ClampMagnitude(offset, EquipmentContactReach);
+            if (!BodyShapeFinite(offset) || offset == Vector3.zero) continue;
+            result ??= new Vector3[displacement.Length];
+            result[index] = Vector3.ClampMagnitude(offset, EquipmentContactReach);
         }
         return result;
     }
@@ -552,7 +597,8 @@ internal static partial class RacesContext
     }
 
     private static Vector3[][] FitEquipmentContact(
-        (EquipmentPose Pose, EquipmentSurface Surface, int[] Covers, int ArmorSource, int Slot, bool ClothShell, bool CanReplace)[] inputs,
+        (EquipmentPose Pose, EquipmentSurface Surface, int[] Covers, int ArmorSource, int Slot, bool ClothShell, bool CanReplace,
+            float[] SkinMobility)[] inputs,
         int armorCount, bool useBindPose,
         CancellationToken cancellation)
     {
@@ -566,7 +612,7 @@ internal static partial class RacesContext
         for (var index = 0; index < armorCount; index++)
         {
             cancellation.ThrowIfCancellationRequested();
-            var (pose, surface, neighbors, _, slot, cloth, canReplace) = inputs[index];
+            var (pose, surface, neighbors, _, slot, cloth, canReplace, _) = inputs[index];
             if (canReplace)
             {
                 var panels = surface.Panels(pose.Welds).ToArray();
@@ -593,7 +639,7 @@ internal static partial class RacesContext
                 foreach (var neighbor in neighbors)
                 {
                     if (neighbor == index) continue;
-                    var (_, outer, _, _, outerSlot, outerCloth, _) = inputs[neighbor];
+                    var (_, outer, _, _, outerSlot, outerCloth, _, _) = inputs[neighbor];
                     if (!surface.IsNear(outer)) continue;
                     var sameGarment = slot >= 0 && slot == outerSlot;
                     var underCape = slot == (int)BodyPart.Body && outerSlot == (int)BodyPart.Cape;
@@ -623,7 +669,7 @@ internal static partial class RacesContext
         for (var index = armorCount; index < inputs.Length; index++)
         {
             cancellation.ThrowIfCancellationRequested();
-            var (pose, surface, matching, armorSource, _, _, canReplace) = inputs[index];
+            var (pose, surface, matching, armorSource, _, _, canReplace, mobility) = inputs[index];
             if (!canReplace) continue;
             if (armorSource >= 0) surface = pose.FittedSurface(surface, offsets[armorSource]);
             var skinOffsets = new float[surface.Points.Length];
@@ -636,10 +682,10 @@ internal static partial class RacesContext
                 Array.Clear(trial, 0, trial.Length);
                 var clearance = inputs[item].ClothShell ? clothClearance : skinClearance;
                 var coverage = EquipmentDepth(cover, surface, trial, clearance, cancellation,
-                    skin: true, requireIntersection: useBindPose);
+                    skin: true, requireIntersection: useBindPose, skinMobility: mobility);
                 if (coverage.Covered != 0 && coverage.Near != 0) fit |= MergeOffsets(skinOffsets, trial);
             }
-            if (fit) offsets[index] = FitCoveredEquipment(pose, surface, skinOffsets, cancellation);
+            if (fit) offsets[index] = FitCoveredEquipment(pose, surface, skinOffsets, cancellation, mobility);
         }
         return offsets;
 
@@ -711,7 +757,7 @@ internal static partial class RacesContext
             var rows = slots.Select((row, index) =>
                 (row.Skin, row.Slots, Covers: Matching(row.Skin), ArmorSource: index, row.Slot,
                     ClothShell: clothFamilies.Contains((row.Slot, row.Skin.Renderer.transform.parent,
-                        EquipmentDetailFamily(row.Skin.Renderer))))).ToList();
+                        EquipmentDetailFamily(row.Skin.Renderer))), HeadBones: (bool[])null)).ToList();
             foreach (var skin in _skins)
             {
                 if (!skin.Renderer.enabled || skin.Renderer.forceRenderingOff || !IsJointSkin(skin.Renderer)) continue;
@@ -719,7 +765,8 @@ internal static partial class RacesContext
                 if (matching.Length == 0) continue;
                 var materialSlots = SurfaceSubMeshes(skin.Authored, skin.Renderer, true);
                 if (materialSlots.Length != 0)
-                    rows.Add((skin, materialSlots, matching, Array.FindIndex(slots, row => row.Skin == skin), -1, false));
+                    rows.Add((skin, materialSlots, matching, Array.FindIndex(slots, row => row.Skin == skin), -1, false,
+                        WardrobeHeadBones(skin.Renderer)));
             }
 
             var rig = graphics.transform.worldToLocalMatrix;
@@ -729,7 +776,7 @@ internal static partial class RacesContext
             // can reuse the result as the current animation frame advances.
             var useBindPose = UsesStagedAppearanceFit(graphics);
             var prefix = useBindPose ? PreviewWardrobeContactKeyPrefix : "wardrobe-contact:";
-            var outfitKey = $"{prefix}16:{EquipmentPose.Fingerprint(rows, rig, graphics.CharacterType, armorCount, useBindPose)}";
+            var outfitKey = $"{prefix}17:{EquipmentPose.Fingerprint(rows, rig, graphics.CharacterType, armorCount, useBindPose)}";
             var targets = rows.Select((row, index) => (row.Skin, Key: $"{outfitKey}:{index}")).ToArray();
             if (targets.All(target => _derivedData.ContainsKey(target.Key)))
             {
@@ -749,7 +796,7 @@ internal static partial class RacesContext
                 var canReplace = (!useBindPose || !row.Skin.Source.ClothOwner) &&
                                  (source.isReadable || CanCopyBlendShapeFrames(source));
                 return (pose, pose.Surface(row.Slots), row.Covers, row.ArmorSource, row.Slot, row.ClothShell,
-                    canReplace);
+                    canReplace, WardrobeSkinMobility(source, row.HeadBones));
             }).ToArray();
 
             var cancellation = new CancellationTokenSource();
@@ -894,7 +941,8 @@ internal static partial class RacesContext
             (_toPose?[index].inverse ?? _fromActor).MultiplyVector(direction);
 
         internal static string Fingerprint(
-            IEnumerable<(CharacterModelSkin Skin, int[] Slots, int[] Covers, int ArmorSource, int Slot, bool ClothShell)> rows,
+            IEnumerable<(CharacterModelSkin Skin, int[] Slots, int[] Covers, int ArmorSource, int Slot, bool ClothShell,
+                bool[] HeadBones)> rows,
             Matrix4x4 rig, GraphicsCharacterDefinitions.CharacterType mode, int armorCount, bool useBindPose)
         {
             using var sha = CustomModels.CreateAssetSha256();
@@ -904,7 +952,7 @@ internal static partial class RacesContext
             writer.Write((int)mode);
             writer.Write(armorCount);
             writer.Write(useBindPose);
-            foreach (var (skin, slots, covers, armorSource, armorSlot, clothShell) in rows)
+            foreach (var (skin, slots, covers, armorSource, armorSlot, clothShell, headBones) in rows)
             {
                 writer.Write(skin.AuthoredIdentity);
                 writer.Write(slots.Length);
@@ -914,6 +962,9 @@ internal static partial class RacesContext
                 writer.Write(armorSource);
                 writer.Write(armorSlot);
                 writer.Write(clothShell);
+                writer.Write(headBones?.Length ?? 0);
+                if (headBones != null)
+                    foreach (var head in headBones) writer.Write(head);
                 var renderer = skin.Renderer;
                 var morph = NativeBodyShapeFrame(renderer.sharedMesh);
                 writer.Write(morph < 0 ? 0 : Mathf.RoundToInt(renderer.GetBlendShapeWeight(morph) * 100f));
@@ -950,17 +1001,18 @@ internal static partial class RacesContext
     }
 
     private sealed class WardrobeContactInput(WardrobeSurface skin, Vector3[] vertices, Vector3[] normals,
-        bool headAttachment, List<(WardrobeSurface Surface, Matrix4x4 ToSkin)> garments)
+        bool headAttachment, float[] skinMobility, List<(WardrobeSurface Surface, Matrix4x4 ToSkin)> garments)
     {
         internal readonly WardrobeSurface Skin = skin;
         internal readonly Vector3[] Vertices = vertices, Normals = normals;
         internal readonly bool HeadAttachment = headAttachment;
+        internal readonly float[] SkinMobility = skinMobility;
         internal readonly List<(WardrobeSurface Surface, Matrix4x4 ToSkin)> Garments = garments;
     }
 
     private static WardrobeContactInput CaptureWardrobeContact(
         BodyShapeRenderer skin, Mesh mesh, IReadOnlyList<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> wardrobe,
-        float neutral, Dictionary<BodyShapeRenderer, WardrobeSurface> garmentSurfaces)
+        float neutral, bool[] headBones, Dictionary<BodyShapeRenderer, WardrobeSurface> garmentSurfaces)
     {
         var triangles = SurfaceTriangles(mesh, skin.Renderer, true);
         var rest = ReadBodyShapeRest(mesh);
@@ -977,7 +1029,8 @@ internal static partial class RacesContext
             }
             if (surface != null) garments.Add((surface, toSkin));
         }
-        return new WardrobeContactInput(skinSurface, rest.Vertices, rest.Normals, skin.HeadAttachment, garments);
+        return new WardrobeContactInput(skinSurface, rest.Vertices, rest.Normals, skin.HeadAttachment,
+            WardrobeSkinMobility(mesh, headBones), garments);
 
         WardrobeSurface CaptureSurface(Mesh source, BodyShapeRest shape, bool useNativeFrame, int[] surfaceTriangles) =>
             new(surfaceTriangles, BodySurfaceAt(source, shape, useNativeFrame, neutral, neutral),
@@ -1003,6 +1056,7 @@ internal static partial class RacesContext
         var sampled = workspace.SampledSkin;
         int[] groups = null;
         Dictionary<(int First, int Last), int> edges = null;
+        float[] mobility = null;
         foreach (var (garment, toSkin) in input.Garments)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1040,6 +1094,7 @@ internal static partial class RacesContext
                     var a = triangles[index];
                     var b = triangles[index + 1];
                     var c = triangles[index + 2];
+                    if (!HasWardrobeSkinContact(input.SkinMobility, a, b, c)) continue;
                     if (!neutralGarment.Near(neutralSkin[a]) && !neutralGarment.Near(neutralSkin[b]) &&
                         !neutralGarment.Near(neutralSkin[c])) continue;
                     CheckVertex(a);
@@ -1108,6 +1163,7 @@ internal static partial class RacesContext
                     groups[index] = primary;
                 }
                 edges = BodyShapeEdges(triangles, groups, workspace.Edges);
+                mobility = WeldWardrobeSkinMobility(input.SkinMobility, groups, vertexCount);
             }
             for (var index = 0; index < vertexCount; index++)
             {
@@ -1122,11 +1178,16 @@ internal static partial class RacesContext
                 eased[first] = Mathf.Max(eased[first], correction[last] - fade);
                 eased[last] = Mathf.Max(eased[last], correction[first] - fade);
             }
-            var offsets = new Vector3[vertexCount];
+            Vector3[] offsets = null;
             for (var index = 0; index < vertexCount; index++)
             {
                 var primary = groups[index];
-                offsets[index] = -neutralNormals[primary].normalized * eased[primary];
+                var distance = eased[primary] * (mobility?[primary] ?? 1f);
+                if (distance <= 0f) continue;
+                var offset = -neutralNormals[primary].normalized * distance;
+                if (offset == Vector3.zero) continue;
+                offsets ??= new Vector3[vertexCount];
+                offsets[index] = offset;
             }
             return offsets;
         }

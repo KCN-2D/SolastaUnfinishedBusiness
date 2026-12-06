@@ -80,7 +80,12 @@ public static class GraphicsCharacterPhotoManagerPatcher
                     new CodeInstruction(OpCodes.Ldarg_0),
                     new CodeInstruction(OpCodes.Ldflda, AccessTools.Field(TargetMethod().DeclaringType, "photoParameters")),
                     new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(CustomModels),
-                        nameof(CustomModels.GetMonsterPhotoTarget))));
+                        nameof(CustomModels.GetMonsterPhotoTarget))))
+                .ReplaceCalls(AccessTools.Method(typeof(Camera), nameof(Camera.Render)),
+                    1, "GraphicsCharacterPhotoManager.RenderCharacter.MoveNext.Camera",
+                    new CodeInstruction(OpCodes.Ldarg_0),
+                    new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(PortraitsContext),
+                        nameof(PortraitsContext.RenderPhoto))));
         }
     }
 

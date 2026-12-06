@@ -7331,16 +7331,17 @@ def fair_facial_surface(reference, topology, groups, ownership, normal_limit, ra
     return reference + (offsets * factor[:, None])[groups]
 
 
-def restore_lower_face_controls(native_points, points, triangles, topology, groups, mobility, mouth, height):
+def restore_lower_face_controls(native_points, points, triangles, topology, groups, mobility, height):
     """Carry source jaw proportions through the prepared surface's subdivision."""
     count = len(native_points)
     representatives, _, _, boundary = topology
     strength = facial_surface_mobility(groups, mobility, len(representatives), boundary)[groups]
-    below_mouth = art.smooth((mouth[2] + .02 * height - points[:count, 2]) / (.43 * height))
-    amount = np.minimum(1., np.sqrt(strength[:count]) * 1.2) * below_mouth
+    # The side of the cheek carries the jawline into the face above the lip.
+    # Use the same recovery field across both areas and fade toward fixed contacts.
+    amount = art.smooth(strength[:count] / .42)
     source_offset = native_points - points[:count]
     length = np.linalg.norm(source_offset, axis=1)
-    amount *= np.minimum(1., .12 * height / np.maximum(length, 1.e-16))
+    amount *= np.minimum(1., .23 * height / np.maximum(length, 1.e-16))
     # Native UV splits can share a physical vertex with an added subdivision.
     # Give every copy the same control before transporting the field.
     controls = np.zeros((len(representatives), 3))
@@ -7361,7 +7362,7 @@ def lower_face_region(points, eyes, mouth, height):
     below_lip = art.smooth(((mouth[2] - points[:, 2]) / height - .11) / .35)
     below_eye = art.smooth(((eye_centre[2] - points[:, 2]) / height - .32) / .36)
     above_neck = art.smooth(((points[:, 2] - mouth[2]) / height + 1.25) / .45)
-    in_front = art.smooth(((mouth[1] - points[:, 1]) / height + 1.6) / .7)
+    in_front = art.smooth(((mouth[1] - points[:, 1]) / height + 1.6 + .38 * lateral) / .7)
     return np.maximum(lateral, below_lip) * below_eye * above_neck * in_front
 
 
@@ -7427,11 +7428,13 @@ def preserves_lower_face_silhouettes(before, after, height, *, front_profile=Fal
             np.max(new) <= np.max(old) + .004 * height)
 
 
-def face_subdivision_chart(native, assembled, points, movable, maximum_distance):
-    """Recover the original triangular support of the assembled UV samples."""
+def face_subdivision_chart(native, assembled, points, movable, maximum_distance, *, reference=None):
+    """Interpolate a source field on the original triangles of the assembled UV samples."""
     count = native['vertexCount']
-    chart = points.copy()
+    reference = points if reference is None else reference
+    chart = reference.copy()
     mapped = np.arange(len(points)) < count
+    distances = np.full(len(points), np.inf)
     original_uv = next((row['values'] for row in native['uv'] if row['channel'] == 0), None)
     prepared_uv = next((row['values'] for row in assembled['uv'] if row['channel'] == 0), None)
     if original_uv is None or prepared_uv is None or prepared_uv[:4 * count] != original_uv:
@@ -7443,7 +7446,6 @@ def face_subdivision_chart(native, assembled, points, movable, maximum_distance)
         added = added[(added >= count) & movable[added]]
         if not len(added):
             continue
-        triangles = triangles[np.any(movable[triangles], axis=1)]
         a, b, c = uv[triangles].transpose(1, 0, 2)
         first, second = b - a, c - a
         determinant = first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
@@ -7469,10 +7471,53 @@ def face_subdivision_chart(native, assembled, points, movable, maximum_distance)
             vertices = batch[row[best]]
             # Split UV islands can occupy the same atlas interval. Use the
             # closest support in this submesh, including previously seen slots.
-            better = ~mapped[vertices] | (distance[best] < np.linalg.norm(chart[vertices] - points[vertices], axis=1))
-            chart[vertices[better]] = candidates[best[better]]
-            mapped[vertices[better]] = True
+            better = distance[best] < distances[vertices]
+            selected = best[better]
+            vertices = vertices[better]
+            chart[vertices] = np.einsum('ij,ijk->ik', weights[selected], reference[triangles[column[selected]]])
+            distances[vertices] = distance[selected]
+            mapped[vertices] = True
     return chart, mapped
+
+
+def restore_lower_face_subdivision(native, assembled, points, restored, topology, groups, mobility, height):
+    """Bring the added cheek and jaw vertices onto the recovered native controls."""
+    count = native['vertexCount']
+    if len(points) == count:
+        return restored
+    representatives, _, _, boundary = topology
+    weights = facial_surface_mobility(groups, mobility, len(representatives), boundary)
+    movable = weights[groups] > .05
+    chart, mapped = face_subdivision_chart(native, assembled, points, movable, height * .36, reference=restored)
+    eligible = mapped & movable & (np.arange(len(points)) >= count)
+    complete = np.ones(len(representatives), dtype=bool)
+    np.logical_and.at(complete, groups, eligible)
+    displacement = chart - restored
+    shared = displacement[representatives][groups]
+    # A chart seam can have multiple UVs at one position. Move it only if
+    # all its samples agree on the recovered position.
+    np.logical_and.at(complete, groups, np.linalg.norm(displacement - shared, axis=1) < height * .008)
+    scale = art.smooth(weights[groups] / .55) * complete[groups]
+    return restored + shared * scale[:, None]
+
+
+def restore_lower_face_shading(native, assembled, points, normal, tangent, weight, height):
+    """Reconnect the recovered cheek and jaw to the source skin's shading frame."""
+    count = native['vertexCount']
+    source = np.column_stack((np.asarray(native['normals']).reshape(-1, 3),
+                              np.asarray(native['tangents']).reshape(-1, 4)))
+    reference = np.vstack((source, np.column_stack((normal[count:], tangent[count:]))))
+    basis, sampled = face_subdivision_chart(native, assembled, points, weight > 0., height * .36, reference=reference)
+    source_normal = normalise(basis[:, :3])
+    amount = weight * sampled * (np.einsum('ij,ij->i', normal, source_normal) > 0.)
+    result_normal = normalise(normal + (source_normal - normal) * amount[:, None])
+    transported = rotate_between(tangent[:, :3], normal, result_normal)
+    direction = basis[:, 3:6]
+    direction = normalise(direction - np.sum(direction * result_normal, axis=1, keepdims=True) * result_normal)
+    same_chart = (tangent[:, 3] * basis[:, 6] > .95) & (np.einsum('ij,ij->i', transported, direction) > 0.)
+    result_tangent = tangent.copy()
+    result_tangent[:, :3] = normalise(transported + (direction - transported) * (amount * same_chart)[:, None])
+    return result_normal, result_tangent
 
 
 def untangle_face_subdivisions(native, assembled, points, triangles, topology, groups, mobility, height, pose_offsets):
@@ -7627,7 +7672,8 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     socket_skin = ocular_socket_weight(assembled, skin, marks.get('eyeContactRegions', ()) or
                                      humanoid_face_contact_regions(native, skin))
     mobility *= 1. - socket_skin
-    lower_face = lower_face_region(points, eyes, mouth, height)
+    native_points = art.points(native['vertices'], transform)
+    lower_face = lower_face_region(np.concatenate((native_points, points[count:])), eyes, mouth, height)
     mobility *= lower_face
     if chin_only:
         lateral, depth, vertical = ((points - mouth) / height).T
@@ -7683,15 +7729,15 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     if chin_only:
         recovered = repaired
     else:
-        native_points = art.points(native['vertices'], transform)
-        recovered = restore_lower_face_controls(native_points, repaired, triangles, topology, groups, mobility, mouth, height)
+        recovered = restore_lower_face_controls(native_points, repaired, triangles, topology, groups, mobility, height)
+        recovered = restore_lower_face_subdivision(native, assembled, repaired, recovered, topology, groups, mobility, height)
     accepted = retain_authored_poses(recovered)
     restored = art.points(accepted[0], transform)
     restored_mm = float(np.linalg.norm(restored - repaired, axis=1).max() * 1000)
     if chin_only:
         target = fair_facial_surface(restored, topology, groups, mobility, height * .055, height * .25)
     else:
-        target = fair_facial_surface(restored, topology, groups, np.sqrt(mobility), height * .058, height * .448)
+        target = fair_facial_surface(restored, topology, groups, mobility, height * .024, height * .30)
     before = lower_face_silhouettes(restored[representatives], edges, eyes, mouth, height)
     front_before = None if chin_only else front_jaw_profiles(restored[representatives], edges, mouth, height)
     silhouette_scale = 0.
@@ -7739,6 +7785,10 @@ def fair_assembled_face(native, assembled, skin, strength, collar_vertices, *, m
     fade *= update
     edited_normal = normalise(normal + (weighted_normal - normal) * fade[:, None])
     tangent[:, :3] = rotate_between(tangent[:, :3], normal, edited_normal)
+    if not chin_only:
+        source_weight = art.smooth(shade_weight[groups] / .55) * update
+        edited_normal, tangent = restore_lower_face_shading(native, assembled, repaired, edited_normal, tangent,
+                                                           source_weight, height)
     result = copy.deepcopy(assembled)
     result['vertices'] = position.ravel().tolist()
     normal = np.where(update[:, None], edited_normal, normals).astype(np.float32)

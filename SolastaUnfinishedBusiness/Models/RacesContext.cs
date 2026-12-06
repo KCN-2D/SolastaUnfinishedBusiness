@@ -6809,7 +6809,7 @@ internal static partial class RacesContext
                 if (head < 0 || head >= bind.Length) continue;
                 var boundary = bindings.TryGetValue(skin.Renderer, out var binding) ? binding.BoundaryOverrides?.Keys : null;
                 var protectedVertices = boundary == null ? null : new HashSet<int>(boundary);
-                var key = FaceAgeKeyPrefix + "5:" + anchorFingerprint + ":" + skin.AuthoredIdentity + ":" +
+                var key = FaceAgeKeyPrefix + "6:" + anchorFingerprint + ":" + skin.AuthoredIdentity + ":" +
                           (protectedVertices == null
                               ? string.Empty
                               : string.Join(",", protectedVertices.OrderBy(vertex => vertex)));
@@ -6912,7 +6912,7 @@ internal static partial class RacesContext
             if (lipGuard == 0f || noseGuard == 0f) return default;
             var cheekHeight = Mathf.Lerp(frame.NoseHeight, 0f, .23f);
             var cheek = Bell(side, 1.12f, .56f) * Bell(y, cheekHeight, .58f);
-            var young = .065f * cheek;
+            var young = .035f * cheek;
             var tearTrough = Bell(side, .86f, .53f) * Bell(y, -.46f - .14f * side, .21f);
             var smileLevel = Mathf.InverseLerp(frame.LipHeight, frame.NoseHeight, y);
             var smileSide = Mathf.Lerp(frame.LipWidth + .13f, frame.NoseWidth + .15f, smileLevel);
@@ -6925,9 +6925,8 @@ internal static partial class RacesContext
             var outerEye = Bell(side, 1.58f, .34f) * Bell(y, -.16f - .46f * (side - 1.35f), .13f);
             var lowerCheek = Bell(side, 1.37f, .35f) * Bell(y, frame.LipHeight + .20f, .43f);
             var temple = Bell(side, 1.47f, .39f) * Bell(y, .64f, .49f);
-            var midfaceLength = Mathf.InverseLerp(.50f, 1.28f, frame.NoseHeight - frame.LipHeight);
-            var cheekVolume = Mathf.Lerp(.133f, .170f, midfaceLength);
-            var old = .052f * lowerCheek - cheekVolume * cheek - .085f * tearTrough - .082f * smileLine -
+            // Keep the age relief shallow where it crosses the cheek and mandibular contour.
+            var old = .020f * lowerCheek - .035f * cheek - .055f * tearTrough - .040f * smileLine -
                       .065f * outerEye - .045f * temple - forehead;
             return new FaceAgeProfile(area, lipGuard, noseGuard, young, old);
 
@@ -10156,7 +10155,8 @@ internal static partial class RacesContext
                 if (matching.Count == 0) continue;
                 // The game recreates identical meshes while refreshing appearance. Reuse the
                 // clearance for the same geometry, material slots and relative bind transforms.
-                var key = WardrobeClearanceKey(skin, source, matching, neutral, preview);
+                var headBones = WardrobeHeadBones(skin.Renderer);
+                var key = WardrobeClearanceKey(skin, source, matching, neutral, preview, headBones);
                 var data = CharacterModelPresentation.ExistingSourceData(_wardrobeFitKeys, key);
                 if (data == null)
                 {
@@ -10166,7 +10166,8 @@ internal static partial class RacesContext
                     if (completed == null || !completed.TryGetValue(key, out var fit))
                     {
                         if (!pending.ContainsKey(key))
-                            pending.Add(key, CaptureWardrobeContact(skin, source, matching, neutral, garmentSurfaces ??= []));
+                            pending.Add(key, CaptureWardrobeContact(skin, source, matching, neutral, headBones,
+                                garmentSurfaces ??= []));
                         dependencies.Add(skin.Source);
                         foreach (var entry in matching) dependencies.Add(entry.Row.Source);
                         continue;
@@ -10212,15 +10213,20 @@ internal static partial class RacesContext
         }
 
         private static string WardrobeClearanceKey(BodyShapeRenderer skin, Mesh source,
-            List<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> matching, float neutral, bool preview)
+            List<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> matching, float neutral, bool preview,
+            bool[] headBones)
         {
             using var text = new System.IO.StringWriter(System.Globalization.CultureInfo.InvariantCulture);
             if (preview) text.Write(PreviewWardrobeContactKeyPrefix);
-            text.Write("wardrobe-clearance:3:");
+            text.Write("wardrobe-clearance:4:");
             using var writer = new JsonTextWriter(text);
             writer.WriteStartArray();
             writer.WriteValue(neutral);
             writer.WriteValue(skin.HeadAttachment);
+            writer.WriteStartArray();
+            if (headBones != null)
+                foreach (var head in headBones) writer.WriteValue(head);
+            writer.WriteEndArray();
             writer.WriteValue(source.name);
             var bounds = source.bounds;
             WriteVector(bounds.center);

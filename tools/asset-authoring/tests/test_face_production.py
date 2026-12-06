@@ -152,7 +152,7 @@ class FaceProductionContracts(unittest.TestCase):
 
     def test_jaw_proportion_recovery_moves_the_subdivision_with_native_controls(self):
         surface, art = build.source_owner()
-        x, z = np.meshgrid(np.linspace(-.02, .02, 5), np.linspace(-.055, -.015, 5))
+        x, z = np.meshgrid(np.linspace(-.02, .02, 5), [-.055, -.045, -.035, .005, .015])
         native = np.column_stack((x.ravel(), np.full(x.size, -.02), z.ravel()))
         count = len(native)
         triangles = []
@@ -168,7 +168,7 @@ class FaceProductionContracts(unittest.TestCase):
                         triangles.append(face)
         triangles = np.asarray(triangles)
         prepared = native.copy()
-        prepared[[11, 12, 13], 1] += .004
+        prepared[[11, 12, 13, 16], 1] += .004
         prepared = np.vstack((prepared, prepared[[11, 12]].mean(axis=0)))
         groups = art.weld_groups(prepared)
         topology = surface.facial_surface_topology(triangles, groups)
@@ -176,11 +176,36 @@ class FaceProductionContracts(unittest.TestCase):
         mobility[13] = 0.
 
         corrected = surface.restore_lower_face_controls(native, prepared, triangles, topology, groups,
-                                                          mobility, np.zeros(3), .06)
+                                                          mobility, .06)
 
-        np.testing.assert_allclose(corrected[[11, 12]], native[[11, 12]], atol=1.e-10)
+        np.testing.assert_allclose(corrected[[11, 12, 16]], native[[11, 12, 16]], atol=1.e-10)
         self.assertLess(corrected[count, 1], prepared[count, 1] - .001)
         np.testing.assert_array_equal(corrected[[0, 13, 24]], prepared[[0, 13, 24]])
+
+    def test_recovered_cheek_reprojects_recessed_subdivision_to_native_controls(self):
+        surface, art = build.source_owner()
+        points = np.array([[0., 0., 0.], [.02, 0., 0.], [0., .02, 0.], [.007, .007, -.006]])
+        triangles = np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3]])
+        uv = [0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0.]
+        native = dict(vertexCount=3, uv=[dict(channel=0, values=uv)], subMeshes=[[0, 1, 2]])
+        authored = dict(uv=[dict(channel=0, values=uv + [.35, .35, 0., 0.])],
+                        subMeshes=[triangles.ravel().tolist()])
+        groups = art.weld_groups(points)
+        topology = surface.facial_surface_topology(triangles, groups)
+        recovered = surface.restore_lower_face_subdivision(native, authored, points, points, topology, groups,
+                                                            np.ones(len(points)), .06)
+        np.testing.assert_array_equal(recovered[:3], points[:3])
+        np.testing.assert_allclose(recovered[3], [.007, .007, 0.], atol=1.e-10)
+
+        native.update(normals=[0., 0., 1.] * 3, tangents=[1., 0., 0., 1.] * 3)
+        normals = np.tile([0., .6, .8], (len(points), 1))
+        tangents = np.tile([1., 0., 0., 1.], (len(points), 1))
+        weight = np.array([0., 0., 0., 1.])
+        recovered_normals, recovered_tangents = surface.restore_lower_face_shading(
+            native, authored, points, normals, tangents, weight, .06)
+        np.testing.assert_array_equal(recovered_normals[:3], normals[:3])
+        np.testing.assert_array_equal(recovered_normals[3], [0., 0., 1.])
+        np.testing.assert_array_equal(recovered_tangents, tangents)
 
     def test_character_scene_header_accepts_blender_compression(self):
         from compression import zstd

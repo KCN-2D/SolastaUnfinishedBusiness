@@ -219,7 +219,7 @@ HeadはLOD0を先に生成し、その`Coefficient.json`のpath/SHAをLOD1/2の�
 
 採用するカスタムキャラクターモデル資源を変更したときは、実ゲームで確認したモデルパックをGitHub Releasesへ公開し、MODに同梱するmanifestと配布パック一覧を同じ版へ更新します。
 
-配布パック一覧と候補manifestをMOD同梱先へ反映し、正式ビルドと実ゲーム検証を行います。`release_resources.py stage --native-result <Result.json>`はその検証結果を照合し、未転送の分割ZIPを1本ずつ作ってGitHubの下書きへ転送します。GitHub上のSHA256が一致すると作業先のZIPを解放します。配布タグをプッシュした後、`publish --commit <コミットSHA> --native-result <Result.json>`でタグ先の同梱ファイル、下書き、実ゲームの全bundle照合記録を検査します。公開してすべてのダウンロードURLを確認した後、旧版のモデル配信を削除します。
+配布パック一覧と候補manifestをMOD同梱先へ反映し、正式ビルドと実ゲーム検証を行います。`release_resources.py stage --native-result <Result.json>`はその検証結果を照合し、未転送の分割ZIPを1本ずつ作ってGitHubの下書きへ転送します。GitHub上のSHA256が一致すると作業先のZIPを解放します。配布タグをプッシュした後、`publish --commit <コミットSHA> --native-result <Result.json>`でタグ先の同梱ファイル、下書き、実ゲームの全bundle照合記録を検査します。公開してすべてのダウンロードURLを確認した後、旧版のモデル配信を削除します。旧版も配信を続ける場合は`publish`に`--keep-older`を付けます。
 
 `package-resources`は、manifestに載るbundleを分割ZIPにまとめ、`CharacterModels.packs.json`と公開設定の`CharacterModels.release.json`を作成します。
 

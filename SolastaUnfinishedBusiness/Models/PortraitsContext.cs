@@ -16,10 +16,10 @@ public static class PortraitsContext
     private static readonly ConditionalWeakTable<CharacterViewport, Transform> ViewportFramingTargets = new();
     private static readonly ConditionalWeakTable<GraphicsCharacter, HashSet<Component>> ViewportClothResets = new();
     private const float PortraitShadowStrength = .38f;
-    private static ConditionalWeakTable<CharacterViewport, List<Light>> _viewportLights = new();
-    private static readonly Dictionary<Light, ViewportShadow> ViewportShadows = [];
+    private static ConditionalWeakTable<CharacterViewport, PortraitLighting> _viewportLights = new();
+    private static readonly Dictionary<Light, PortraitShadow> PortraitShadows = [];
 
-    private sealed class ViewportShadow(Light light, LightShadows shadows, float strength)
+    private sealed class PortraitShadow(Light light, LightShadows shadows, float strength)
     {
         private readonly LightShadows _originalShadows = light.shadows;
         private readonly float _originalStrength = light.shadowStrength;
@@ -40,63 +40,85 @@ public static class PortraitsContext
         }
     }
 
+    private sealed class PortraitLighting : IDisposable
+    {
+        private readonly List<Light> _adjusted = [];
+
+        internal PortraitLighting(Transform rig, Camera camera)
+        {
+            var lights = rig.GetComponentsInChildren<Light>();
+            var cameraMask = camera.cullingMask;
+            var directionalMask = 0;
+            foreach (var light in lights)
+                if (light.enabled && light.type == LightType.Directional && light.shadows != LightShadows.None)
+                    directionalMask |= light.cullingMask;
+
+            foreach (var light in lights)
+            {
+                var mask = light.cullingMask & cameraMask;
+                if (!light.enabled || mask == 0) continue;
+                if (PortraitShadows.TryGetValue(light, out var state))
+                {
+                    state.Owners++;
+                }
+                else
+                {
+                    if (light.shadows == LightShadows.None) continue;
+                    if (light.type == LightType.Point && (mask & directionalMask) == mask)
+                        state = new PortraitShadow(light, LightShadows.None, light.shadowStrength);
+                    else if (light.type == LightType.Directional && light.shadowStrength > PortraitShadowStrength)
+                        state = new PortraitShadow(light, light.shadows, PortraitShadowStrength);
+                    else continue;
+
+                    // The key light supplies contact shadows. A nearby point fill can cast opaque bands across the face.
+                    PortraitShadows.Add(light, state);
+                    state.Apply(light);
+                }
+                _adjusted.Add(light);
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (var light in _adjusted)
+            {
+                if (!PortraitShadows.TryGetValue(light, out var state) || --state.Owners != 0) continue;
+                state.Restore(light);
+                PortraitShadows.Remove(light);
+            }
+            _adjusted.Clear();
+        }
+    }
+
     internal static void BindViewportLighting(CharacterViewport viewport)
     {
         ReleaseViewportLighting(viewport);
         var rig = viewport.portraitLighting;
         var camera = viewport.portraitCamera;
-        if (!rig || !camera) return;
-
-        var lights = rig.GetComponentsInChildren<Light>();
-        var directionalMask = 0;
-        foreach (var light in lights)
-            if (light.enabled && light.type == LightType.Directional && light.shadows != LightShadows.None)
-                directionalMask |= light.cullingMask;
-
-        var adjusted = new List<Light>();
-        foreach (var light in lights)
-        {
-            var mask = light.cullingMask & camera.cullingMask;
-            if (!light.enabled || mask == 0) continue;
-            if (ViewportShadows.TryGetValue(light, out var state))
-                state.Owners++;
-            else
-            {
-                if (light.shadows == LightShadows.None) continue;
-                if (light.type == LightType.Point && (mask & directionalMask) == mask)
-                    state = new ViewportShadow(light, LightShadows.None, light.shadowStrength);
-                else if (light.type == LightType.Directional && light.shadowStrength > PortraitShadowStrength)
-                {
-                    // A close-up key light should shade the face without producing opaque self-shadows.
-                    state = new ViewportShadow(light, light.shadows, PortraitShadowStrength);
-                }
-                else continue;
-                ViewportShadows.Add(light, state);
-                state.Apply(light);
-            }
-            adjusted.Add(light);
-        }
-        if (adjusted.Count != 0) _viewportLights.Add(viewport, adjusted);
+        if (rig && camera) _viewportLights.Add(viewport, new PortraitLighting(rig, camera));
     }
 
     internal static void ReleaseViewportLighting(CharacterViewport viewport)
     {
-        if (!_viewportLights.TryGetValue(viewport, out var adjusted)) return;
+        if (!_viewportLights.TryGetValue(viewport, out var lighting)) return;
         _viewportLights.Remove(viewport);
-        foreach (var light in adjusted)
-        {
-            var state = ViewportShadows[light];
-            if (--state.Owners != 0) continue;
-            state.Restore(light);
-            ViewportShadows.Remove(light);
-        }
+        lighting.Dispose();
     }
 
     internal static void RestoreViewportLighting()
     {
-        foreach (var pair in ViewportShadows) pair.Value.Restore(pair.Key);
-        ViewportShadows.Clear();
-        _viewportLights = new ConditionalWeakTable<CharacterViewport, List<Light>>();
+        foreach (var pair in PortraitShadows) pair.Value.Restore(pair.Key);
+        PortraitShadows.Clear();
+        _viewportLights = new ConditionalWeakTable<CharacterViewport, PortraitLighting>();
+    }
+
+    internal static void RenderPhoto(Camera camera, IEnumerator request)
+    {
+        var rig = RenderRequests.TryGetValue(request, out var render) && render.Manager
+            ? render.Manager.PortraitLightingRoots[(int)CharacterViewport.Mode.Photo]
+            : null;
+        using var lighting = rig && camera ? new PortraitLighting(rig, camera) : null;
+        camera.Render();
     }
 
     internal static void PrepareViewportClothForRotation(GraphicsCharacter graphics)
