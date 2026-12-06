@@ -580,6 +580,10 @@ try {
                 $retentionReasons[$run.path]='latest-per-case'
             }
         }
+        $latestStorageCleanup = $runs | Where-Object {
+            $_.caseId -ceq '@ToolStorage' -and (Get-GtStorageCleanupCompletedUtc $_.result)
+        } | Sort-Object completed,path -Descending | Select-Object -First 1
+        if ($latestStorageCleanup) { $retentionReasons[$latestStorageCleanup.path]='latest-workspace-cleanup' }
         foreach ($run in $runs) {
             if ($run.path -eq $root) { $retentionReasons[$run.path]='cleanup-report-directory' }
             elseif (Test-Preserved $run.path) { $retentionReasons[$run.path]='explicit-preservation' }

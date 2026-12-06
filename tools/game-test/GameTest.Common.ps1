@@ -1415,9 +1415,11 @@ function Test-GtStorageCleanupCurrent($Cached, [string]$WrapperPath, [object[]]$
 }
 
 function Get-GtStorageCleanupCompletedUtc($Cleanup) {
-    if (-not $Cleanup.applied -or -not $Cleanup.completedUtc) { return }
+    if (-not $Cleanup -or -not $Cleanup.PSObject.Properties['applied'] -or -not $Cleanup.applied -or
+        -not $Cleanup.PSObject.Properties['completedUtc'] -or -not $Cleanup.completedUtc) { return }
     if ($Cleanup.status -ceq 'PASS') { return $Cleanup.completedUtc }
-    if ($Cleanup.status -cne 'INCOMPLETE' -or $Cleanup.resourceLifecycle.status -cne 'references-closed-payloads-planned' -or
+    if ($Cleanup.status -cne 'INCOMPLETE' -or -not $Cleanup.PSObject.Properties['resourceLifecycle'] -or
+        -not $Cleanup.resourceLifecycle -or $Cleanup.resourceLifecycle.status -cne 'references-closed-payloads-planned' -or
         -not $Cleanup.PSObject.Properties['assemblyReceiptLifecycle'] -or $Cleanup.assemblyReceiptLifecycle.status -cne 'planned') {
         return
     }

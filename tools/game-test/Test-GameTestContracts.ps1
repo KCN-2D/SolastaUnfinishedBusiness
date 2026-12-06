@@ -1924,6 +1924,25 @@ function Get-VerificationProcessState {
         Add-StorageCheck 'tool cleanup retains references incomplete ownership and unknown payloads' ([IO.Directory]::Exists($protectedAudit) -and [IO.Directory]::Exists($protectedEmpty) -and [IO.File]::Exists($incompletePath) -and [IO.File]::Exists((Join-Path $toolRoot 'unowned/payload.bin')))
         Add-StorageCheck 'storage reports retire with owned assembly receipts and keep unknown payloads' (-not [IO.Directory]::Exists($storageRuns[0]) -and [IO.File]::Exists((Join-Path $storageRuns[1] 'AssemblyReceipts-unknown.json')))
         Add-StorageCheck 'tool diagnostics survive deletion with original identity hashes' (@($toolApplied.retiredRuns|Where-Object {$_.kind -eq 'tool' -and $_.identitySha256 -match '^[a-f0-9]{64}$'}).Count -eq 3)
+        $storageRoot = Join-Path $script:GameTestArtifactRoot 'WorkspaceCleanupReceipts'
+        foreach ($fixture in @(
+            @{name='older-cleanup';days=3;applied=$true},
+            @{name='current-cleanup';days=2;applied=$true},
+            @{name='newer-preview';days=1;applied=$false}
+        )) {
+            $receiptDirectory = Join-Path $storageRoot $fixture.name
+            [void][IO.Directory]::CreateDirectory($receiptDirectory)
+            Write-GtJson (Join-Path $receiptDirectory 'Directory.json') @{schemaVersion=1;layout='GameTest';requestedName='ToolStorage';directory=$receiptDirectory}
+            $date = [datetime]::UtcNow.AddDays(-$fixture.days)
+            Write-GtJson (Join-Path $receiptDirectory 'Result.json') @{schemaVersion=1;kind='tool-storage';evidenceDirectory=$receiptDirectory;
+                status='PASS';applied=$fixture.applied;startedUtc=$date.AddMinutes(-1).ToString('O');completedUtc=$date.ToString('O')}
+        }
+        $storagePrune = Invoke-StorageCleanup $storageRoot -Prune -Apply -Options @{MaxRetainedBytes=1;KeepLatestPerCase=0}
+        Add-StorageCheck 'budget cleanup retains the newest applied workspace receipt even after a newer preview' (
+            [IO.File]::Exists((Join-Path $storageRoot 'current-cleanup/Result.json')) -and
+            -not [IO.Directory]::Exists((Join-Path $storageRoot 'older-cleanup')) -and
+            -not [IO.Directory]::Exists((Join-Path $storageRoot 'newer-preview')) -and
+            @($storagePrune.retainedDirectories | Where-Object reason -ceq 'latest-workspace-cleanup').Count -eq 1)
         $lateAudit=Join-Path $toolRoot 'late-file'
         Set-StorageQueryMutation (Join-Path $lateAudit 'new.txt') @{new='consumer'} 1
         try {

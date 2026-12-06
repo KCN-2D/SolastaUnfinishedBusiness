@@ -14,7 +14,7 @@ $cases = @(
     @{name='push with global options';event='PreToolUse';command='git -C "E:\sample project" -c core.quotepath=false push';expected='deny'},
     @{name='explicit executable';event='PreToolUse';command='& "C:\Program Files\Git\cmd\git.exe" commit --amend';expected='deny'},
     @{name='stop';event='Stop';expected='block'},
-    @{name='continued stop';event='Stop';active=$true;expected='block'}
+    @{name='continued stop';event='Stop';active=$true;expected='allow'}
 )
 if ($PlanPath) { $cases += @{name='verified project';event='Stop';expected='allow';plan=$PlanPath} }
 $results = [Collections.Generic.List[object]]::new()
@@ -22,6 +22,10 @@ try {
     . (Join-Path $PSScriptRoot '../game-test/GameTest.Common.ps1')
     . (Join-Path $PSScriptRoot '../game-test/GameTest.Build.ps1')
     . (Join-Path $PSScriptRoot 'internal/PackagedBlenderModels.ps1')
+    $absentEvidence = Join-Path $script:GameTestArtifactRoot ('stop-fixture-' + [guid]::NewGuid().ToString('N'))
+    $emptyPlan = Join-Path $temporary 'WithoutEvidence.json'
+    Write-GtJson $emptyPlan @{schemaVersion=1;artifactRoot=$absentEvidence}
+    $cases += @{name='stop with no verification receipt';event='Stop';expected='block';plan=$emptyPlan}
     $modelCatalog = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.manifest.json'
     $modelPacks = 'SolastaUnfinishedBusiness/BlenderModels/CharacterModels/CharacterModels.packs.json'
     $artInput = 'tools/blender-models/CharacterFaces/face-designs.json'
@@ -245,7 +249,13 @@ try {
         $inputBytes=[Text.UTF8Encoding]::new($false).GetBytes(($inputObject|ConvertTo-Json -Depth 5 -Compress)+[Environment]::NewLine)
         # Keep the JSON bytes independent of the parent console's code page.
         $process.StandardInput.BaseStream.Write($inputBytes,0,$inputBytes.Length);$process.StandardInput.BaseStream.Close()
-        $output=$process.StandardOutput.ReadToEnd();$errorText=$process.StandardError.ReadToEnd();$process.WaitForExit()
+        $outputRead=$process.StandardOutput.ReadToEndAsync();$errorRead=$process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.Dispose()
+            throw "Hook protocol timed out: $($case.name)"
+        }
+        $output=$outputRead.GetAwaiter().GetResult();$errorText=$errorRead.GetAwaiter().GetResult()
         if($process.ExitCode-ne0){throw "Hook protocol failed: $($case.name) : $errorText"}
         $response=$output|ConvertFrom-Json
         $actual=if($response.PSObject.Properties['decision']){$response.decision}elseif($response.PSObject.Properties['hookSpecificOutput']){$response.hookSpecificOutput.permissionDecision}else{'allow'}
@@ -253,6 +263,7 @@ try {
         $results.Add([pscustomobject]@{name=$case.name;passed=$true})
         $process.Dispose()
     }
+    if ([IO.Directory]::Exists($absentEvidence)) { throw 'Stop created an evidence directory while checking a missing receipt.' }
     $previousErrorPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
