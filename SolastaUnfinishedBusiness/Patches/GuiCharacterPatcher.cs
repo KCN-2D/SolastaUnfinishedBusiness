@@ -655,11 +655,12 @@ public static class GuiCharacterPatcher
             System.Action response,
             bool __state)
         {
-            if (!__state)
-            {
-                PortraitsContext.ChangePortrait(__instance, portraitImage);
+            if (__state) return;
+
+            if (__instance.RulesetCharacterMonster != null)
                 PortraitsContext.BindNpcPortrait(__instance, portraitImage, portraitGroup, portraitBack, response);
-            }
+            else
+                PortraitsContext.ChangePortrait(__instance, portraitImage);
         }
     }
 

@@ -5505,7 +5505,7 @@ internal static partial class RacesContext
         }
     }
 
-    private sealed class CharacterModelPresentation : MonoBehaviour
+    private sealed partial class CharacterModelPresentation : MonoBehaviour
     {
         private const long MaximumUnusedDerivedBytes = 64L * 1024 * 1024;
         private const int MaximumUnusedDerivedEntries = 256;
@@ -5529,7 +5529,9 @@ internal static partial class RacesContext
                 : key.StartsWith(FaceAgeKeyPrefix, StringComparison.Ordinal) ||
                   key.StartsWith(NoseSurfaceKeyPrefix, StringComparison.Ordinal)
                     ? _unusedFaceData
-                    : _unusedDerivedData;
+                    : key.StartsWith(PreviewWardrobeContactKeyPrefix, StringComparison.Ordinal)
+                        ? _unusedPreviewWardrobeData
+                        : _unusedDerivedData;
             internal int Owners;
             internal LinkedListNode<string> Unused;
         }
@@ -5539,6 +5541,8 @@ internal static partial class RacesContext
             new(MaximumUnusedDerivedBytes / 4, MaximumUnusedDerivedEntries / 4);
         private static readonly UnusedDerivedData _unusedFaceData =
             new(MaximumUnusedDerivedBytes / 8, MaximumUnusedDerivedEntries / 8);
+        private static readonly UnusedDerivedData _unusedPreviewWardrobeData =
+            new(MaximumUnusedDerivedBytes / 2, MaximumUnusedDerivedEntries / 2);
         private static long _unusedDerivedBytes;
         private UnityEngine.Object[] RetainDerivedData(string key, Func<UnityEngine.Object[]> create) =>
             RetainSourceData(_derivedKeys, key, create, null);
@@ -5591,19 +5595,22 @@ internal static partial class RacesContext
         }
         internal static void ClearUnusedDerivedData()
         {
-            foreach (var pool in new[] { _unusedDerivedData, _unusedGroomData, _unusedFaceData })
+            foreach (var pool in new[] { _unusedDerivedData, _unusedGroomData, _unusedFaceData, _unusedPreviewWardrobeData })
                 while (pool.Keys.First != null) DestroyUnusedDerivedData(pool.Keys.First.Value);
         }
         private static void TrimUnusedDerivedData()
         {
-            while (_unusedDerivedData.Keys.Count + _unusedGroomData.Keys.Count + _unusedFaceData.Keys.Count >
+            while (_unusedDerivedData.Keys.Count + _unusedGroomData.Keys.Count + _unusedFaceData.Keys.Count +
+                   _unusedPreviewWardrobeData.Keys.Count >
                    MaximumUnusedDerivedEntries ||
                    _unusedDerivedBytes > MaximumUnusedDerivedBytes)
             {
                 // The editor and its portrait release these results between adjacent selections.
                 var oldest = _unusedGroomData.ExceedsPreferredSize ? _unusedGroomData.Keys.First
                     : _unusedFaceData.ExceedsPreferredSize ? _unusedFaceData.Keys.First
-                    : _unusedDerivedData.Keys.First ?? _unusedFaceData.Keys.First ?? _unusedGroomData.Keys.First;
+                    : _unusedPreviewWardrobeData.ExceedsPreferredSize ? _unusedPreviewWardrobeData.Keys.First
+                    : _unusedDerivedData.Keys.First ?? _unusedPreviewWardrobeData.Keys.First ??
+                      _unusedFaceData.Keys.First ?? _unusedGroomData.Keys.First;
                 DestroyUnusedDerivedData(oldest.Value);
             }
         }
@@ -6316,16 +6323,14 @@ internal static partial class RacesContext
         private AppearanceFit _appearanceFit;
 
         private sealed class AppearanceFit(
-            Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> bindings,
-            List<(CharacterModelSkin Skin, string Key)> grooms = null,
-            bool jointsPending = false)
+            Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> bindings)
         {
             internal readonly Dictionary<SkinnedMeshRenderer, CustomModels.SkinMeshSource.SurfaceBinding> Bindings = bindings;
-            internal List<(CharacterModelSkin Skin, string Key)> Grooms { get; private set; } = grooms;
+            internal List<(CharacterModelSkin Skin, string Key)> Grooms { get; private set; }
             internal Dictionary<SkinnedMeshRenderer, string[]> FaceExpressions { get; private set; }
             internal CustomModels.SkinMeshSource.SourceGraph PreparedGraph { get; private set; }
             internal bool FaceAgePrepared { get; private set; }
-            internal bool JointsPending { get; private set; } = jointsPending;
+            internal bool JointsPending { get; private set; } = true;
             internal int PreparedFrame { get; private set; } = Time.frameCount;
 
             internal void CompleteJointPreparation()
@@ -6372,6 +6377,7 @@ internal static partial class RacesContext
                                          _groomContactWork.All(pair => _derivedData.ContainsKey(pair.Key) ||
                                              pair.Value.Result.IsCompleted && !pair.Value.CanPrepare);
         private bool AppearanceFitReady => _appearanceFit is { } fit && fit.PreparedFrame != Time.frameCount &&
+                                           _equipmentContactWork is not { Result.IsCompleted: false } &&
                                            (fit.PreparedGraph != null || fit.Grooms == null ||
                                             !fit.FaceAgePrepared && UsesStagedAppearanceFit(_graphics) ||
                                             !HasPendingGroomFit || GroomContactReady);
@@ -6605,7 +6611,7 @@ internal static partial class RacesContext
             }
             foreach (var groom in _skins)
             {
-                if (!grooms.TryGetValue(groom.Renderer, out var beard) ||
+                if (!grooms.TryGetValue(groom.Renderer, out var beard) || groom.Renderer.forceRenderingOff ||
                     bindings.ContainsKey(groom.Renderer)) continue;
                 var head = faces.Keys.FirstOrDefault(skin => SharesDetailLevel(levels, skin.Renderer, groom.Renderer));
                 if (head == null) continue;
@@ -6650,10 +6656,14 @@ internal static partial class RacesContext
                     ? BeardContactPalette(poses, groomBones, head.Authored.bindposes, head.Renderer.bones, toSkin)
                     : null;
                 var protectScalpCover = !beard && inheritFit && primaryGrooms.Count > 0;
-                var revision = beard ? 42 : protectScalpCover ? 51 : 49;
+                var revision = beard ? 42 : protectScalpCover ? 54 : 49;
+                var headChannel = NativeBodyShapeFrame(head.Renderer.sharedMesh);
+                var headMuscle = headChannel >= 0 ? head.Renderer.GetBlendShapeWeight(headChannel) : 0f;
+                if (!BodyShapeFinite(headMuscle)) headMuscle = 0f;
                 var originalCloth = clothRoots == null ? null : groom.Source.Original;
                 var key = $"{GroomContactKeyPrefix}{revision}:{groom.AuthoredIdentity}:" +
                           $"{head.AuthoredIdentity}:{reference.Source}:{groomIndex}:{channels}:{beard}:{anchors}:{cutout.Key}:" +
+                          FormattableString.Invariant($"{headMuscle:R}:") +
                           (originalCloth ? groom.Fingerprint + ":" : string.Empty) +
                           (palette == null ? string.Empty : string.Join(",", palette));
                 Mesh fitted;
@@ -6684,7 +6694,8 @@ internal static partial class RacesContext
                     {
                         var rest = ReadBodyShapeRest(head.Authored);
                         var triangles = SurfaceTriangles(head.Authored, head.Renderer, true);
-                        contactInput = (rest, new Lazy<ContactSurface>(() => new ContactSurface(rest.Vertices, triangles,
+                        var points = BodySurfaceAt(head.Authored, rest, headMuscle != 0f, headMuscle, headMuscle);
+                        contactInput = (rest, new Lazy<ContactSurface>(() => new ContactSurface(points, triangles,
                             GroomContactReach)));
                         surfaces.Add(head, contactInput);
                     }
@@ -7071,6 +7082,7 @@ internal static partial class RacesContext
                     bindings = ready.Bindings;
                     if (ready.JointsPending)
                     {
+                        if (!PrepareAppearanceContacts(graphics, jointLods)) return;
                         PrepareJoints(graphics, bindings, jointLods);
                         ready.CompleteJointPreparation();
                         return;
@@ -7134,25 +7146,16 @@ internal static partial class RacesContext
                     foreach (var skin in _skins.Where(skin => skin.ChangesSource))
                         if (_catalog?.Binding(skin.Source.Original, skin.Fingerprint) is { } binding)
                             bindings.Add(skin.Renderer, binding);
-                    if (staged)
+                    if (staged || jointLods != null)
                     {
-                        // Let the factory finish the native actor before taking a slice for custom surfaces.
+                        // Retain the native parts while measuring and publishing the complete fit.
                         HoldAppearancePreview(graphics);
                         _jointLods = jointLods;
-                        _appearanceFit = new AppearanceFit(bindings, jointsPending: true);
+                        _appearanceFit = new AppearanceFit(bindings);
                         return;
                     }
                     PrepareJoints(graphics, bindings, jointLods);
-                    var deferred = jointRenderers != null && graphics.CharacterType == GraphicsCharacterDefinitions.CharacterType.Photo
-                        ? new List<(CharacterModelSkin Skin, string Key)>()
-                        : null;
-                    PrepareFaceAndGroomFit(graphics, jointLods ?? SkinJointLods(graphics), bindings, deferred);
-                    if (deferred is { Count: > 0 })
-                    {
-                        _jointLods = jointLods;
-                        _appearanceFit = new AppearanceFit(bindings, deferred);
-                        return;
-                    }
+                    PrepareFaceAndGroomFit(graphics, SkinJointLods(graphics), bindings);
                 }
                 var graph = publishingFit?.PreparedGraph;
                 if (graph == null)
@@ -7416,6 +7419,15 @@ internal static partial class RacesContext
                     RefreshCharacterModels(_graphics);
                     return;
                 }
+                if (IsPreparingAppearanceFit)
+                {
+                    // The prepared meshes are still private. Let Refresh publish the
+                    // complete graph once its contact work has finished.
+                    _suspended = false;
+                    _busy = false;
+                    RefreshCharacterModels(_graphics);
+                    return;
+                }
                 _sourceGraph?.Apply();
                 foreach (var skin in _skins) skin.Apply(_sourceGraph?.Installed);
                 _suspended = false;
@@ -7444,6 +7456,7 @@ internal static partial class RacesContext
             _awaitingNativeParts = false;
             _wardrobeRequestedFrame = -1;
             _appearanceFit = null;
+            CancelEquipmentContact();
             _suspended = false;
             if (preserveGroom) _groomWardrobe.DetachGroom();
             else
@@ -7629,6 +7642,16 @@ internal static partial class RacesContext
             if (donors.Length == 0) continue;
             result.UnionWith(receivers);
             result.UnionWith(donors);
+        }
+        if (graphics is GraphicsCharacterHero or GraphicsCharacterMonster { HumanoidMonsterPresentationDefinition: not null })
+        {
+            var armor = CharacterModelArmorRenderers(graphics).ToArray();
+            if (armor.Length != 0)
+            {
+                result.UnionWith(armor);
+                foreach (var part in new[] { BodyPart.Head, BodyPart.Body, BodyPart.Forearms, BodyPart.Hands, BodyPart.Feet })
+                    result.UnionWith(CharacterSkinPartRenderers(graphics, part));
+            }
         }
         if (LowerDetailRenderers(CompleteModelPortraitLod(graphics)) is { } lowerDetail)
             result.RemoveWhere(lowerDetail.Contains);
@@ -10106,6 +10129,7 @@ internal static partial class RacesContext
             var garments = new Dictionary<BodyShapeRenderer, (Mesh Mesh, BodyShapeRest RestShape, Transform[] Bones)>();
             Dictionary<BodyShapeRenderer, WardrobeSurface> garmentSurfaces = null;
             var levels = SkinJointLods(graphics);
+            var preview = UsesStagedAppearanceFit(graphics);
             foreach (var skin in rows)
             {
                 if (skin.Identity && !skin.HeadAttachment || skin.Source.ClothOwner ||
@@ -10132,7 +10156,7 @@ internal static partial class RacesContext
                 if (matching.Count == 0) continue;
                 // The game recreates identical meshes while refreshing appearance. Reuse the
                 // clearance for the same geometry, material slots and relative bind transforms.
-                var key = WardrobeClearanceKey(skin, source, matching, neutral);
+                var key = WardrobeClearanceKey(skin, source, matching, neutral, preview);
                 var data = CharacterModelPresentation.ExistingSourceData(_wardrobeFitKeys, key);
                 if (data == null)
                 {
@@ -10188,9 +10212,10 @@ internal static partial class RacesContext
         }
 
         private static string WardrobeClearanceKey(BodyShapeRenderer skin, Mesh source,
-            List<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> matching, float neutral)
+            List<(BodyShapeRenderer Row, Mesh Mesh, Matrix4x4 ToSkin)> matching, float neutral, bool preview)
         {
             using var text = new System.IO.StringWriter(System.Globalization.CultureInfo.InvariantCulture);
+            if (preview) text.Write(PreviewWardrobeContactKeyPrefix);
             text.Write("wardrobe-clearance:3:");
             using var writer = new JsonTextWriter(text);
             writer.WriteStartArray();

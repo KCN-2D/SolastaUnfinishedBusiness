@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 using SolastaUnfinishedBusiness.CustomUI;
 using UnityEngine;
 using static GraphicsCharacterDefinitions;
@@ -12,6 +13,7 @@ namespace SolastaUnfinishedBusiness.Models;
 internal static partial class RacesContext
 {
     private static readonly SemaphoreSlim SurfaceContactWorkers = new(2, 2);
+    private const string PreviewWardrobeContactKeyPrefix = "wardrobe-preview:";
 
     private static int[] SurfaceTriangles(Mesh mesh, SkinnedMeshRenderer renderer, bool skin) =>
         ReadSurfaceTriangles(mesh, SurfaceSubMeshes(mesh, renderer, skin));
@@ -320,6 +322,625 @@ internal static partial class RacesContext
 
     private const float WardrobeClearance = .0008f;
     private const float WardrobeReach = .024f;
+    private const float EquipmentContactReach = .032f;
+
+    private static IEnumerable<SkinnedMeshRenderer> CharacterModelArmorRenderers(GraphicsCharacter graphics) =>
+        (graphics.ArmorSkinnedMeshRenderersPerBodySlot ?? [])
+        .Where(slot => slot != null)
+        .SelectMany(slot => slot)
+        .Where(renderer => renderer && renderer.sharedMesh &&
+                           EquipmentSubMeshes(renderer.sharedMesh, renderer).Length != 0)
+        .Distinct();
+
+    private static int[] EquipmentSubMeshes(Mesh mesh, SkinnedMeshRenderer renderer)
+    {
+        var materials = renderer.sharedMaterials;
+        return Enumerable.Range(0, Math.Min(mesh.subMeshCount, materials.Length))
+            .Where(slot => materials[slot] is { } material && material && material.shader &&
+                           (material.shader.name == "Custom/CharacterArmor" ||
+                            !IsJointSkinMaterial(material) && material.renderQueue < (int)UnityEngine.Rendering.RenderQueue.Transparent))
+            .ToArray();
+    }
+
+    private static string EquipmentDetailFamily(SkinnedMeshRenderer renderer)
+    {
+        var name = renderer.name;
+        var suffix = name.LastIndexOf("_LOD", StringComparison.Ordinal);
+        return suffix > 0 && int.TryParse(name.Substring(suffix + 4), out _) ? name.Substring(0, suffix) : name;
+    }
+
+    private sealed class EquipmentSurface
+    {
+        internal readonly Vector3[] Points;
+        internal readonly int[] Triangles;
+        internal readonly Bounds Bounds;
+        private ContactSurface _projection;
+        internal ContactSurface Projection => _projection ??= new ContactSurface(Points, Triangles, EquipmentContactReach);
+
+        internal EquipmentSurface(Vector3[] points, int[] triangles)
+        {
+            Points = points;
+            Triangles = triangles;
+            if (triangles.Length == 0) return;
+            var bounds = new Bounds(points[triangles[0]], Vector3.zero);
+            foreach (var index in triangles) bounds.Encapsulate(points[index]);
+            Bounds = bounds;
+        }
+
+        internal bool IsNear(EquipmentSurface other)
+        {
+            var bounds = Bounds;
+            bounds.Expand(EquipmentContactReach * 2f);
+            return bounds.Intersects(other.Bounds);
+        }
+
+        internal IEnumerable<EquipmentSurface> Panels(int[] welded)
+        {
+            // Joining UV seams recovers the individual pieces of a garment, even
+            // when the body, overlay and metal fasteners share a material slot.
+            var parents = Enumerable.Range(0, Triangles.Length / 3).ToArray();
+            var owners = new Dictionary<(int, int), int>();
+            for (var face = 0; face < parents.Length; face++)
+            {
+                var start = face * 3;
+                var a = welded[Triangles[start]];
+                var b = welded[Triangles[start + 1]];
+                var c = welded[Triangles[start + 2]];
+                Join(a, b, face);
+                Join(b, c, face);
+                Join(c, a, face);
+            }
+            var panels = new Dictionary<int, List<int>>();
+            for (var face = 0; face < parents.Length; face++)
+            {
+                var owner = Root(face);
+                if (!panels.TryGetValue(owner, out var faces)) panels.Add(owner, faces = []);
+                faces.Add(Triangles[face * 3]);
+                faces.Add(Triangles[face * 3 + 1]);
+                faces.Add(Triangles[face * 3 + 2]);
+            }
+            return panels.Values.Where(panel => panel.Count >= 9)
+                .Select(panel => new EquipmentSurface(Points, panel.ToArray()));
+
+            int Root(int face)
+            {
+                while (parents[face] != face)
+                {
+                    parents[face] = parents[parents[face]];
+                    face = parents[face];
+                }
+                return face;
+            }
+
+            void Join(int first, int last, int face)
+            {
+                if (first == last) return;
+                var edge = first < last ? (first, last) : (last, first);
+                if (owners.TryGetValue(edge, out var other)) parents[Root(face)] = Root(other);
+                else owners.Add(edge, face);
+            }
+        }
+    }
+
+    private static int[] EquipmentWelds(Vector3[] points)
+    {
+        var representatives = new Dictionary<Vector3Int, int>();
+        var maps = new int[points.Length];
+        for (var index = 0; index < points.Length; index++)
+        {
+            var point = Vector3Int.RoundToInt(points[index] * 10000f);
+            if (!representatives.TryGetValue(point, out var first)) representatives.Add(point, first = index);
+            maps[index] = first;
+        }
+        return maps;
+    }
+
+    private static (int Covered, int Overlapping, int Near) EquipmentDepth(
+        EquipmentSurface exterior, EquipmentSurface lining, float[] offset = null, float clearance = WardrobeClearance,
+        CancellationToken cancellation = default, bool skin = false, bool requireIntersection = false)
+    {
+        if (!exterior.IsNear(lining)) return default;
+        var covered = 0;
+        var overlapping = 0;
+        var near = 0;
+        var triangles = lining.Triangles;
+        var points = lining.Points;
+        var projection = exterior.Projection;
+        var nearby = exterior.Bounds;
+        nearby.Expand(EquipmentContactReach * 2f + .00002f);
+        for (var face = 0; face < triangles.Length; face += 3)
+        {
+            if (face % 768 == 0) cancellation.ThrowIfCancellationRequested();
+            var a = triangles[face];
+            var b = triangles[face + 1];
+            var c = triangles[face + 2];
+            var first = points[a];
+            var second = points[b];
+            var third = points[c];
+            var normal = Vector3.Cross(second - first, third - first).normalized;
+            if (normal == Vector3.zero) continue;
+            var middle = (first + second + third) / 3f;
+            var center = Depth(middle, normal);
+            var firstDepth = Depth(Vector3.Lerp(first, middle, .24f), normal);
+            var secondDepth = Depth(Vector3.Lerp(second, middle, .24f), normal);
+            var thirdDepth = Depth(Vector3.Lerp(third, middle, .24f), normal);
+            var inner = (firstDepth < -.0002f ? 1 : 0) + (secondDepth < -.0002f ? 1 : 0) +
+                        (thirdDepth < -.0002f ? 1 : 0);
+            if (!float.IsNaN(center) || !float.IsNaN(firstDepth) || !float.IsNaN(secondDepth) ||
+                !float.IsNaN(thirdDepth)) overlapping++;
+            if (center < -.0002f || inner >= 2) covered++;
+            var penetration = Mathf.Max(Mathf.Max(OrBelow(firstDepth), OrBelow(secondDepth)),
+                Mathf.Max(OrBelow(thirdDepth), OrBelow(center)));
+            if (penetration <= (requireIntersection ? .0005f : -clearance)) continue;
+            near++;
+            if (offset == null) continue;
+            // Sample the face as well as its corners so coarse LOD triangles
+            // cannot cut through the cover with all of their vertices inside.
+            var amount = Mathf.Min(EquipmentContactReach, penetration + clearance);
+            offset[a] = Mathf.Max(offset[a], amount);
+            offset[b] = Mathf.Max(offset[b], amount);
+            offset[c] = Mathf.Max(offset[c], amount);
+        }
+        return (covered, overlapping, near);
+
+        float Depth(Vector3 point, Vector3 normal)
+        {
+            if (!nearby.Contains(point)) return float.NaN;
+            if (!skin) return projection.Project(point, normal, out var depth, out _) ? depth : float.NaN;
+            // A coarsened neck cut can cross an oblique shoulder plate.
+            // Measure through the shell even where the two face normals diverge.
+            if (projection.ProjectOutermost(point, normal, EquipmentContactReach, out var outer)) return outer;
+            if (!projection.Project(point, Vector3.zero, out outer, out var coverNormal)) return float.NaN;
+            var alignment = Vector3.Dot(coverNormal, normal);
+            return alignment >= .20f && Mathf.Abs(outer) <= .014f ? outer / alignment : float.NaN;
+        }
+        static float OrBelow(float value) => float.IsNaN(value) ? float.NegativeInfinity : value;
+    }
+
+    private static Vector3[] FitCoveredEquipment(EquipmentPose pose, EquipmentSurface target, float[] offsets,
+        CancellationToken cancellation)
+    {
+        var welded = pose.Welds;
+        var normals = new Vector3[target.Points.Length];
+        for (var face = 0; face < target.Triangles.Length; face += 3)
+        {
+            var a = target.Triangles[face];
+            var b = target.Triangles[face + 1];
+            var c = target.Triangles[face + 2];
+            var normal = Vector3.Cross(target.Points[b] - target.Points[a], target.Points[c] - target.Points[a]);
+            normals[welded[a]] += normal;
+            normals[welded[b]] += normal;
+            normals[welded[c]] += normal;
+        }
+        for (var index = 0; index < offsets.Length; index++)
+            offsets[welded[index]] = Mathf.Max(offsets[welded[index]], offsets[index]);
+        var eased = (float[])offsets.Clone();
+        foreach (var (first, last) in BodyShapeEdges(target.Triangles, welded).Keys)
+        {
+            var falloff = Vector3.Distance(target.Points[first], target.Points[last]) * .8f;
+            eased[first] = Mathf.Max(eased[first], offsets[last] - falloff);
+            eased[last] = Mathf.Max(eased[last], offsets[first] - falloff);
+        }
+        var displacement = new Vector3[target.Points.Length];
+        for (var index = 0; index < displacement.Length; index++)
+            if (index == welded[index] && eased[index] > 0f)
+                displacement[index] = -normals[index].normalized * eased[index];
+        // A tight fold or a buckle can have edges much shorter than the
+        // clearance. Keep its faces oriented before rebasing to the skin.
+        LimitSurfaceOffsets(target.Points, target.Triangles, welded, displacement, Matrix4x4.identity,
+            preserveShape: false, cancellation: cancellation);
+        var result = new Vector3[displacement.Length];
+        for (var index = 0; index < result.Length; index++)
+        {
+            var shift = displacement[welded[index]];
+            if (shift == Vector3.zero) continue;
+            var offset = pose.ToRestDirection(index, -shift);
+            if (BodyShapeFinite(offset))
+                result[index] = Vector3.ClampMagnitude(offset, EquipmentContactReach);
+        }
+        return result;
+    }
+
+    private sealed class EquipmentContactWork(
+        Task<Vector3[][]> result, CancellationTokenSource cancellation,
+        (CharacterModelSkin Skin, string Key)[] targets)
+    {
+        internal readonly Task<Vector3[][]> Result = result;
+        internal readonly CancellationTokenSource Cancellation = cancellation;
+        internal readonly (CharacterModelSkin Skin, string Key)[] Targets = targets;
+        internal int Published;
+    }
+
+    private static Vector3[][] FitEquipmentContact(
+        (EquipmentPose Pose, EquipmentSurface Surface, int[] Covers, int ArmorSource, int Slot, bool ClothShell, bool CanReplace)[] inputs,
+        int armorCount, bool useBindPose,
+        CancellationToken cancellation)
+    {
+        var offsets = new Vector3[inputs.Length][];
+        var covers = new EquipmentSurface[armorCount];
+        const float liningClearance = .007f;
+        const float skinClearance = .008f;
+        const float clothClearance = .016f;
+        // Resolve each lining against the original wardrobe so extraction order
+        // cannot change which part serves as its exterior.
+        for (var index = 0; index < armorCount; index++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var (pose, surface, neighbors, _, slot, cloth, canReplace) = inputs[index];
+            if (canReplace)
+            {
+                var panels = surface.Panels(pose.Welds).ToArray();
+                var liningOffsets = new float[surface.Points.Length];
+                var forward = new float[liningOffsets.Length];
+                var backward = new float[liningOffsets.Length];
+                var fit = false;
+                for (var firstIndex = 0; firstIndex < panels.Length; firstIndex++)
+                for (var secondIndex = firstIndex + 1; secondIndex < panels.Length; secondIndex++)
+                {
+                    var first = panels[firstIndex];
+                    var second = panels[secondIndex];
+                    if (!first.IsNear(second)) continue;
+                    Array.Clear(forward, 0, forward.Length);
+                    Array.Clear(backward, 0, backward.Length);
+                    var coverage = EquipmentDepth(first, second, forward, liningClearance, cancellation,
+                        requireIntersection: useBindPose);
+                    var reverse = EquipmentDepth(second, first, backward, liningClearance, cancellation,
+                        requireIntersection: useBindPose);
+                    if (Outside(coverage, reverse)) fit |= MergeOffsets(liningOffsets, forward);
+                    else if (Outside(reverse, coverage)) fit |= MergeOffsets(liningOffsets, backward);
+                }
+
+                foreach (var neighbor in neighbors)
+                {
+                    if (neighbor == index) continue;
+                    var (_, outer, _, _, outerSlot, outerCloth, _) = inputs[neighbor];
+                    if (!surface.IsNear(outer)) continue;
+                    var sameGarment = slot >= 0 && slot == outerSlot;
+                    var underCape = slot == (int)BodyPart.Body && outerSlot == (int)BodyPart.Cape;
+                    if (sameGarment && cloth && !outerCloth ||
+                        slot == (int)BodyPart.Cape && outerSlot == (int)BodyPart.Body) continue;
+                    var draped = underCape || sameGarment && outerCloth && !cloth;
+                    foreach (var panel in panels)
+                    {
+                        if (!panel.IsNear(outer)) continue;
+                        Array.Clear(forward, 0, forward.Length);
+                        var coverage = EquipmentDepth(outer, panel, forward,
+                            draped && outerCloth ? clothClearance : liningClearance, cancellation,
+                            skin: draped, requireIntersection: useBindPose);
+                        // A renderer may include lining and exterior belts or straps.
+                        // Determine layer ownership for each connected piece.
+                        if (draped
+                                ? DrapedCover(coverage, underCape)
+                                : QualifiedCover(coverage) && Outside(coverage, EquipmentDepth(panel, outer, cancellation: cancellation)))
+                            fit |= MergeOffsets(liningOffsets, forward);
+                    }
+                }
+                if (fit) offsets[index] = FitCoveredEquipment(pose, surface, liningOffsets, cancellation);
+            }
+            covers[index] = pose.FittedSurface(surface, offsets[index]);
+        }
+
+        for (var index = armorCount; index < inputs.Length; index++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var (pose, surface, matching, armorSource, _, _, canReplace) = inputs[index];
+            if (!canReplace) continue;
+            if (armorSource >= 0) surface = pose.FittedSurface(surface, offsets[armorSource]);
+            var skinOffsets = new float[surface.Points.Length];
+            var trial = new float[skinOffsets.Length];
+            var fit = false;
+            foreach (var item in matching)
+            {
+                var cover = covers[item];
+                if (!cover.IsNear(surface)) continue;
+                Array.Clear(trial, 0, trial.Length);
+                var clearance = inputs[item].ClothShell ? clothClearance : skinClearance;
+                var coverage = EquipmentDepth(cover, surface, trial, clearance, cancellation,
+                    skin: true, requireIntersection: useBindPose);
+                if (coverage.Covered != 0 && coverage.Near != 0) fit |= MergeOffsets(skinOffsets, trial);
+            }
+            if (fit) offsets[index] = FitCoveredEquipment(pose, surface, skinOffsets, cancellation);
+        }
+        return offsets;
+
+        static bool Outside((int Covered, int Overlapping, int Near) outer,
+            (int Covered, int Overlapping, int Near) inner) =>
+            QualifiedCover(outer) &&
+            (long)outer.Covered * inner.Overlapping > (long)inner.Covered * outer.Overlapping;
+
+        static bool QualifiedCover((int Covered, int Overlapping, int Near) outside) =>
+            outside.Near != 0 && outside.Covered >= 3 && 5 * outside.Covered >= 3 * outside.Overlapping;
+
+        static bool DrapedCover((int Covered, int Overlapping, int Near) outside, bool cape) =>
+            outside.Near != 0 && outside.Covered >= 3 && (cape ? 3 : 2) * outside.Covered >= outside.Overlapping;
+
+        static bool MergeOffsets(float[] combined, float[] sample)
+        {
+            var changed = false;
+            for (var vertex = 0; vertex < sample.Length; vertex++)
+            {
+                if (sample[vertex] <= combined[vertex]) continue;
+                combined[vertex] = sample[vertex];
+                changed = true;
+            }
+            return changed;
+        }
+    }
+
+    private sealed partial class CharacterModelPresentation
+    {
+        private EquipmentContactWork _equipmentContactWork;
+
+        private bool PrepareAppearanceContacts(GraphicsCharacter graphics, LOD[] levels)
+        {
+            if (levels == null) return true;
+            if (_equipmentContactWork is { } work)
+            {
+                if (!work.Result.IsCompleted) return false;
+                var offsets = work.Result.GetAwaiter().GetResult();
+                while (work.Published < work.Targets.Length)
+                {
+                    var index = work.Published++;
+                    var (skin, key) = work.Targets[index];
+                    var fitted = RetainDerivedData(key, () => BuildEquipmentContact(skin.Authored, offsets[index]))[0] as Mesh;
+                    if (fitted) skin.SetAuthored(fitted, key);
+                    if (!HasAppearancePreparationTime) return false;
+                }
+                CancelEquipmentContact();
+                return true;
+            }
+
+            var armor = graphics.ArmorSkinnedMeshRenderersPerBodySlot ?? [];
+            var slots = _skins.Where(skin => skin.Renderer.enabled && !skin.Renderer.forceRenderingOff)
+                .Select(skin => (Skin: skin, Slot: Array.FindIndex(armor, slot => slot?.Contains(skin.Renderer) == true)))
+                .Where(row => row.Slot >= 0)
+                .Select(row => (row.Skin, Slots: EquipmentSubMeshes(row.Skin.Authored, row.Skin.Renderer), row.Slot))
+                .Where(row => row.Slots.Length != 0).ToArray();
+            if (slots.Length == 0) return true;
+
+            var covers = Enumerable.Range(0, slots.Length).ToArray();
+            int[] Matching(CharacterModelSkin skin) => covers.Where(index =>
+                SharesDetailLevel(levels, skin.Renderer, slots[index].Skin.Renderer)).ToArray();
+
+            // Native cloth registers a deformer on the highest detail renderer only.
+            // Its other renderers still represent the same exterior of the garment.
+            var clothFamilies = slots.Where(row => row.Skin.Source.ClothOwner)
+                .Select(row => (row.Slot, row.Skin.Renderer.transform.parent, EquipmentDetailFamily(row.Skin.Renderer)))
+                .ToHashSet();
+
+            var rows = slots.Select((row, index) =>
+                (row.Skin, row.Slots, Covers: Matching(row.Skin), ArmorSource: index, row.Slot,
+                    ClothShell: clothFamilies.Contains((row.Slot, row.Skin.Renderer.transform.parent,
+                        EquipmentDetailFamily(row.Skin.Renderer))))).ToList();
+            foreach (var skin in _skins)
+            {
+                if (!skin.Renderer.enabled || skin.Renderer.forceRenderingOff || !IsJointSkin(skin.Renderer)) continue;
+                var matching = Matching(skin);
+                if (matching.Length == 0) continue;
+                var materialSlots = SurfaceSubMeshes(skin.Authored, skin.Renderer, true);
+                if (materialSlots.Length != 0)
+                    rows.Add((skin, materialSlots, matching, Array.FindIndex(slots, row => row.Skin == skin), -1, false));
+            }
+
+            var rig = graphics.transform.worldToLocalMatrix;
+            var armorCount = slots.Length;
+            // The editor changes a part while its preview animation keeps playing.
+            // Fit its authored surfaces in the common bind pose so the same choice
+            // can reuse the result as the current animation frame advances.
+            var useBindPose = UsesStagedAppearanceFit(graphics);
+            var prefix = useBindPose ? PreviewWardrobeContactKeyPrefix : "wardrobe-contact:";
+            var outfitKey = $"{prefix}16:{EquipmentPose.Fingerprint(rows, rig, graphics.CharacterType, armorCount, useBindPose)}";
+            var targets = rows.Select((row, index) => (row.Skin, Key: $"{outfitKey}:{index}")).ToArray();
+            if (targets.All(target => _derivedData.ContainsKey(target.Key)))
+            {
+                foreach (var (skin, key) in targets)
+                    if (RetainDerivedData(key, null)[0] is Mesh fitted && fitted) skin.SetAuthored(fitted, key);
+                return true;
+            }
+
+            var poses = new Dictionary<CharacterModelSkin, EquipmentPose>();
+            var copied = rows.Select(row =>
+            {
+                var source = row.Skin.Authored;
+                if (!poses.TryGetValue(row.Skin, out var pose))
+                    poses.Add(row.Skin, pose = new EquipmentPose(source, row.Skin.Renderer, rig, useBindPose));
+                // The bind pose is a reference for the preview. Let the native
+                // deformer keep its moving surfaces while the rigid layers are fitted.
+                var canReplace = (!useBindPose || !row.Skin.Source.ClothOwner) &&
+                                 (source.isReadable || CanCopyBlendShapeFrames(source));
+                return (pose, pose.Surface(row.Slots), row.Covers, row.ArmorSource, row.Slot, row.ClothShell,
+                    canReplace);
+            }).ToArray();
+
+            var cancellation = new CancellationTokenSource();
+            var token = cancellation.Token;
+            // Only copied skinning inputs and the surface queries run off the render thread.
+            var operation = Task.Run(async () =>
+            {
+                await SurfaceContactWorkers.WaitAsync(token).ConfigureAwait(false);
+                try { return FitEquipmentContact(copied, armorCount, useBindPose, token); }
+                finally { SurfaceContactWorkers.Release(); }
+            }, token);
+            _equipmentContactWork = new EquipmentContactWork(operation, cancellation, targets);
+            return false;
+        }
+
+        private void CancelEquipmentContact()
+        {
+            var work = _equipmentContactWork;
+            _equipmentContactWork = null;
+            if (work == null) return;
+
+            if (!work.Result.IsCompleted) work.Cancellation.Cancel();
+            _ = work.Result.ContinueWith(task =>
+            {
+                _ = task.Exception;
+                work.Cancellation.Dispose();
+            }, TaskContinuationOptions.ExecuteSynchronously);
+        }
+
+        private static UnityEngine.Object[] BuildEquipmentContact(Mesh source, Vector3[] offsets)
+        {
+            if (offsets == null) return [new TextAsset("null")];
+            var mesh = CopyReadableSkin(source);
+            try
+            {
+                var points = mesh.vertices;
+                for (var index = 0; index < points.Length; index++)
+                    if (BodyShapeFinite(points[index])) points[index] -= offsets[index];
+                mesh.vertices = points;
+                return [mesh];
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(mesh);
+                throw;
+            }
+        }
+    }
+
+    private sealed class EquipmentPose
+    {
+        internal readonly Vector3[] Rest;
+        private readonly Vector3[] _posed;
+        private readonly Matrix4x4[] _toPose;
+        private readonly Matrix4x4 _toActor;
+        private readonly Matrix4x4 _fromActor;
+        private readonly GroomWardrobe.ContourGeometry _geometry;
+        private int[] _welds;
+        internal int[] Welds => _welds ??= EquipmentWelds(Rest);
+
+        internal EquipmentPose(Mesh source, SkinnedMeshRenderer renderer, Matrix4x4 rig, bool useBindPose)
+        {
+            _geometry = GroomWardrobe.ReadContourGeometry(source);
+            Rest = _geometry.Vertices;
+            _posed = new Vector3[Rest.Length];
+            _toActor = rig * renderer.localToWorldMatrix;
+            _fromActor = _toActor.inverse;
+
+            var morph = NativeBodyShapeFrame(source);
+            var native = NativeBodyShapeFrame(renderer.sharedMesh);
+            var muscle = morph < 0 || native < 0 ? 0f : renderer.GetBlendShapeWeight(native);
+            Vector3[] deformation = null;
+            if (muscle != 0f && source.GetBlendShapeFrameCount(morph) == 1)
+            {
+                var frame = source.GetBlendShapeFrameWeight(morph, 0);
+                if (frame > 0f)
+                {
+                    deformation = new Vector3[Rest.Length];
+                    source.GetBlendShapeFrameVertices(morph, 0, deformation, null, null);
+                    muscle /= frame;
+                }
+            }
+            if (useBindPose)
+            {
+                for (var index = 0; index < Rest.Length; index++)
+                    _posed[index] = _toActor.MultiplyPoint3x4(ShapedPoint(index));
+                return;
+            }
+
+            _toPose = new Matrix4x4[Rest.Length];
+            var weights = source.boneWeights;
+            var poses = source.bindposes;
+            var bones = renderer.bones;
+            var frames = new Matrix4x4[poses.Length];
+            for (var index = 0; index < frames.Length; index++)
+                frames[index] = index < bones.Length && bones[index]
+                    ? rig * bones[index].localToWorldMatrix * poses[index]
+                    : _toActor;
+            for (var index = 0; index < Rest.Length; index++)
+            {
+                var transform = index < weights.Length ? Blend(weights[index]) : _toActor;
+                var posed = transform.MultiplyPoint3x4(ShapedPoint(index));
+                _posed[index] = BodyShapeFinite(posed) ? posed : _toActor.MultiplyPoint3x4(Rest[index]);
+                _toPose[index] = transform;
+            }
+
+            Vector3 ShapedPoint(int index) => deformation == null ? Rest[index] : Rest[index] + deformation[index] * muscle;
+
+            Matrix4x4 Blend(BoneWeight weight)
+            {
+                if (weight.weight0 == 1f && weight.boneIndex0 >= 0 && weight.boneIndex0 < frames.Length)
+                    return frames[weight.boneIndex0];
+                var frame = new Matrix4x4();
+                var sum = 0f;
+                for (var index = 0; index < 4; index++)
+                {
+                    var influence = BodyShapeWeight(weight, index);
+                    var bone = BodyShapeWeightIndex(weight, index);
+                    if (influence <= 0f || bone < 0 || bone >= frames.Length) continue;
+                    var part = frames[bone];
+                    for (var column = 0; column < 4; column++)
+                        frame.SetColumn(column, frame.GetColumn(column) + part.GetColumn(column) * influence);
+                    sum += influence;
+                }
+                return sum > 0f && Mathf.Abs(frame.determinant) > 1e-8f ? frame : _toActor;
+            }
+        }
+
+        internal EquipmentSurface Surface(int[] materialSlots) =>
+            new(_posed, materialSlots.SelectMany(slot => _geometry.Triangles[slot]).ToArray());
+
+        internal EquipmentSurface FittedSurface(EquipmentSurface original, Vector3[] offsets)
+        {
+            if (offsets == null) return original;
+            var points = new Vector3[_posed.Length];
+            for (var index = 0; index < points.Length; index++)
+                points[index] = _posed[index] - (_toPose?[index] ?? _toActor).MultiplyVector(offsets[index]);
+            return new EquipmentSurface(points, original.Triangles);
+        }
+
+        internal Vector3 ToRestDirection(int index, Vector3 direction) =>
+            (_toPose?[index].inverse ?? _fromActor).MultiplyVector(direction);
+
+        internal static string Fingerprint(
+            IEnumerable<(CharacterModelSkin Skin, int[] Slots, int[] Covers, int ArmorSource, int Slot, bool ClothShell)> rows,
+            Matrix4x4 rig, GraphicsCharacterDefinitions.CharacterType mode, int armorCount, bool useBindPose)
+        {
+            using var sha = CustomModels.CreateAssetSha256();
+            using var stream = new CustomModels.FingerprintHashStream(sha);
+            using var writer = new CustomModels.FingerprintWriter(stream);
+            var bonesSeen = new Dictionary<Transform, int>();
+            writer.Write((int)mode);
+            writer.Write(armorCount);
+            writer.Write(useBindPose);
+            foreach (var (skin, slots, covers, armorSource, armorSlot, clothShell) in rows)
+            {
+                writer.Write(skin.AuthoredIdentity);
+                writer.Write(slots.Length);
+                foreach (var slot in slots) writer.Write(slot);
+                writer.Write(covers.Length);
+                foreach (var cover in covers) writer.Write(cover);
+                writer.Write(armorSource);
+                writer.Write(armorSlot);
+                writer.Write(clothShell);
+                var renderer = skin.Renderer;
+                var morph = NativeBodyShapeFrame(renderer.sharedMesh);
+                writer.Write(morph < 0 ? 0 : Mathf.RoundToInt(renderer.GetBlendShapeWeight(morph) * 100f));
+                WritePose(rig * renderer.localToWorldMatrix);
+                if (useBindPose) continue;
+                var bones = renderer.bones;
+                writer.Write(bones.Length);
+                foreach (var bone in bones)
+                {
+                    if (!bone) { writer.Write(-1); continue; }
+                    if (bonesSeen.TryGetValue(bone, out var slot)) { writer.Write(slot); continue; }
+                    writer.Write(bonesSeen.Count);
+                    bonesSeen.Add(bone, bonesSeen.Count);
+                    WritePose(rig * bone.localToWorldMatrix);
+                }
+            }
+            writer.Flush();
+            sha.TransformFinalBlock([], 0, 0);
+            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+
+            void WritePose(Matrix4x4 frame)
+            {
+                for (var index = 0; index < 12; index++)
+                    writer.Write(Mathf.RoundToInt(frame[index / 3 * 4 + index % 3] * 1000f));
+            }
+        }
+    }
     private const float CollarMotionClearance = .010f;
 
     private sealed class WardrobeSurface(int[] triangles, Vector3[] neutral, Vector3[] upper, Vector3[] lower)
@@ -986,7 +1607,7 @@ internal static partial class RacesContext
             TempleSurfaces = new();
         private static readonly ConditionalWeakTable<Mesh, ContourGeometry> WardrobeGeometry = new();
 
-        private sealed class ContourGeometry
+        internal sealed class ContourGeometry
         {
             internal readonly Vector3[] Vertices;
             internal readonly int[][] Triangles;
@@ -1038,6 +1659,9 @@ internal static partial class RacesContext
                 Fingerprint = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
             }
         }
+
+        internal static ContourGeometry ReadContourGeometry(Mesh mesh) => WardrobeGeometry.GetValue(mesh,
+            static sourceMesh => ReadNativeRestMesh(sourceMesh, static readable => new ContourGeometry(readable)));
 
         private readonly MaterialPropertyBlock _properties = new();
         private readonly List<Material> _materials = [];
@@ -1243,8 +1867,7 @@ internal static partial class RacesContext
                 if (index >= bindPoses.Length) continue;
                 var slots = SurfaceSubMeshes(mesh, renderer, false);
                 if (slots.Length == 0) continue;
-                var geometry = WardrobeGeometry.GetValue(mesh,
-                    static sourceMesh => ReadNativeRestMesh(sourceMesh, static readable => new ContourGeometry(readable)));
+                var geometry = ReadContourGeometry(mesh);
                 if (slots.All(slot => geometry.Triangles[slot].Length == 0)) continue;
                 var field = _chestToField * bindPoses[index];
                 var coordinates = new int[16];
@@ -2014,7 +2637,8 @@ internal static partial class RacesContext
                 // The cap keeps its thickness. Seat its open rim while allowing
                 // the outer surface enough room for skinning and animation.
                 var rim = scalpRim[index];
-                var capClearance = ScalpCoverClearance(anatomy.MultiplyPoint3x4(points[index]));
+                var local = anatomy.MultiplyPoint3x4(points[index]);
+                var capClearance = ScalpCoverClearance(local);
                 var lower = Mathf.Lerp(-.0007f, rim ? .0004f : capClearance, outside);
                 var upper = rim ? Mathf.Lerp(.0005f, .0015f, outside) : Mathf.Lerp(.0012f, .0045f, outside);
                 var attachment = rim ? 1f : (1f - falloff) * ContactFade(.011f, .006f, gap);
@@ -2056,6 +2680,7 @@ internal static partial class RacesContext
                     sampleWideCards: protectScalpCover))
                 LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
                     cancellation: cancellation, original: beforeInheritedFit, accepted: accepted);
+            if (protectScalpCover) FitCoarseScalpCover();
         }
         cancellation.ThrowIfCancellationRequested();
         var rootUv = geometry.Uv != null
@@ -2254,6 +2879,32 @@ internal static partial class RacesContext
                     : .0025f;
                 return Mathf.Lerp(maximumLift, limit, scalp);
             }
+        }
+
+        void FitCoarseScalpCover()
+        {
+            // At lower detail, the scalp can cross a large hair triangle away from its vertices.
+            // Hold the seated hairline and give the supported crown room to follow the posed head.
+            var accepted = offsets.ToArray();
+            var changed = false;
+            foreach (var index in primary.Values)
+            {
+                if (scalpRim[index]) continue;
+                var point = points[index] + toSkin.MultiplyVector(accepted[index]);
+                var local = anatomy.MultiplyPoint3x4(point);
+                var crown = ContactFade(.4f, 1.45f, local.y);
+                if (crown == 0f) continue;
+                var outward = ScalpOutward(point);
+                if (!surface.ProjectOutermost(point, outward, .030f, out var depth)) continue;
+                var support = ContactFade(.028f, .013f, Mathf.Abs(depth));
+                var clearance = Mathf.Clamp(.009f - depth, 0f, .008f) * crown * support;
+                if (clearance <= .00005f) continue;
+                offsets[index] += inverse.MultiplyVector(outward * clearance);
+                changed = true;
+            }
+            if (changed)
+                LimitSurfaceOffsets(points, triangles, groups, offsets, toSkin, restPoints,
+                    cancellation: cancellation, original: beforeInheritedFit, accepted: accepted);
         }
 
         float SideScalpClearance(Vector3 point, Vector3 outward)

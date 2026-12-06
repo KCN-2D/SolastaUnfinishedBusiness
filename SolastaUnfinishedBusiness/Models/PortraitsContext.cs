@@ -579,6 +579,13 @@ public static class PortraitsContext
         }
 
         // The native monster path dereferences a sprite even for a model without one.
+        ShowPortraitPlaceholder(image, group, back);
+        BindNpcPortrait(character, image, group, back, response);
+        return true;
+    }
+
+    private static void ShowPortraitPlaceholder(RawImage image, RectTransform group, RectTransform back)
+    {
         image.texture = null;
         image.gameObject.SetActive(false);
 
@@ -591,9 +598,6 @@ public static class PortraitsContext
         {
             back.gameObject.SetActive(true);
         }
-
-        BindNpcPortrait(character, image, group, back, response);
-        return true;
     }
 
     internal static void BindNpcPortrait(GuiCharacter character, RawImage image, RectTransform group,
@@ -607,7 +611,7 @@ public static class PortraitsContext
         var originalBack = back && back.gameObject.activeSelf;
         var responsePending = true;
         Requests.TryGetValue(image, out var owner);
-        BindNpcPortrait(monster, image, texture =>
+        BindNpcPortrait(monster, image, () => ShowPortraitPlaceholder(image, group, back), texture =>
         {
             image.texture = texture ? texture : originalTexture;
             if (texture)
@@ -679,7 +683,12 @@ public static class PortraitsContext
         var fitter = overlay.GetComponent<AspectRatioFitter>();
         var originalVisible = image.gameObject.activeSelf;
         var originalEnabled = image.enabled;
-        BindNpcPortrait(monster, overlay, texture =>
+        BindNpcPortrait(monster, overlay, () =>
+        {
+            overlay.texture = null;
+            overlay.gameObject.SetActive(false);
+            image.enabled = false;
+        }, texture =>
         {
             if (!image) return;
             overlay.texture = texture;
@@ -691,9 +700,10 @@ public static class PortraitsContext
         });
     }
 
-    private static void BindNpcPortrait(RulesetCharacterMonster monster, RawImage image, Action<Texture> display)
+    private static void BindNpcPortrait(
+        RulesetCharacterMonster monster, RawImage image, Action showPlaceholder, Action<Texture> display)
     {
-        var binding = new NpcPortraitBinding(monster, image, display);
+        var binding = new NpcPortraitBinding(monster, image, showPlaceholder, display);
         NpcPortraits[image] = binding;
         binding.Refresh();
     }
@@ -739,7 +749,8 @@ public static class PortraitsContext
             if (pair.Key) pair.Value.Display(null);
     }
 
-    private sealed class NpcPortraitBinding(RulesetCharacterMonster monster, RawImage image, Action<Texture> display)
+    private sealed class NpcPortraitBinding(
+        RulesetCharacterMonster monster, RawImage image, Action showPlaceholder, Action<Texture> display)
     {
         private int _request;
         internal RulesetCharacterMonster Character => monster;
@@ -766,11 +777,14 @@ public static class PortraitsContext
                 }
             }
 
+            var completed = false;
             RequestCompletedPhoto(service, monster, false, texture =>
             {
+                completed = true;
                 if (image && request == _request && NpcPortraits.TryGetValue(image, out var current) &&
                     ReferenceEquals(current, this)) display(texture);
             });
+            if (!completed) showPlaceholder();
         }
     }
 
